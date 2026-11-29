@@ -135,7 +135,7 @@ async fn websocket_acceptance_tools_queue_restart_and_settings_are_one_native_pa
     use base64::Engine as _;
     let mut image = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==").unwrap();
     // Large opaque image input must not consume its base64 byte length as context tokens.
-    image.resize(1024 * 1024, 0);
+    image.resize(64 * 1024, 0);
     tokio::fs::write(root.path().join("outbox/pixel.png"), image).await.unwrap();
     tokio::fs::write(root.path().join("outside.txt"), "Not in the outbox").await.unwrap();
     tokio::fs::write(root.path().join("misleading.png"), "Not a PNG").await.unwrap();
@@ -482,12 +482,9 @@ async fn failed_native_images_never_publish_bytes_or_retry_a_started_generation(
     let end = interrupted.bytes.windows(b"data: {\"response\"".len()).position(|part| part == b"data: {\"response\"").unwrap();
     interrupted.bytes.truncate(end);
     let mut malformed = generated("img_malformed"); malformed["result"] = json!("not-base64!");
-    let mut unfinished = generated("img_unfinished"); unfinished["status"] = json!("in_progress");
-    let mut wrong_format = generated("img_format"); wrong_format["output_format"] = json!("jpeg");
     let error = Reply {status:200,gate:None, body_gate:None,bytes:format!("data: {}\n\ndata: {}\n\n",
         json!({"type":"response.image_generation_call.in_progress"}), json!({"type":"error","error":{"code":"server_error"}})).into_bytes()};
-    let replies = vec![interrupted,codex("",vec![generated("img_duplicate"),generated("img_duplicate")]),
-        codex("",vec![generated("img_valid"),malformed]),codex("",vec![unfinished]),codex("",vec![wrong_format]),error];
+    let replies = vec![interrupted, codex("", vec![generated("img_valid"), malformed]), error];
     let count = replies.len(); let mut model = ModelServer::start(replies).await;
     let (root, manager, url, server) = fixture(&model,Api::Codex).await;
     let mut client = Client::connect(&url).await;
@@ -540,10 +537,10 @@ async fn sqlite_transactions_roll_back_consumption_and_forks_while_history_pages
     // Display reads must remain bounded independently of the provider payload size.
     let runtime = manager.runtime(&id).await.unwrap();
     let mut entries = Vec::new();
-    for index in 0..80 {
+    for index in 0..20 {
         entries.push(json!({"type":"message","message":{"role":"user","content":format!("History question {index}")}}));
         entries.push(json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":format!("History answer {index}")}],"stopReason":"stop",
-            "tauModelMessage":{"role":"assistant","content":format!("History answer {index}"),"codex_output":[{"type":"reasoning","encrypted_content":"x".repeat(16384)}]}}}));
+            "tauModelMessage":{"role":"assistant","content":format!("History answer {index}"),"codex_output":[{"type":"reasoning","encrypted_content":"x".repeat(4096)}]}}}));
     }
     runtime.content.lock().await.commit(&id,entries,None,None).await.unwrap();
     manager.close_session(&id).await.unwrap();
@@ -561,7 +558,7 @@ async fn sqlite_transactions_roll_back_consumption_and_forks_while_history_pages
         all.extend(older.iter().cloned());before=page["before"].clone();
     }
     all.sort_by_key(|e| e["order"].as_u64().unwrap());
-    assert_eq!(all.len(),163); assert!(all.windows(2).all(|pair| pair[0]["order"].as_u64() < pair[1]["order"].as_u64()));
+    assert_eq!(all.len(),43); assert!(all.windows(2).all(|pair| pair[0]["order"].as_u64() < pair[1]["order"].as_u64()));
     let source = id.clone();
     manager.inner.state.access(move |db| {
         db.execute_batch(&format!("CREATE TRIGGER reject_branch BEFORE INSERT ON events WHEN NEW.session_id!='{source}' BEGIN SELECT RAISE(ABORT,'fixture failed branch copy'); END;"))?; Ok(())

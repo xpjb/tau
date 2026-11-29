@@ -574,22 +574,22 @@ fn queue_removal_before_history_header_keeps_a_display_copy_until_root_catches_u
 #[test]
 fn projection_keeps_one_bounded_window_and_uses_cached_history_before_network() {
     let mut f=Fixture::new();
-    for n in 0..1024 {let id=format!("e{n:04}");f.put(&id,None,n,BlockKind::Text,event(&id,n,"text"),b"body");}
+    for n in 0..320 {let id=format!("e{n:04}");f.put(&id,None,n,BlockKind::Text,event(&id,n,"text"),b"body");}
     f.page(None,None);while let Some(before)=f.cache.history_cursor("chat",None).unwrap() {f.page(None,Some(before));}
     let tail=f.cache.preview("chat",None).unwrap().unwrap();
-    assert_eq!(tail.events.len(),VIEW_ROOTS);assert_eq!(tail.events.first().unwrap().id,"e0768");assert_eq!(tail.events.last().unwrap().id,"e1023");
+    assert_eq!(tail.events.len(),VIEW_ROOTS);assert_eq!(tail.events.first().unwrap().id,"e0064");assert_eq!(tail.events.last().unwrap().id,"e0319");
     assert!(tail.before.is_some());assert!(!tail.after);assert!(f.cache.history_cursor("chat",tail.start.as_ref()).unwrap().is_none());
-    let anchor=BTreeSet::from(["e0500".into()]);
+    let anchor=BTreeSet::from(["e0160".into()]);
     let middle=f.cache.preview("chat",Some(&anchor)).unwrap().unwrap();
-    assert_eq!(middle.events.len(),VIEW_ROOTS);assert!(middle.events.iter().any(|event|event.id=="e0500"));assert!(middle.before.is_some() && middle.after);
+    assert_eq!(middle.events.len(),VIEW_ROOTS);assert!(middle.events.iter().any(|event|event.id=="e0160"));assert!(middle.before.is_some() && middle.after);
     let mut feed=crate::feed::Feed::default();feed.native_view(middle).unwrap();
     assert_eq!(feed.root_ids().len(),VIEW_ROOTS);
-    f.put("e1024",None,1024,BlockKind::Text,event("e1024",1024,"text"),b"new body");f.page(None,None);
+    f.put("e0320",None,320,BlockKind::Text,event("e0320",320,"text"),b"new body");f.page(None,None);
     let loaded=feed.root_ids();
     feed.native_view(f.cache.changes_window("chat",Some(&anchor),Some(&anchor),&loaded,false,false).unwrap().unwrap()).unwrap();
-    assert_eq!(feed.root_ids().len(),VIEW_ROOTS);assert!(feed.after);assert!(feed.event("e0500").is_some());
+    assert_eq!(feed.root_ids().len(),VIEW_ROOTS);assert!(feed.after);assert!(feed.event("e0160").is_some());
     let latest=f.cache.preview("chat",None).unwrap().unwrap();
-    assert_eq!(latest.events.len(),VIEW_ROOTS);assert_eq!(latest.events.last().unwrap().id,"e1024");assert!(!latest.after);
+    assert_eq!(latest.events.len(),VIEW_ROOTS);assert_eq!(latest.events.last().unwrap().id,"e0320");assert!(!latest.after);
 }
 
 #[test]

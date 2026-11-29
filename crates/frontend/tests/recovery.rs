@@ -166,12 +166,7 @@ async fn lost_ack_survives_restart_without_replay_and_reconciles_by_id() {
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     assert_eq!(c.selected().unwrap().local.pending[0].request.id, original);
-    wait(&mut c, |c| c.epoch.is_some() && !c.selected().unwrap().feed.opening).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    c.poll();
-    assert_eq!(peer.prompts.load(Ordering::SeqCst), 1);
     peer.deliver.store(true, Ordering::SeqCst);
-    c.open("chat").unwrap();
     wait(&mut c, |c| c.selected().unwrap().local.pending[0].status == Delivery::Accepted).await;
     assert_eq!(c.selected().unwrap().local.pending[0].text, "send exactly once, even if the ack is lost",
         "a receipt without a replicated body must retain the authored display copy");

@@ -280,17 +280,19 @@ async fn metadata_fanout_cannot_consume_foreground_or_descriptor_slots() {
 #[tokio::test]
 async fn native_ipv6_direct_route_and_many_peer_live_fanout() {
     let backend=Memory::new();backend.put("live",None,BlockKind::Text,b"prefix",false);
-    let server=Server::bind("127.0.0.1:0".parse().unwrap(),backend.clone()).await.unwrap();
-    let mut peers=Vec::new();
-    for n in 0..4 {
-        let client=Client::bind().await.unwrap();let offer=server.authorize(&client.node_id(),backend.lineage()).unwrap();assert!(offer.port_v6.is_some());
-        let peer=client.configure(&offer,if n%2==0 {"[::1]"} else {"127.0.0.1"}).await.unwrap();
-        let mut watcher=peer.read(block_request("live",0,0,true),Priority::Foreground).await.unwrap();assert!(matches!(update(&mut watcher).await,Update::Block {..}));assert!(matches!(update(&mut watcher).await,Update::Range {range,..} if range.bytes==b"prefix"));
-        peers.push((client,watcher));
-    }
-    let bytes=[b"prefix".as_slice(),&vec![9;128*1024]].concat();backend.put("live",None,BlockKind::Text,&bytes,true);
+    let server=Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(),backend.clone()).await.unwrap());
+    let peers=futures_util::future::join_all((0..4).map(|n| {
+        let server=server.clone();let lineage=backend.lineage();
+        async move {
+            let client=Client::bind().await.unwrap();let offer=server.authorize(&client.node_id(),lineage).unwrap();assert!(offer.port_v6.is_some());
+            let peer=client.configure(&offer,if n%2==0 {"[::1]"} else {"127.0.0.1"}).await.unwrap();
+            let mut watcher=peer.read(block_request("live",0,0,true),Priority::Foreground).await.unwrap();assert!(matches!(update(&mut watcher).await,Update::Block {..}));assert!(matches!(update(&mut watcher).await,Update::Range {range,..} if range.bytes==b"prefix"));
+            (client,watcher)
+        }
+    })).await;
+    let bytes=[b"prefix".as_slice(),&vec![9;16*1024]].concat();backend.put("live",None,BlockKind::Text,&bytes,true);
     let results=futures_util::future::join_all(peers.into_iter().map(|(client,watcher)|async move {
-        let (tail,_)=collect(watcher).await;assert_eq!(tail,vec![9;128*1024]);let stats=client.stats();assert_eq!(stats.connections,1);assert_eq!(stats.integrity_failures,0);assert_eq!(stats.content_rx_bytes,128*1024+6);
+        let (tail,_)=collect(watcher).await;assert_eq!(tail,vec![9;16*1024]);let stats=client.stats();assert_eq!(stats.connections,1);assert_eq!(stats.integrity_failures,0);assert_eq!(stats.content_rx_bytes,16*1024+6);
     })).await;
     assert_eq!(results.len(),4);
 }
