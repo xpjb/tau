@@ -31,7 +31,9 @@ pub struct AgentSession {
     pub cancel: CancellationToken,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub tokens: Option<u64>,
+    pub context_window: Option<u64>,
     pub needs_turn: bool,
+    pub antigravity: Option<antigravity::LiveSession>,
 }
 impl AgentSession {
     pub fn stop(&mut self) {
@@ -70,7 +72,7 @@ impl SessionContent {
         change.queue = queue.clone();
         let saved = agent.store.commit(id,agent.revision,entries,change.events.clone(),queue,receipt,bump).await?;
         agent.revision = saved.revision; agent.model = saved.model; agent.thinking = saved.thinking;
-        agent.tokens = saved.tokens; agent.needs_turn = saved.needs_turn;
+        agent.tokens = saved.tokens; agent.context_window = saved.context_window; agent.needs_turn = saved.needs_turn;
         self.transcript.as_mut().unwrap().apply(&change)
     }
     pub async fn save_queue(&mut self, id: &str, queue: QueueState, receipt: Option<Receipt>) -> Result<()> {
@@ -149,7 +151,7 @@ impl AgentManager {
             let mut resume = cancelled && agent.resume_after_stop;
             agent.running = false; agent.resume_after_stop = false;
             let settings = manager.inner.settings.get();
-            let usage = manager.context_usage(&settings, &agent.model, agent.tokens);
+            let usage = manager.context_usage(&settings, &agent.model, agent.tokens, agent.context_window);
             let mut queue = content.transcript.as_ref().unwrap().queue.clone();
             queue.run_id = None;
             if (cancelled || result.is_err()) && !resume { queue.paused = true; }
@@ -372,7 +374,7 @@ impl AgentManager {
                 runtime.content.lock().await.append(id, json!({"type":"message","message":result})).await?;
             }
             for attachment in attachments { runtime.content.lock().await.append(id, attachment).await?; }
-            self.set_runtime_state(id, runtime, SessionStatus::Running, None, Some(self.context_usage(&self.inner.settings.get(), &selected, completion.tokens)));
+            self.set_runtime_state(id, runtime, SessionStatus::Running, None, Some(self.context_usage(&self.inner.settings.get(), &selected, completion.tokens, None)));
         }
     }
 
@@ -501,8 +503,8 @@ impl AgentManager {
         let mut unresolved_providers = Vec::new();
         if enabled {
             models.insert(format!("{}/default", antigravity::PROVIDER), Some("Antigravity CLI default".into()));
-            let available = self.inner.antigravity_models.read().unwrap_or_else(|error| error.into_inner());
-            if let Some(available) = available.as_ref() { models.extend(available.iter().cloned()); }
+            let catalog = self.inner.antigravity_catalog.read().unwrap_or_else(|error| error.into_inner());
+            if let Some(available) = catalog.models.as_ref() { models.extend(available.iter().cloned()); }
             else { unresolved_providers.push(antigravity::PROVIDER.into()); }
         }
         for provider in settings.providers.keys() {
@@ -522,6 +524,7 @@ impl AgentManager {
     pub(crate) async fn run_builtin_command(&self, id: &str, runtime: &Arc<SessionRuntime>, name: &str, arguments: &str) -> Result<PromptOutcome> {
         let mut content = runtime.content.lock().await;
         if content.agent.as_ref().unwrap().running && matches!(name, "model" | "thinking" | "compact") { bail!("Stop the current run before changing /{name}"); }
+        let mut close_antigravity = None;
         let notice = match name {
             "model" => {
                 let model: SessionModel = arguments.parse().map_err(anyhow::Error::msg)?;
@@ -531,14 +534,16 @@ impl AgentManager {
                 self.set_settings(settings.revision, settings).await?;
                 let settings = self.inner.settings.get();
                 let level = settings.agent.model_thinking_levels.get(arguments).unwrap_or(&settings.agent.thinking_level).clone();
+                close_antigravity = content.agent.as_mut().and_then(|agent| agent.antigravity.take());
                 content.append(id,json!({"type":"model_change","provider":model.provider,"modelId":model.model_id,"thinkingLevel":level})).await?;
                 self.schedule_catalog(&model);
-                let usage = self.context_usage(&settings, &model, None);
+                let usage = self.context_usage(&settings, &model, None, None);
                 self.set_runtime_state(id, runtime, SessionStatus::Idle, None, Some(usage));
                 format!("Model set to {arguments}. New chats will use it too.")
             }
             "thinking" => {
                 if !crate::settings::LEVELS.contains(&arguments) { bail!("Usage: /thinking <off|minimal|low|medium|high|xhigh|max>"); }
+                close_antigravity = content.agent.as_mut().and_then(|agent| agent.antigravity.take());
                 content.append(id, json!({"type":"thinking_level_change","thinkingLevel":arguments})).await?;
                 content.agent.as_mut().unwrap().thinking = arguments.into(); format!("Thinking level set to {arguments}.")
             }
@@ -563,7 +568,9 @@ impl AgentManager {
             }
             _ => bail!("Unknown command /{name}"),
         };
-        drop(content); self.broadcast_sessions().await;
+        drop(content);
+        if let Some(live) = close_antigravity { live.close().await; }
+        self.broadcast_sessions().await;
         Ok(PromptOutcome { disposition:PromptDisposition::Handled, notice:Some(notice) })
     }
 }

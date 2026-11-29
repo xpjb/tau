@@ -68,7 +68,7 @@ impl Fixture {
         let tcp=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let udp=std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let config=taud::Config {bind:tcp,transfer_bind:match udp {SocketAddr::V4(a)=>a,_=>unreachable!()},transfer_bind_v6:None,
-            settings_path:source.path().join("settings.json"),import_pi_dir:None,codex_auth_source:None,
+            settings_path:source.path().join("settings.json"),import_pi_dir:None,codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,
             cwd:source.path().into(),database_path:source.path().join("tau.sqlite3"),telemetry_path:source.path().join("crashes.jsonl"),
             attachment_root:source.path().join("outbox"),upload_root:source.path().join("uploads")};
         let daemon=tokio::spawn(async move {taud::run(config).await.unwrap()});

@@ -35,6 +35,8 @@ pub struct Event {
     pub timestamp_ms: Option<u64>,
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_state: Option<crate::blocks::ToolState>,
     pub stop_reason: Option<String>,
     pub error_message: Option<String>,
     pub is_error: bool,

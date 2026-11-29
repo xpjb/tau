@@ -117,6 +117,7 @@ impl EventProjection for Event {
             timestamp_ms: message.get("timestamp").and_then(Value::as_u64),
             tool_call_id: message.get("toolCallId").and_then(Value::as_str).map(str::to_owned),
             tool_name: message.get("toolName").and_then(Value::as_str).map(str::to_owned),
+            tool_state: None,
             stop_reason: message.get("stopReason").and_then(Value::as_str).map(str::to_owned),
             error_message: message.get("errorMessage").and_then(Value::as_str).map(str::to_owned),
             is_error: message.get("isError").and_then(Value::as_bool).unwrap_or(false), attachment: None,
@@ -174,6 +175,8 @@ impl EventProjection for Event {
                 });
                 self.tool_call_id = block.get("id").and_then(Value::as_str).map(str::to_owned);
                 self.tool_name = block.get("name").and_then(Value::as_str).map(str::to_owned);
+                self.tool_state = block.get("toolState").and_then(|v| serde_json::from_value(v.clone()).ok());
+                if self.tool_state == Some(tau_net::blocks::ToolState::Failed) { self.is_error = true; }
                 EventKind::Tool
             }
             Some("externalToolResult") => {

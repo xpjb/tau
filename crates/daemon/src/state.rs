@@ -27,6 +27,8 @@ pub struct StoredSession {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
     pub needs_turn: bool,
     pub head: Option<String>,
     pub next_order: u64,
@@ -204,7 +206,7 @@ impl StateStore {
             let id = requested_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let now = activity(&tx)?;
             let mut session = StoredSession { title:"New chat".into(), project_id, project_prompt, starter:true, parent_id:None, model:model.clone(), thinking:thinking.clone(),
-                created_at_ms:now, updated_at_ms:now, tokens:None, needs_turn:false, head:None, next_order:0, revision:0 };
+                created_at_ms:now, updated_at_ms:now, tokens:None, context_window:None, needs_turn:false, head:None, next_order:0, revision:0 };
             let entry = json!({"id":uuid::Uuid::new_v4().to_string(),"type":"model_change","parentId":null,
                 "timestamp":chrono::Utc::now().to_rfc3339(),"provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking});
             session.head = entry["id"].as_str().map(str::to_owned);
@@ -400,7 +402,7 @@ impl StateStore {
             let model: Value = serde_json::from_str(&model)?;
             session.model = SessionModel { provider:model["provider"].as_str().context("No fork provider")?.into(),model_id:model["modelId"].as_str().context("No fork model")?.into() };
             let thinking: String = tx.query_row("SELECT json_extract(data,'$.thinkingLevel') FROM entries WHERE session_id=?1 AND kind IN ('model_change','thinking_level_change') ORDER BY position DESC LIMIT 1",[&child],|row| row.get(0))?;
-            session.thinking = thinking; session.tokens = None;
+            session.thinking = thinking; session.tokens = None; session.context_window = None;
             let message: Option<String> = tx.query_row("SELECT json_extract(data,'$.message') FROM entries WHERE session_id=?1 AND kind='message' ORDER BY position DESC LIMIT 1",[&child],|row| row.get(0)).optional()?;
             session.needs_turn = false;
             if let Some(raw) = message { apply_entry(&mut session,&json!({"type":"message","message":serde_json::from_str::<Value>(&raw)?}))?; }
@@ -441,7 +443,7 @@ impl StateStore {
                 let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}",model.provider,model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
                 let mut session = StoredSession { title:old["title"].as_str().unwrap_or("Unnamed chat").into(),project_id:tau_net::general_project_id(),project_prompt:String::new(),starter:false,
                     parent_id:old["parent_id"].as_str().filter(|parent| sessions.contains_key(*parent)).map(str::to_owned),model,thinking,
-                    created_at_ms:old["created_at_ms"].as_u64().unwrap_or(0),updated_at_ms:old["updated_at_ms"].as_u64().unwrap_or(0),tokens:None,needs_turn:false,head:None,next_order:0,revision:0 };
+                    created_at_ms:old["created_at_ms"].as_u64().unwrap_or(0),updated_at_ms:old["updated_at_ms"].as_u64().unwrap_or(0),tokens:None,context_window:None,needs_turn:false,head:None,next_order:0,revision:0 };
                 let mut records = HashMap::new(); let mut head = None;
                 if let Some(path) = old["session_file"].as_str() {
                     let mut options = std::fs::OpenOptions::new(); options.read(true);
@@ -540,6 +542,7 @@ fn apply_entry(session: &mut StoredSession, entry: &Value) -> Result<()> {
             session.model = SessionModel { provider:entry["provider"].as_str().context("No provider")?.into(), model_id:entry["modelId"].as_str().context("No model")?.into() };
             if let Some(level) = entry["thinkingLevel"].as_str() { session.thinking = level.into(); }
             session.tokens = None;
+            session.context_window = None;
         }
         "thinking_level_change" => session.thinking = entry["thinkingLevel"].as_str().context("No thinking level")?.into(),
         "compaction" => session.tokens = None,
@@ -552,6 +555,7 @@ fn apply_entry(session: &mut StoredSession, entry: &Value) -> Result<()> {
                         || message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "toolCall"));
                     session.tokens = message["tauModelMessage"]["usage"]["total_tokens"].as_u64()
                         .or_else(|| message["tauContextTokens"].as_u64());
+                    session.context_window = message["tauContextWindow"].as_u64().or(session.context_window);
                 }
                 _ => {},
             }

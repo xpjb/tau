@@ -45,7 +45,7 @@ pub fn populate(c: &mut Controller) -> Result<()> {
         (EventRole::Assistant,EventKind::Thinking,"Review the existing client and keep local work safe across reconnects."),
         (EventRole::Assistant,EventKind::Tool,"cargo nextest run --workspace"),
         (EventRole::Assistant,EventKind::Text,"## Native, end to end\n\nThe new client uses **Chad** for the platform layer and **Sanscale** for text. No JVM is needed on desktop.\n\n| Component | Direction |\n| --- | --- |\n| Protocol | Shared Rust types |\n| Files | Verified QUIC downloads |\n| Markdown | Incremental parsing and layout |\n\n### Stream without the jump\n\nParagraphs, **bold**, *emphasis*, `code`, and tables are rendered as each chunk arrives—not only when the assistant finishes.\n\n```rust\nmessage.append(delta)?;\nview.sync(&message, &mut text, faces, theme, width, size);\n```\n\nLocal drafts survive restarts. Unconfirmed sends remain visible and are **never replayed automatically**."),
-    ].into_iter().enumerate(){events.push(Event {id:format!("event-{i}"),order:i as u64,entry_id:format!("entry-{i}"),phase:if i==3{EventPhase::Live}else{EventPhase::Saved},origin:Origin::default(),role,kind,text:text.into(),timestamp:None,timestamp_ms:None,tool_call_id:None,tool_name:if kind==EventKind::Tool{Some("bash".into())}else{None},stop_reason:None,error_message:None,is_error:false,attachment:None});}
+    ].into_iter().enumerate(){events.push(Event {id:format!("event-{i}"),order:i as u64,entry_id:format!("entry-{i}"),phase:if i==3{EventPhase::Live}else{EventPhase::Saved},origin:Origin::default(),role,kind,text:text.into(),timestamp:None,timestamp_ms:None,tool_call_id:None,tool_name:if kind==EventKind::Tool{Some("bash".into())}else{None},tool_state:None,stop_reason:None,error_message:None,is_error:false,attachment:None});}
     c.preview(&("demo"), events, QueueState::default(), None)?;
     c.connection = "Offline preview".into();
     Ok(())
@@ -61,7 +61,7 @@ pub fn populate_downloads(c: &mut Controller) -> Result<()> {
         (8,"tau-beta-installer.zip",Some(12*1024*1024))] {
         events.push(Event {id:format!("event-{order}"),order,entry_id:format!("entry-{order}"),
             phase:EventPhase::Saved,origin:Origin::default(),role:EventRole::Assistant,kind:EventKind::Text,
-            text:String::new(),timestamp:None,timestamp_ms:None,tool_call_id:None,tool_name:None,
+            text:String::new(),timestamp:None,timestamp_ms:None,tool_call_id:None,tool_name:None,tool_state:None,
             stop_reason:None,error_message:None,is_error:false,
             attachment:Some(ChatAttachment {source_path:None,kind:AttachmentKind::File,
                 file_name:name.into(),caption:Some("A file sent with this chat".into()),size})});

@@ -19,6 +19,14 @@ use crate::usage::{UsageReader, UsageResult};
 
 const EVENT_BUFFER: usize = 64;
 
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AntigravityCatalog {
+    pub models: Option<Vec<(String, Option<String>)>>,
+    #[serde(default)]
+    pub windows: HashMap<String, u64>,
+}
+
 pub struct PromptOutcome { pub disposition: PromptDisposition, pub notice: Option<String> }
 #[derive(Clone)]
 pub struct AgentManager { pub(crate) inner: Arc<ManagerInner> }
@@ -31,7 +39,7 @@ pub(crate) struct ManagerInner {
     pub auth: AuthStore,
     pub projects: Mutex<()>,
     pub catalog: ModelCatalog,
-    pub antigravity_models: StdRwLock<Option<Vec<(String, Option<String>)>>>,
+    pub antigravity_catalog: StdRwLock<AntigravityCatalog>,
     pub usage: UsageReader,
     pub catalog_requests: Semaphore,
     pub agent_runs:Semaphore,
@@ -72,16 +80,23 @@ impl AgentManager {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
         let auth = AuthStore::new(config.settings_path.with_file_name("auth.json"), http.clone()).shared_codex(config.codex_auth_source.clone());
         let catalog = ModelCatalog::load(config.settings_path.with_file_name("model-catalog.json")).await;
+        let antigravity_catalog = tokio::fs::read(config.settings_path.with_file_name("antigravity-catalog.json")).await.ok()
+            .and_then(|bytes| (bytes.len() <= 2 * 1024 * 1024).then(|| serde_json::from_slice::<AntigravityCatalog>(&bytes).ok()).flatten())
+            .unwrap_or_default();
         let files = Arc::new(tau_code_viewer::filesystem::FileSystem::new(config.cwd.clone()));
         Ok(Self { inner: Arc::new(ManagerInner { files, config, state, settings, http, auth,
-            projects: Mutex::new(()), catalog, antigravity_models: StdRwLock::new(None), usage:UsageReader::default(), catalog_requests: Semaphore::new(2), agent_runs:Semaphore::new(8), title_requests:Semaphore::new(2), block_imports: Arc::new(Semaphore::new(2)), upload_finishes:Mutex::new(HashMap::new()),upload_publication:Mutex::new(()),
+            projects: Mutex::new(()), catalog, antigravity_catalog: StdRwLock::new(antigravity_catalog), usage:UsageReader::default(), catalog_requests: Semaphore::new(2), agent_runs:Semaphore::new(8), title_requests:Semaphore::new(2), block_imports: Arc::new(Semaphore::new(2)), upload_finishes:Mutex::new(HashMap::new()),upload_publication:Mutex::new(()),
             runtimes: Mutex::new(HashMap::new()), events: broadcast::channel(EVENT_BUFFER).0, shutting_down: AtomicBool::new(false),state_clock:std::sync::atomic::AtomicU64::new(0),#[cfg(test)] settle_gate:std::sync::Mutex::new(None),deleting:std::sync::Mutex::new(HashSet::new()) }) })
     }
     pub(crate) fn context_window(&self, settings: &Settings, model: &SessionModel) -> Option<u64> {
-        self.inner.catalog.capacity(settings, model)
+        if model.provider == antigravity::PROVIDER {
+            self.inner.antigravity_catalog.read().unwrap_or_else(|e| e.into_inner()).windows.get(&model.model_id).copied()
+        } else {
+            self.inner.catalog.capacity(settings, model)
+        }
     }
-    pub(crate) fn context_usage(&self, settings: &Settings, model: &SessionModel, tokens: Option<u64>) -> Option<ContextUsage> {
-        let context_window = self.inner.catalog.capacity(settings, model);
+    pub(crate) fn context_usage(&self, settings: &Settings, model: &SessionModel, tokens: Option<u64>, window: Option<u64>) -> Option<ContextUsage> {
+        let context_window = window.or_else(|| self.context_window(settings, model));
         (tokens.is_some() || context_window.is_some()).then_some(ContextUsage { tokens, context_window })
     }
     pub(crate) fn schedule_model_catalog(&self) {
@@ -131,13 +146,13 @@ impl AgentManager {
         let runtimes = self.inner.runtimes.lock().await.iter().map(|(id, runtime)| (id.clone(), runtime.clone())).collect::<Vec<_>>();
         for (id, runtime) in runtimes {
             let content = runtime.content.lock().await;
-            let (model, tokens) = if let Some(agent) = &content.agent {
-                (agent.model.clone(), agent.tokens)
+            let (model, tokens, window) = if let Some(agent) = &content.agent {
+                (agent.model.clone(), agent.tokens, agent.context_window)
             } else if let Ok(Some(stored)) = self.inner.state.get(&id).await {
-                (stored.model, stored.tokens)
+                (stored.model, stored.tokens, stored.context_window)
             } else { continue; };
             if model.provider != provider { continue; }
-            let usage = self.context_usage(&self.inner.settings.get(), &model, tokens);
+            let usage = self.context_usage(&self.inner.settings.get(), &model, tokens, window);
             let mut state = runtime.state.write().unwrap_or_else(|e| e.into_inner());
             if state.context_usage == usage { continue; }
             state.context_usage = usage;
@@ -160,13 +175,33 @@ impl AgentManager {
         models.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         models.dedup_by(|a, b| a.0 == b.0);
         let count = models.len();
-        let mut available = self.inner.antigravity_models.write().unwrap_or_else(|error| error.into_inner());
-        if available.as_ref() != Some(&models) {
-            *available = Some(models);
-            drop(available);
+        let save = {
+            let mut catalog = self.inner.antigravity_catalog.write().unwrap_or_else(|error| error.into_inner());
+            if catalog.models.as_ref() != Some(&models) {
+                catalog.models = Some(models);
+                serde_json::to_vec(&*catalog).ok()
+            } else { None }
+        };
+        if let Some(bytes) = save {
+            let path = self.inner.config.settings_path.with_file_name("antigravity-catalog.json");
+            tokio::spawn(async move { let _ = crate::settings::atomic_write(&path, &bytes).await; });
             let _ = self.inner.events.send(ServerMessage::ModelCatalog { catalog: self.model_catalog() });
         }
         count
+    }
+    pub(crate) fn record_antigravity_window(&self, model_id: &str, window: u64) {
+        if !(1024..=100_000_000).contains(&window) { return; }
+        let save = {
+            let mut catalog = self.inner.antigravity_catalog.write().unwrap_or_else(|error| error.into_inner());
+            if catalog.windows.get(model_id) != Some(&window) && catalog.windows.len() < 512 {
+                catalog.windows.insert(model_id.to_owned(), window);
+                serde_json::to_vec(&*catalog).ok()
+            } else { None }
+        };
+        if let Some(bytes) = save {
+            let path = self.inner.config.settings_path.with_file_name("antigravity-catalog.json");
+            tokio::spawn(async move { let _ = crate::settings::atomic_write(&path, &bytes).await; });
+        }
     }
     pub async fn refresh_model_catalog(&self, provider: &str) -> Result<String> {
         let settings = self.inner.settings.get();
@@ -176,9 +211,9 @@ impl AgentManager {
             let cancel = tokio_util::sync::CancellationToken::new();
             let config = &self.inner.config;
             let mut client = antigravity::Client::connect(config, Duration::from_secs(settings.agent.http_idle_timeout_seconds), &cancel).await?;
-            let (id, session, _) = client.session(config, None, &cancel).await?;
+            let (id, session, _) = client.session(config, None, "", &cancel).await?;
             let count = self.publish_antigravity_models(&session);
-            client.close(&id, &cancel).await;
+            client.shutdown(Some(&id)).await;
             return Ok(format!("Refreshed {provider} model catalog: {count} models"));
         }
         let config = settings.providers.get(provider).context("Configure this provider in daemon settings first")?.clone();
@@ -271,7 +306,8 @@ impl AgentManager {
         let (state,revision)={let runtimes=self.inner.runtimes.lock().await;let state=runtimes.get(id).map(|runtime|runtime.snapshot());
             let revision=state.as_ref().map_or_else(||self.inner.state_clock.load(Ordering::Acquire),|s|s.revision);(state,revision)};
         let tokens=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.tokens).or(stored.tokens);
-        let usage = self.context_usage(&self.inner.settings.get(),&stored.model,tokens);
+        let window=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.context_window).or(stored.context_window);
+        let usage = self.context_usage(&self.inner.settings.get(),&stored.model,tokens,window);
         Ok(ServerMessage::SessionState { revision,restore_review:Some(restore_review),session_id:id.into(),status:state.as_ref().map_or(SessionStatus::Sleeping,|s|s.status),
             detail:if restore_review {Some("Restored history: review external effects before execution".into())} else {state.as_ref().and_then(|s|s.detail.clone())},context_usage:usage })
     }
@@ -478,8 +514,10 @@ impl AgentManager {
             content.agent.as_mut().and_then(|agent| { agent.stop(); agent.task.take() })
         };
         if let Some(task) = task && let Err(error) = task.await { warn!(%error, "Agent task stopped unexpectedly"); }
+        let live = runtime.content.lock().await.agent.as_mut().and_then(|agent| agent.antigravity.take());
+        if let Some(live) = live { live.close().await; }
         let mut content = runtime.content.lock().await;
-        let usage = content.agent.as_ref().and_then(|agent| self.context_usage(&self.inner.settings.get(), &agent.model, agent.tokens));
+        let usage = content.agent.as_ref().and_then(|agent| self.context_usage(&self.inner.settings.get(), &agent.model, agent.tokens, agent.context_window));
         content.agent = None; content.transcript = None;
         self.set_runtime_state(id, runtime, SessionStatus::Sleeping, None, Some(usage));
     }
@@ -538,13 +576,14 @@ impl AgentManager {
         queue.run_id = None;
         if !queue.requests.is_empty() || stored.needs_turn { queue.paused = true; }
         let detail = (queue.paused && (stored.needs_turn || !queue.requests.is_empty())).then(|| "Pending work is paused; resume when ready".to_owned());
-        let usage = self.context_usage(&settings, &stored.model, stored.tokens);
+        let usage = self.context_usage(&settings, &stored.model, stored.tokens, stored.context_window);
         // The agent needs only the durable queue/head, not display history.
         // Provider context is loaded by the owned run *after* acceptance.
         let generation = format!("{}:{id}",self.inner.state.block_cursor().await?.lineage);
         content.transcript = Some(Transcript::new(generation,stored.head,stored.next_order,queue));
         content.agent = Some(AgentSession { store:self.inner.state.clone(), revision:stored.revision, model:stored.model, thinking:stored.thinking,
-            running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens, needs_turn:stored.needs_turn });
+            running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens,
+            context_window:stored.context_window, needs_turn:stored.needs_turn, antigravity:None });
         self.set_runtime_state(id,runtime,SessionStatus::Idle,detail,Some(usage)); Ok(())
     }
     pub(crate) fn set_runtime_state(&self, id: &str, runtime: &Arc<SessionRuntime>, status: SessionStatus, detail: Option<String>, usage: Option<Option<ContextUsage>>) {

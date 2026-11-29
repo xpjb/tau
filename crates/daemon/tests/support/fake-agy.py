@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
 import json
+import os
 from pathlib import Path
 import sys
 import time
 import uuid
 
-assert sys.argv[1] == "acp" and sys.argv[3:] == ["--disable-telemetry"]
+assert sys.argv[1] == "acp"
 assert sys.argv[2] in ("--sandbox", "--dangerously-skip-permissions")
+assert sys.argv[3] == "--disable-telemetry"
 host_tools = sys.argv[2] == "--dangerously-skip-permissions"
+gemini_dir = None
+if len(sys.argv) == 6:
+    assert sys.argv[4] == "--gemini-dir"
+    gemini_dir = sys.argv[5]
+else:
+    assert len(sys.argv) == 4
+
+
+def log_wire(frame):
+    with open("wire.jsonl", "a") as log:
+        log.write(json.dumps(frame) + "\n")
 
 
 def send(**frame):
     print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
 
+
+log_wire({"method": "process/start", "pid": os.getpid(), "home": os.environ.get("HOME", ""), "gemini_dir": gemini_dir})
 
 session = None
 model = "default"
@@ -44,14 +59,19 @@ def update(update_type, **data):
 
 for line in sys.stdin:
     request = json.loads(line)
-    with open("wire.jsonl", "a") as log:
-        log.write(line)
+    log_wire(request)
     method = request.get("method")
     params = request.get("params", {})
     call = request.get("id")
     if method == "initialize":
         assert params["protocolVersion"] == 1
-        send(id=call, result={"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"resume": {}, "close": {}}}})
+        send(id=call, result={
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": {"resume": {}, "close": {}},
+                "_meta": {"antigravity": {"tier": True, "systemPrompt": {"append": True}}},
+            },
+        })
     elif method in ("session/new", "session/resume"):
         assert Path(params["cwd"]) == Path.cwd() and params["mcpServers"] == []
         if Path("needs-login").exists():
@@ -70,7 +90,9 @@ for line in sys.stdin:
         prompt_id = call
         text = params["prompt"][-1]["text"]
         update("agent_thought_chunk", content={"type": "text", "text": "Thinking π"})
-        update("tool_call", toolCallId="fixture", title="Run fixture", status="pending", kind="execute")
+        update("tool_call", toolCallId="read-1", name="read_file", title="Read config", status="pending", kind="read")
+        update("tool_call_update", toolCallId="read-1", status="completed")
+        update("tool_call", toolCallId="fixture", name="run_command", title="Run fixture", status="pending", kind="execute")
         if not host_tools:
             send(id="permission", method="session/request_permission", params={"sessionId": session, "options": [
                 {"optionId": "allow", "kind": "allow_always"}, {"optionId": "deny", "kind": "reject_once"},
@@ -98,5 +120,5 @@ for line in sys.stdin:
             assert Path("release-first").exists()
         if text != "wait for stop":
             update("agent_message_chunk", content={"type": "text", "text": " — done"})
-            update("usage_update", used=24, size=1000)
+            update("usage_update", used=24, size=1048576)
             send(id=prompt_id, result={"stopReason": "end_turn"})

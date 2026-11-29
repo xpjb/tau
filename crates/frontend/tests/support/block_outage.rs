@@ -87,7 +87,7 @@ async fn outage(duration: Duration, progress_budget: Duration, downloads: bool) 
     for scope in ["foreground", "background"] {
         let e = Event { id: "reply".into(), entry_id: "reply".into(), order: 0, phase: EventPhase::Live, origin: Origin::default(),
             role: EventRole::Assistant, kind: EventKind::Text, text: String::new(), timestamp: None, timestamp_ms: None,
-            tool_call_id: None, tool_name: None, stop_reason: None, error_message: None, is_error: false, attachment: None };
+            tool_call_id: None, tool_name: None, tool_state: None, stop_reason: None, error_message: None, is_error: false, attachment: None };
         for (id, order, kind, meta, sealed, bytes) in [
             ("reply", 0, BlockKind::Text, serde_json::json!({"event":e}), false, b"verified prefix".to_vec()),
             ("@queue", i64::MAX as u64, BlockKind::Queue, serde_json::json!({}), true, serde_json::to_vec(&QueueState::native()).unwrap()),
@@ -103,7 +103,7 @@ async fn outage(duration: Duration, progress_budget: Duration, downloads: bool) 
         use sha2::Digest;
         let e = Event { id: "file-card".into(), entry_id: "outage-file".into(), order: 1, phase: EventPhase::Saved, origin: Origin::default(),
             role: EventRole::Assistant, kind: EventKind::Text, text: String::new(), timestamp: None, timestamp_ms: None,
-            tool_call_id: None, tool_name: None, stop_reason: None, error_message: None, is_error: false,
+            tool_call_id: None, tool_name: None, tool_state: None, stop_reason: None, error_message: None, is_error: false,
             attachment:Some(ChatAttachment { source_path:None, kind:AttachmentKind::File, file_name:"outage.bin".into(), caption:None, size:Some(file.len() as u64) }) };
         tau_block_store::put(&tx,"foreground",BlockHeader { id:e.id.clone(), parent:None, order:1, kind:BlockKind::Text,
             meta:serde_json::json!({"event":e}), version:0, length:0, sealed:true, revision:0 },b"").unwrap();

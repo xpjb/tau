@@ -310,7 +310,7 @@ async fn remote_picker_results_wake_and_repaint_without_input_or_polling_frames(
     std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
     let mut daemon = tokio::spawn(taud::run(taud::Config {
         bind: tcp, transfer_bind: match udp { std::net::SocketAddr::V4(a) => a, _ => unreachable!() }, transfer_bind_v6: None,
-        settings_path, import_pi_dir: None, codex_auth_source: None, cwd,
+        settings_path, import_pi_dir: None, codex_auth_source: None, antigravity_bin: None, antigravity_home: None, antigravity_host_tools: false, cwd,
         database_path: root.path().join("daemon.sqlite3"), telemetry_path: root.path().join("crashes.jsonl"),
         attachment_root: root.path().join("outbox"), upload_root: root.path().join("uploads"),
     }));

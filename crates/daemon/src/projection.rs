@@ -60,6 +60,9 @@ fn event_inner(db:&Connection,session:&str,value:&Event,append_from:Option<usize
         Ok(())
     };
     let mut attributes=json!({"event":meta});
+    if value.kind == EventKind::Tool && let Some(state) = value.tool_state {
+        attributes["toolState"] = json!(state);
+    }
     // Authenticated metadata certifies an exact body without echoing that body
     // back to its author. Additive metadata: older replicas may still fetch it.
     if value.role == EventRole::User && value.kind == EventKind::Text && sealed {

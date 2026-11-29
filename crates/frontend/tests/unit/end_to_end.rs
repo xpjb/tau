@@ -123,7 +123,7 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
         bind: port,
         transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None,
         settings_path: root.join("settings.json"),
-        import_pi_dir: None, codex_auth_source:None,
+        import_pi_dir: None, codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false,
         cwd: root.into(),
         database_path: root.join("tau.sqlite3"),
         telemetry_path: root.join("crash.jsonl"),
@@ -496,7 +496,7 @@ async fn projects_sync_between_real_clients_preserve_drafts_and_recover_selectio
     let server = tempfile::tempdir().unwrap();
     let root = server.path();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let config = taud::Config { bind:port, transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root.join("settings.json"), import_pi_dir:None, codex_auth_source:None, cwd:root.into(), database_path:root.join("tau.sqlite3"),
+    let config = taud::Config { bind:port, transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root.join("settings.json"), import_pi_dir:None, codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root.into(), database_path:root.join("tau.sqlite3"),
         telemetry_path:root.join("crashes.jsonl"), attachment_root:root.join("outbox"), upload_root:root.join("uploads") };
     let task = tokio::spawn(taud::run(config));
     let a_root = tempfile::tempdir().unwrap(); let b_root = tempfile::tempdir().unwrap();

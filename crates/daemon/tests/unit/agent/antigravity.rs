@@ -1,6 +1,6 @@
 use super::{AgentManager, Client, Config, Settings, StateStore, Value, json, serve};
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
-use tau_net::SessionStatus;
+use tau_net::{ContextUsage, SessionStatus, blocks::ToolState};
 
 async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) {
     let root = tempfile::tempdir().unwrap();
@@ -20,6 +20,7 @@ async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) 
         attachment_root: path.join("outbox"), upload_root: path.join("uploads"),
     };
     let mut settings = Settings::default();
+    settings.agent.system_prompt = "Custom Tau system instructions".into();
     settings.daemon.generate_titles = true;
     settings.daemon.idle_timeout_seconds = 0;
     std::fs::write(&config.settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
@@ -72,23 +73,47 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     let events = page["events"].as_array().unwrap();
     assert!(events.iter().any(|e| e["phase"] == "saved" && e["text"] == "Streamed queued second with gemini-fixture — done"));
     assert!(events.iter().any(|e| e["kind"] == "thinking" && e["text"] == "Thinking π"));
-    let call = events.iter().find(|e| e["kind"] == "tool" && e["toolName"] == "Antigravity · completed" && e["text"] == "Run fixture").unwrap();
+    let read_call = events.iter().find(|e| e["kind"] == "tool" && e["toolName"] == "read_file" && e["text"] == "Read config").unwrap();
+    assert_eq!(read_call["toolState"], "completed");
+    let call = events.iter().find(|e| e["kind"] == "tool" && e["toolName"] == "run_command" && e["text"] == "Run fixture").unwrap();
+    assert_eq!(call["toolState"], "completed");
     assert!(events.iter().any(|e| e["role"] == "tool" && e["toolCallId"] == call["toolCallId"]
         && e["text"] == "Fixture shell output\nExit code: 0" && e["isError"] == false));
     let transcript = manager.inner.state.get(&id).await.unwrap().unwrap();
     assert!(!transcript.needs_turn, "external tool activity is not a new Tau tool request");
     assert_eq!(transcript.tokens, Some(24));
+    assert_eq!(transcript.context_window, Some(1_048_576));
+    assert_eq!(manager.runtime(&id).await.unwrap().snapshot().context_usage,
+        Some(ContextUsage { tokens: Some(24), context_window: Some(1_048_576) }));
+    let starts = wire(&config.cwd, "process/start");
+    assert_eq!(starts.len(), 2, "Catalog refresh + one persistent worker reused across both turns");
+    assert_eq!(starts[1]["gemini_dir"], config.antigravity_home.as_ref().unwrap().join(".gemini").to_string_lossy().as_ref());
+    if let Some(host_home) = std::env::var_os("HOME") {
+        assert_eq!(starts[1]["home"], host_home.to_string_lossy().as_ref());
+    }
+    let news = wire(&config.cwd, "session/new");
+    assert_eq!(news[1]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"], "Custom Tau system instructions");
     let first = wire(&config.cwd, "session/prompt");
     assert_eq!(first.len(), 2, "Automatic titles must not open an agent turn");
     let session = &first[0]["params"]["sessionId"];
     assert_eq!(first[1]["params"]["sessionId"], *session);
+    assert_eq!(first[0]["params"]["prompt"], json!([{"type":"text","text":"hold first"}]));
     assert_eq!(first[1]["params"]["prompt"], json!([{"type":"text","text":"queued second"}]));
     manager.shutdown().await;
     server.abort();
     drop(client);
     drop(manager);
 
-    let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
+    let store = StateStore::load(config.database_path.clone()).await.unwrap();
+    let manager = AgentManager::new(config.clone(), store).await.unwrap();
+    assert!(manager.model_catalog().models.iter().any(|model| model.value == "antigravity/gemini-fixture"),
+        "Discovered Antigravity models must persist across daemon restarts");
+    let id_for_check = id.clone();
+    let read_id = read_call["id"].as_str().unwrap().to_owned();
+    let recovered = manager.inner.state.read(move |db| {
+        Ok(tau_block_store::header(db, &id_for_check, &read_id)?.and_then(|h| h.tool_state()))
+    }).await.unwrap();
+    assert_eq!(recovered, Some(ToolState::Completed), "Completed non-shell tool must not become interrupted on restart");
     manager.prompt(&id, "after restart", "third").await.unwrap();
     state(&manager, &id, SessionStatus::Idle).await;
     let fork = manager.clone_session(&id).await.unwrap();
@@ -101,13 +126,14 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert!(prompts[3]["params"]["prompt"][0]["text"].as_str().unwrap().contains("Streamed after restart"));
     assert_eq!(prompts[3]["params"]["prompt"][1]["text"], "different chat");
     std::fs::write(config.cwd.join("missing-cache"), "").unwrap();
+    manager.close_session(&id).await.unwrap();
     manager.prompt(&id, "lost CLI cache", "cache").await.unwrap();
     state(&manager, &id, SessionStatus::Idle).await;
     let prompts = wire(&config.cwd, "session/prompt");
     assert_eq!(prompts.len(), 5);
     assert_ne!(prompts[4]["params"]["sessionId"], *session);
     assert!(prompts[4]["params"]["prompt"][0]["text"].as_str().unwrap().contains("Streamed after restart"));
-    assert_eq!(wire(&config.cwd, "session/set_config_option").len(), 5, "Chosen model must be set after every open, including resume");
+    assert_eq!(wire(&config.cwd, "session/set_config_option").len(), 4, "Chosen model must be set after every fresh session open/resume");
     manager.shutdown().await;
 }
 
@@ -142,6 +168,10 @@ async fn login_and_unconfirmed_stop_pause_without_retrying_or_reusing_an_uncommi
     let saved = manager.inner.state.entry(&id, &last).await.unwrap();
     assert_eq!(saved["message"]["stopReason"], "aborted");
     assert!(saved["message"]["tauAntigravitySession"].is_null());
+    let blocks = saved["message"]["content"].as_array().unwrap();
+    assert!(blocks.iter().any(|b| b["type"] == "externalToolResult" && b["isError"] == true && b["text"] == "Permission rejected by Tau policy"));
+    let starts = wire(&config.cwd, "process/start");
+    assert_eq!(starts[0]["home"], config.antigravity_home.as_ref().unwrap().to_string_lossy().as_ref());
     manager.prompt(&id, "new direction", "next").await.unwrap();
     manager.queue_control(&id, &generation, "continue", tau_net::QueueOperation::Resume { run_id: None }).await.unwrap();
     state(&manager, &id, SessionStatus::Idle).await;

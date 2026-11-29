@@ -484,9 +484,10 @@ impl AgentManager {
                 let state=runtimes.get(&id).map(|runtime|runtime.snapshot());
                 states.insert(id.clone(),state.as_ref().map_or(cold_revision,|s|s.revision));
                 let tokens=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.tokens).or(stored.tokens);
+                let window=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.context_window).or(stored.context_window);
                 sessions.push(SessionSummary {id,title:stored.title,project_id:stored.project_id,starter:stored.starter,parent_id:stored.parent_id,model:Some(stored.model.clone()),thinking_level:Some(stored.thinking),
                     status:state.as_ref().map(|s|s.status).unwrap_or(SessionStatus::Sleeping),detail:state.as_ref().and_then(|s|s.detail.clone()),
-                    context_usage:self.context_usage(&settings,&stored.model,tokens),created_at_ms:stored.created_at_ms,updated_at_ms:stored.updated_at_ms});
+                    context_usage:self.context_usage(&settings,&stored.model,tokens,window),created_at_ms:stored.created_at_ms,updated_at_ms:stored.updated_at_ms});
             }
             Ok(ServerMessage::SessionPage {catalog_id,revision,after,next,sessions,states})
         }

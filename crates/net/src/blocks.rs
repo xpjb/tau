@@ -57,7 +57,7 @@ impl BlockHeader {
 /// Native addresses and public tool metadata; provider call IDs are not UI identity.
 pub fn tool_input_id(tool: &str) -> String { format!("{tool}/input") }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolState { Writing, Running, Completed, Failed, Interrupted }
 impl ToolState {
