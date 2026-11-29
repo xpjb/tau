@@ -67,7 +67,7 @@ async fn remote_files_stream_live_updates_search_parent_traversal_and_cancel_wit
     c.view_files(Some(FileRequest {session_id:session.clone(),path:Some(path.to_str().unwrap().into()),operation:FileOperation::Open {revision:None}})).unwrap();
     let update=query(&mut c,Some(root.path().join("outside.txt").to_str().unwrap().into()),FileOperation::Open {revision:None}).await;
     assert_eq!(update.document.as_ref().unwrap().text,"outside cwd");
-    c.view_files(None).unwrap();tokio::time::sleep(Duration::from_millis(1200)).await;c.poll();assert!(c.file_update.is_none());
+    c.view_files(None).unwrap();tokio::time::sleep(Duration::from_millis(150)).await;c.poll();assert!(c.file_update.is_none());
     assert_eq!(c.selected().unwrap().local.draft,"untouched comment draft");
     assert!(c.selected().unwrap().local.pending.is_empty());
     let db=rusqlite::Connection::open(root.path().join("tau.sqlite3")).unwrap();

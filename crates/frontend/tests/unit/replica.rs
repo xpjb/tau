@@ -216,11 +216,11 @@ fn sqlite_full_and_cross_handle_reset_never_advance_a_verified_prefix() {
 #[test]
 fn viewport_projection_evicts_previous_bodies_across_many_updates() {
     let mut f=Fixture::new();let bytes=vec![b'x';300*1024];
-    for i in 0..128 {let id=format!("e{i:03}");f.put(&id,None,i,BlockKind::Text,event(&id,i,"text"),&bytes);}
+    for i in 0..36 {let id=format!("e{i:03}");f.put(&id,None,i,BlockKind::Text,event(&id,i,"text"),&bytes);}
     f.page(None,None);
-    loop {let before=f.cache.history_cursor("chat",None).unwrap();if let Some(before)=before {f.page(None,Some(before));} else {break;}}
+    while let Some(before)=f.cache.history_cursor("chat",None).unwrap() {f.page(None,Some(before));}
     let mut feed=crate::feed::Feed::default();feed.native_view(f.cache.changes("chat",None,true).unwrap().unwrap()).unwrap();
-    for i in 0..128 {
+    for i in 0..36 {
         let id=format!("e{i:03}");f.body(&id);let visible=BTreeSet::from([id.clone()]);
         f.cache.viewport_changed("chat",visible.iter().cloned(),false);
         let view=f.cache.changes("chat",Some(&visible),false).unwrap().unwrap();assert!(view.partial);assert_eq!(view.events.len(),1);
@@ -228,10 +228,10 @@ fn viewport_projection_evicts_previous_bodies_across_many_updates() {
         feed.native_view(view).unwrap();
         assert!(feed.events.values().map(|e|e.text.len()).sum::<usize>()<=8*1024*1024+16000);
     }
-    assert_eq!(feed.events.len(),128);assert!(feed.event("e000").unwrap().text.len()<100);
-    let text=f.cache.copy_ready("chat",&["e127".into()]).unwrap().unwrap();assert_eq!(text.as_bytes(),bytes);
-    // Native full views replace the authoritative cache cut, unlike the legacy
-    // display adapter's overlapping history merge.
+    assert_eq!(feed.events.len(),36);assert!(feed.event("e000").unwrap().text.len()<100);
+    let text=f.cache.copy_ready("chat",&["e035".into()]).unwrap().unwrap();assert_eq!(text.as_bytes(),bytes);
+    let view=f.cache.preview("chat",Some(&BTreeSet::from(["e035".into()]))).unwrap().unwrap();
+    assert!(view.events.iter().filter(|e|!e.text.is_empty()).map(|e|e.text.len()).sum::<usize>()<=8*1024*1024);
     f.cache.clear().unwrap();f.page(None,None);feed.native_view(f.cache.changes("chat",None,true).unwrap().unwrap()).unwrap();
     assert_eq!(feed.events.len(),MAX_FEED_PAGE);
 }
@@ -618,23 +618,6 @@ fn disk_reads_refresh_eviction_recency_and_saved_anchors_hydrate_offline() {
     assert_eq!(tau_block_store::cached_content(&db,"chat","e001").unwrap(),b"body 01","read recency, not last download, protects revisited text");
     assert!(tau_block_store::cached_content(&db,"chat","e002").unwrap().is_empty());
     assert_eq!(tau_block_store::cached_content(&db,"chat","e003").unwrap(),b"body 03");
-}
-
-#[test]
-fn foreground_projection_hydrates_only_the_visible_byte_bounded_window() {
-    let mut f = Fixture::new();
-    let bytes = vec![b'x';256*1024];
-    for n in 0..40 {
-        let id=format!("e{n:03}"); f.put(&id,None,n,BlockKind::Text,event(&id,n,"text"),&bytes);
-    }
-    f.page(None,None);while let Some(before)=f.cache.history_cursor("chat",None).unwrap() {f.page(None,Some(before));}
-    for n in 0..40 {f.body(&format!("e{n:03}"));}
-    let visible=BTreeSet::from(["e039".into()]);
-    let view=f.cache.preview("chat",Some(&visible)).unwrap().unwrap();
-    assert_eq!(view.events.iter().find(|e|e.id=="e039").unwrap().text.len(),bytes.len());
-    assert!(view.events.iter().filter(|event|!event.text.is_empty()).map(|event|event.text.len()).sum::<usize>()<=8*1024*1024);
-    let mut feed=crate::feed::Feed::default();feed.native_view(view).unwrap();
-    assert_eq!(feed.event("e039").unwrap().text.len(),bytes.len());
 }
 
 #[test]

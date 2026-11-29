@@ -175,7 +175,7 @@ async fn websocket_acceptance_tools_queue_restart_and_settings_are_one_native_pa
     client.request(json!({"id":"get","type":"get_settings"})).await;
     let mut settings = client.seen.iter().rev().find(|m| m["type"] == "settings").unwrap()["settings"].clone();
     settings["agent"]["systemPrompt"] = json!("Custom system prompt"); settings["daemon"]["titlePrompt"] = json!("Custom title {text}");
-    settings["daemon"]["idleTimeoutSeconds"] = json!(2);
+    settings["daemon"]["idleTimeoutSeconds"] = json!(1);
     assert_eq!(client.request(json!({"id":"save","type":"set_settings","revision":0,"settings":settings})).await["ok"], true);
     assert_eq!(client.request(json!({"id":"stale-settings","type":"set_settings","revision":0,"settings":settings})).await["ok"], false);
     assert_eq!(client.request(json!({"id":"unsupported-boundary","type":"queue_control","sessionId":id,"generation":generation,"operation":{"type":"pause","runId":run,"boundary":"reasoning_checkpoint"}})).await["ok"], false);
