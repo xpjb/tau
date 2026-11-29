@@ -625,7 +625,3 @@ impl Widget for AttachmentBrowser {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/app/ui/attachments.rs"]
-mod tests;

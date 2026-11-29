@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 use chad::{PhysicalRect, TextInputOptions, TextInputState};
 #[cfg(test)]
 use chad::TextInputEvent;
@@ -55,7 +55,7 @@ impl Editor {
         };
         Some((self.value.encode_utf16().count(), anchor, focus, composition))
     }
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     pub fn native_input(&self) -> Option<TextInputState> {
         if !self.visible { return None; }
         let view = self.view?;

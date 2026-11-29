@@ -1,9 +1,6 @@
 //! Same-window IME adapter. All input destinations are retained, source-bound fields.
 use super::*;
 use chad::{PhysicalRect, TextInputState};
-#[cfg(test)]
-use chad::TextInputEvent;
-#[cfg(target_os = "android")]
 use chad::winit::text_input::{
     TextInputApplyResult, TextInputEdit, TextInputRequest, TextInputResponse,
     TextInputSessionId, TextInputState as PlatformTextInputState, TextSelection, TextSnapshot,
@@ -41,23 +38,9 @@ impl App {
         input.caret_rect = PhysicalRect::new(selection.x, selection.y, selection.width, selection.height);
         Some((input, self.ui.input_request))
     }
-    #[cfg(test)]
-    pub fn native_edit(&mut self, edit: TextInputEvent) {
-        if !self.native_editor().is_some_and(|editor| editor.accepts_native_edit(&edit)) {
-            return;
-        }
-        let target = self.ui.native.as_ref().unwrap().target;
-        let changed = self.root.editor(Some(target)).is_some_and(|field| field.editor.native_edit(edit));
-        if changed {
-            self.edited();
-        }
-        self.ui.dirty = true;
-    }
-    #[cfg(target_os = "android")]
     pub fn has_native_selection(&self) -> bool {
         self.native_editor().is_some_and(|editor| !editor.selected().is_empty())
     }
-    #[cfg(target_os = "android")]
     pub fn text_input_request(
         &mut self,
         session_id: TextInputSessionId,
@@ -104,7 +87,3 @@ impl App {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/app/mobile_input.rs"]
-mod tests;

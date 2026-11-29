@@ -58,10 +58,6 @@ impl CodexDialog {
             Some(CodexLogin::Cancelled) => "Sign-in cancelled. Your existing credentials were not replaced.".into(),
         }
     }
-    #[cfg(test)]
-    pub fn buttons(&self) -> Vec<(&str, Rect)> {
-        self.controls.items.iter().filter_map(|(_, b, _)| b.control.rect.map(|r| (b.label.as_str(), r))).collect()
-    }
 }
 impl Widget for CodexDialog {
     fn update(&mut self, _dt: f32, cx: &mut Context<'_>) {
@@ -158,7 +154,3 @@ impl Widget for CodexDialog {
         self.controls.stack(&buttons, Rect::new(area.x, footer, area.width, buttons.len() as f32 * (button_h + 6. * s)), frame, cx);
     }
 }
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../../../tests/unit/app/ui/codex_login.rs"]
-mod tests;

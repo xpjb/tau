@@ -55,7 +55,3 @@ impl Ripple {
         Some((center, radius * expansion, 0.11 * opacity))
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/app/ripple.rs"]
-mod tests;

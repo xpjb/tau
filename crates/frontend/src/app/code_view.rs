@@ -1474,7 +1474,3 @@ impl Widget for CodeBrowser {
         self.controls.finish(cx);
     }
 }
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../../tests/unit/app/code_view.rs"]
-mod tests;

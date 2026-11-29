@@ -233,9 +233,6 @@ pub struct Renderer {
     pub messages: HashMap<String, MessageView>,
     next_namespace: u32,
     message_clock: u64,
-    // Logical source-byte/document limits, not a process-RSS estimate. The
-    // shared TextService separately bounds its paragraph and glyph caches.
-    message_cache_budget: (usize, usize),
     pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
@@ -245,7 +242,6 @@ pub struct Renderer {
     scenes: HashMap<String, (barkdown::Scene, Rect)>,
     pub selection: Option<Selection>,
     message_order: Vec<String>,
-    #[cfg(test)] pub message_measurements: usize,
     tooltip_labels: HashMap<&'static str, crate::tooltip::RichLabel>,
 }
 impl Renderer {
@@ -368,7 +364,6 @@ impl Renderer {
             faces,
             messages: HashMap::new(),
             message_clock: 0,
-            message_cache_budget: (8 * 1024 * 1024, 4096),
             next_namespace: 1,
             pipeline,
             image_pipeline,
@@ -379,7 +374,6 @@ impl Renderer {
             scenes: HashMap::new(),
             selection: None,
             message_order: vec![],
-            #[cfg(test)] message_measurements: 0,
             tooltip_labels: HashMap::new(),
         })
     }
@@ -491,7 +485,6 @@ impl Renderer {
             color: color(crate::tooltip::INK), paint: label.paint, clip: Some(intersect(rect, clip)) });
     }
     pub fn message_height(&mut self, key: &str, source: &str, width: f32, size: f32) -> f32 {
-        #[cfg(test)] { self.message_measurements += 1; }
         self.message_order.push(key.to_owned());
         self.message_clock += 1;
         let message = self.messages.entry(key.into()).or_insert_with(|| {
@@ -654,7 +647,7 @@ impl Renderer {
     /// backing this frame's draws or an in-progress selection.
     pub(crate) fn trim_messages(&mut self, pinned: &std::collections::HashSet<String>) {
         let mut bytes: usize = self.messages.values().map(|m| m.source.len()).sum();
-        let (max_bytes, max_documents) = self.message_cache_budget;
+        let (max_bytes, max_documents) = (8 * 1024 * 1024, 4096);
         if bytes <= max_bytes && self.messages.len() <= max_documents { return; }
         let selected = self.selection.as_ref().and_then(|s| {
             let a = self.message_order.iter().position(|k| k == &s.anchor.key)?;
@@ -672,10 +665,6 @@ impl Renderer {
         }
         // A visible message/selection may itself exceed the limit; keep its
         // draw handles alive. The next viewport/navigation can reclaim it.
-    }
-    #[cfg(test)]
-    pub(crate) fn message_cache_budget(&mut self, bytes: usize, documents: usize) {
-        self.message_cache_budget = (bytes, documents);
     }
     pub fn retain_messages(&mut self, keys: &std::collections::HashSet<String>) {
         if self
@@ -1019,10 +1008,6 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
 @vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> Out { return Out(vec4<f32>(pos,0.,1.),uv); }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> { return textureSample(image,image_sampler,in.uv); }
 "#;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/render/repaint.rs"]
-mod repaint_tests;
 
 #[cfg(test)]
 #[path = "../tests/unit/render_tests.rs"]

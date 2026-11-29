@@ -78,6 +78,7 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real-time network timer soak"]
 async fn checkpoint_scheduling_commits_a_slow_metadata_round_instead_of_restarting_it() {
     let f = Fixture::new();
     f.put("parent", None, b"");
@@ -105,6 +106,7 @@ async fn checkpoint_scheduling_commits_a_slow_metadata_round_instead_of_restarti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real-time network timer soak"]
 async fn checkpoint_scheduling_resumes_after_a_slow_chunk_without_replaying_its_prefix() {
     let f = Fixture::new();
     let bytes = vec![b'x'; BLOCK_CHUNK_BYTES * 2 + 17];

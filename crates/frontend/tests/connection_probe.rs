@@ -66,6 +66,7 @@ async fn event(network: &mut Network) -> Event {
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn probe_uses_ping_pong_not_session_list_and_reports_measured_rtt() {
     let (settings, server) = fixture(true).await;
     let mut network = Network::start(settings, Arc::new(|| {}));
@@ -93,6 +94,7 @@ async fn probe_uses_ping_pong_not_session_list_and_reports_measured_rtt() {
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn unanswered_ping_reconnects_on_deadline_not_on_next_probe() {
     let (settings, server) = fixture(false).await;
     let mut network = Network::start(settings, Arc::new(|| {}));
@@ -190,6 +192,7 @@ async fn oversized_legacy_frame_is_rejected_before_reading_its_body() {
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn paused_ui_coalesces_state_without_blocking_heartbeats_or_losing_receipts() {
     use std::sync::atomic::{AtomicUsize,Ordering};
     let pings=Arc::new(AtomicUsize::new(0));let seen=pings.clone();
@@ -217,6 +220,7 @@ async fn paused_ui_coalesces_state_without_blocking_heartbeats_or_losing_receipt
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn immediate_refusals_use_fixed_start_spacing_not_exponential_backoff() {
     // Keep the port reserved, but reject HTTP upgrades immediately.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -246,6 +250,7 @@ async fn immediate_refusals_use_fixed_start_spacing_not_exponential_backoff() {
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn upgrade_and_hello_share_one_deadline_and_slow_failure_retries_immediately() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

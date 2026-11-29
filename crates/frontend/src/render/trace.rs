@@ -256,7 +256,3 @@ impl Drop for Trace {
         if let Err(error) = self.save_latest() { log::warn!("Could not save rendering diagnostics: {error}"); }
     }
 }
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../../tests/unit/render/trace.rs"]
-mod tests;

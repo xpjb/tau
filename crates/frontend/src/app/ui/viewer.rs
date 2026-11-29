@@ -55,10 +55,6 @@ impl ImageViewer {
             second: None,
         }
     }
-    #[cfg(test)]
-    pub fn button(&self, name: &str) -> Rect {
-        self.form.items.iter().find(|(_, b, _)| b.label == name).unwrap().1.control.rect.unwrap()
-    }
 }
 impl Widget for ImageViewer {
     fn update(&mut self, _dt: f32, cx: &mut Context<'_>) {

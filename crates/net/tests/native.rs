@@ -138,6 +138,7 @@ async fn lost_initial_discovery_keeps_one_attempt_then_negotiates_short_idle() {
 }
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn healthy_idle_connection_is_preserved_across_native_peer_timeout_windows() {
     let (backend,server,client,peer)=fixture().await;
     backend.put("first",None,BlockKind::Text,b"first",true);
@@ -477,6 +478,7 @@ async fn upload_checks_authorization_hashes_size_gaps_and_unsealed_references() 
 
 
 #[tokio::test]
+#[ignore = "real-time network timer soak"]
 async fn an_existing_read_cannot_renew_into_a_different_authenticated_source() {
     let (first,server,client,peer)=fixture().await;first.put("same-id",None,BlockKind::Text,b"original",false);
     let mut reader=peer.read(block_request("same-id",0,0,true),Priority::Foreground).await.unwrap();

@@ -86,49 +86,6 @@ impl Dialog {
             Self::Operation(d) => d.value.iter().find(|f| f.control.target == target),
         }
     }
-    #[cfg(test)]
-    pub fn fields(&self) -> Vec<&TextField> {
-        match self {
-            Self::CodexLogin(_) => vec![],
-            Self::Connection(d) => vec![&d.url],
-            Self::Topic(d) => d.name.iter().chain(d.prompt.iter()).collect(),
-            Self::Models(d) => vec![&d.models, &d.search],
-            Self::Daemon(d) => d.value.iter().collect(),
-            Self::Operation(d) => d.value.iter().collect(),
-        }
-    }
-    #[cfg(test)]
-    pub fn topic_key(&self) -> Option<(&str, &str)> {
-        let Self::Topic(d) = self else {
-            return None;
-        };
-        Some(match &d.kind {
-            TopicKind::New(id) => ("new", id.as_str()),
-            TopicKind::Rename(p) => ("rename", p.id.as_str()),
-            TopicKind::Prompt(p) => ("prompt", p.id.as_str()),
-            TopicKind::Delete(p) => ("delete", p.id.as_str()),
-            TopicKind::Choice(p) => ("delete-choice", p.id.as_str()),
-        })
-    }
-    #[cfg(test)]
-    pub fn buttons(&self) -> Vec<(&str, Rect)> {
-        match self {
-            Self::Connection(d) => {
-                d.form.items.iter().filter_map(|(_, b, _)| b.control.rect.map(|r| (b.label.as_str(), r))).collect()
-            }
-            Self::Topic(d) => {
-                d.form.items.iter().filter_map(|(_, b, _)| b.control.rect.map(|r| (b.label.as_str(), r))).collect()
-            }
-            Self::CodexLogin(d) => d.buttons(),
-            Self::Models(d) => d.buttons(),
-            Self::Daemon(d) => d.buttons(),
-            Self::Operation(d) => d.buttons(),
-        }
-    }
-    #[cfg(test)]
-    pub fn button(&self, label: &str) -> Option<Rect> {
-        self.buttons().into_iter().find_map(|(name, rect)| (name == label).then_some(rect))
-    }
 }
 impl Widget for Dialog {
     fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
@@ -802,7 +759,3 @@ impl Widget for TopicDialog {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/app/ui/dialogs.rs"]
-mod tests;

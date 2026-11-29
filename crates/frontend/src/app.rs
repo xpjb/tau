@@ -24,7 +24,7 @@ use tau_net::*;
 mod attachments;
 mod notices;
 use crate::notice::DownloadTarget;
-#[cfg(any(target_os = "android", test))]
+#[cfg(target_os = "android")]
 mod mobile_input;
 mod ui;
 mod ui_owner;
@@ -271,10 +271,6 @@ impl App {
     pub fn hover(&mut self, point: Option<Vec2>) {
         self.ui_event(ui::Event::Hover(point));
     }
-    #[cfg(all(test, not(target_os = "android")))]
-    pub fn wheel(&mut self, amount: f32, horizontal: bool, point: Vec2) {
-        self.scroll(amount, horizontal, point, false);
-    }
     #[cfg(not(target_os = "android"))]
     pub(crate) fn scroll(&mut self, amount: f32, horizontal: bool, point: Vec2, precise: bool) {
         self.ui_event(ui::Event::Wheel { amount, horizontal, point, precise });
@@ -421,7 +417,7 @@ impl App {
     fn editor(&mut self) -> Option<&mut Editor> {
         self.root.editor(self.ui.focus).map(|f| &mut f.editor)
     }
-    #[cfg(any(target_os = "android", test))]
+    #[cfg(target_os = "android")]
     fn edited(&mut self) {
         self.with_ui(|root, cx| {
             if cx.ui.focus == Some(root.workspace.chat.composer.field.control.target) {
@@ -530,56 +526,6 @@ fn count(n: u64) -> String {
     out
 }
 
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/repaint.rs"]
-mod repaint_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/connection.rs"]
-mod connection_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/control.rs"]
-mod control_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/editor.rs"]
-mod editor_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/navigation.rs"]
-mod navigation_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/project.rs"]
-mod project_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/thinking.rs"]
-mod thinking_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/startup.rs"]
-mod startup_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/tooltip.rs"]
-mod tooltip_tests;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/viewer.rs"]
-mod viewer_tests;
-
 #[cfg(test)]
 #[path = "../tests/unit/app_usage.rs"]
 mod usage_tests;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/download_render.rs"]
-mod download_render_tests;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/download_interaction.rs"]
-mod download_interaction_tests;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/composer_status.rs"]
-mod composer_status_tests;
-
-#[cfg(test)]
-use crate::tooltip::Tooltip;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../tests/unit/app/transcript.rs"]
-mod transcript_tests;

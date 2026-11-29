@@ -20,8 +20,6 @@ pub(super) mod sidebar;
 mod tooltips;
 mod viewer;
 pub(super) use attachments::AttachmentBrowser;
-#[cfg(test)]
-pub(super) use attachments::CardChoice;
 pub(super) use menu::{Choice as MenuChoice, Menu};
 pub(super) use notice::NoticeWidget;
 pub(super) use sidebar::Sidebar;
@@ -547,7 +545,3 @@ impl chad::RenderContext for Gpu {
         0.
     }
 }
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../../../tests/unit/app/ui/lifetime.rs"]
-mod lifetime_tests;

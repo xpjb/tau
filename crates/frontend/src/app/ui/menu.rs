@@ -282,13 +282,6 @@ impl Menu {
         }
         self.scroll.paint(frame.layer, cx);
     }
-    #[cfg(test)]
-    pub fn button(&self, predicate: impl Fn(&Choice) -> bool) -> Option<Rect> {
-        self.options
-            .iter()
-            .zip(&self.controls)
-            .find_map(|((_, a), c)| predicate(a).then(|| c.rect.map(|r| crate::render::intersect(r, c.clip))).flatten())
-    }
 }
 impl Widget for Menu {
     fn update(&mut self, dt: f32, cx: &mut Context<'_>) {

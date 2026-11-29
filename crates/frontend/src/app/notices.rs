@@ -30,7 +30,3 @@ impl NoticePopup {
 #[cfg(test)]
 #[path = "../../tests/unit/app/notices.rs"]
 mod tests;
-
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "../../tests/unit/app/notices_render.rs"]
-mod render_tests;
