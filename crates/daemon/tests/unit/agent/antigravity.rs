@@ -123,7 +123,11 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert_eq!(prompts.len(), 4);
     assert_eq!(prompts[2]["params"]["sessionId"], *session);
     assert_ne!(prompts[3]["params"]["sessionId"], *session);
-    assert!(prompts[3]["params"]["prompt"][0]["text"].as_str().unwrap().contains("Streamed after restart"));
+    let replay = prompts[3]["params"]["prompt"][0]["text"].as_str().unwrap();
+    assert!(replay.contains("Streamed after restart"));
+    assert!(!replay.contains("Fixture shell output"), "Replay must not include raw tool output blobs");
+    assert!(!replay.contains("Run fixture"), "Replay must not include raw tool call arguments");
+    assert!(replay.ends_with("\n\n"), "Replay prefix must separate from the current user prompt");
     assert_eq!(prompts[3]["params"]["prompt"][1]["text"], "different chat");
     std::fs::write(config.cwd.join("missing-cache"), "").unwrap();
     manager.close_session(&id).await.unwrap();

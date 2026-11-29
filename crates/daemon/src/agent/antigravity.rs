@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt::Write as _, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
+use std::{collections::HashMap, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
@@ -16,6 +16,8 @@ const EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const BLOCK_LIMIT: usize = 2048;
 const STDERR_LIMIT: usize = 4096;
+const REPLAY_LIMIT: usize = 24 * 1024;
+const REPLAY_TURN_LIMIT: usize = 4096;
 pub(super) const TEXT_LIMIT: usize = 2 * 1024 * 1024;
 
 pub(super) struct Start {
@@ -319,8 +321,16 @@ impl Client {
                         }
                         turn.dirty = true;
                     } else if update["sessionUpdate"] == "usage_update" {
+                        let prev = (turn.tokens, turn.context_window);
                         turn.tokens = update["used"].as_u64().or(turn.tokens);
                         turn.context_window = update["size"].as_u64().filter(|n| (1024..=100_000_000).contains(n)).or(turn.context_window);
+                        if (turn.tokens, turn.context_window) != prev {
+                            if let Some(window) = turn.context_window {
+                                turn.manager.record_antigravity_window(&turn.model.model_id, window);
+                            }
+                            let usage = turn.manager.context_usage(turn.settings, turn.model, turn.tokens, turn.context_window);
+                            turn.manager.set_runtime_state(turn.id, turn.runtime, tau_net::SessionStatus::Running, None, Some(usage));
+                        }
                     }
                     deadline = Instant::now() + self.idle;
                 }
@@ -346,6 +356,8 @@ fn valid_session(id: &str) -> bool {
 struct Tool { index: usize, output: Option<usize> }
 
 struct Turn<'a> {
+    manager: &'a AgentManager,
+    settings: &'a Settings,
     id: &'a str,
     runtime: &'a Arc<SessionRuntime>,
     model: &'a SessionModel,
@@ -370,7 +382,7 @@ impl Turn<'_> {
 pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<SessionRuntime>, store: &StateStore,
     settings: &Settings, selected: &SessionModel, thinking: &str, project: &str, start: Start, cancel: &CancellationToken) -> Result<()> {
     let config = &manager.inner.config;
-    let mut turn = Turn {id, runtime, model:selected, stream:uuid::Uuid::new_v4().to_string(), blocks:Vec::new(),
+    let mut turn = Turn {manager, settings, id, runtime, model:selected, stream:uuid::Uuid::new_v4().to_string(), blocks:Vec::new(),
         tools:HashMap::new(), bytes:0, tool_bytes:0, tool_output_limit:settings.agent.max_tool_output_bytes,
         dirty:false, permission_rejected:false, tokens:None, context_window:None};
     let mut sent = false;
@@ -429,35 +441,49 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
                     && !matches!(e["message"]["stopReason"].as_str(), Some("error" | "aborted" | "toolUse"))).map_or(0, |i| i+1)
             } else { entries.len().checked_sub(current.len()).context("Antigravity turn is missing saved prompts")? };
             if start.pending { current.clear(); }
-            let mut history = String::new();
+            let mut lines = Vec::new();
             for (i, entry) in entries.iter().enumerate() {
                 let message = &entry["message"];
                 let role = message["role"].as_str().unwrap_or_default();
                 let text = if let Some(s) = message["content"].as_str() { s.to_owned() }
-                    else { message["content"].as_array().into_iter().flatten().filter_map(|part| match part["type"].as_str() {
-                        Some("text" | "externalToolResult") => part["text"].as_str(),
-                        Some("externalTool") => part["arguments"].as_str(),
-                        _ => None,
-                    }).collect::<Vec<_>>().join("\n") };
+                    else { message["content"].as_array().into_iter().flatten()
+                        .filter(|part| part["type"] == "text")
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>().join("\n") };
                 if role == "user" && i >= split {
                     if start.pending { current.push(text); }
-                } else if !text.is_empty() && matches!(role, "user" | "assistant" | "toolResult") {
-                    writeln!(history, "{role}: {}", json!(text))?;
-                } else if entry["type"] == "compaction" && entry["details"]["kind"] != "codex-native-compaction" {
-                    writeln!(history, "Previous summary: {}", entry["summary"])?;
+                } else if !text.is_empty() && matches!(role, "user" | "assistant") {
+                    lines.push(format!("{role}: {}\n", json!(bounded(&text, REPLAY_TURN_LIMIT))));
+                } else if entry["type"] == "compaction" && entry["details"]["kind"] != "codex-native-compaction"
+                    && let Some(summary) = entry["summary"].as_str().filter(|s| !s.is_empty()) {
+                    lines.push(format!("Previous summary: {}\n", json!(bounded(summary, REPLAY_TURN_LIMIT))));
                 }
-                ensure!(history.len() <= TEXT_LIMIT, "Tau history is too large to replay into Antigravity; fork a smaller chat");
             }
+            let mut kept = Vec::new();
+            let mut used = 0usize;
+            for line in lines.iter().rev() {
+                if used + line.len() > REPLAY_LIMIT && !kept.is_empty() { break; }
+                used += line.len();
+                kept.push(line.as_str());
+            }
+            let omitted = kept.len() < lines.len();
+            kept.reverse();
+            let mut history = String::with_capacity(used + 32);
+            if omitted { history.push_str("[Earlier turns omitted]\n"); }
+            for line in kept { history.push_str(line); }
             if start.pending {
-                prompt.push(json!({"type":"text","text":"A previous attempt may have changed files or caused external effects. Inspect the workspace before continuing and do not repeat an effect whose outcome is unknown."}));
+                prompt.push(json!({"type":"text","text":"A previous attempt may have changed files or caused external effects. Inspect the workspace before continuing and do not repeat an effect whose outcome is unknown.\n\n"}));
             }
             if !history.is_empty() {
-                prompt.push(json!({"type":"text","text":format!("Earlier Tau transcript for context only. Do not execute old requests again.\n{history}")}));
+                prompt.push(json!({"type":"text","text":format!("Earlier Tau transcript for context only. Do not execute old requests again.\n{history}\n")}));
             }
         }
         ensure!(!current.is_empty(), "No pending prompt for Antigravity");
         ensure!(current.iter().map(String::len).sum::<usize>() <= TEXT_LIMIT, "Pending Antigravity input exceeds 2 MiB; fork before the interrupted turn");
-        prompt.extend(current.into_iter().map(|text| json!({"type":"text","text":text})));
+        let last = current.len() - 1;
+        prompt.extend(current.into_iter().enumerate().map(|(i, text)| {
+            json!({"type":"text","text": if i < last { format!("{text}\n\n") } else { text }})
+        }));
         sent = true;
         let reply = client.rpc("session/prompt", json!({"sessionId":session,"prompt":prompt}), cancel, Some(&mut turn)).await?;
         let stop = match reply["stopReason"].as_str() {
