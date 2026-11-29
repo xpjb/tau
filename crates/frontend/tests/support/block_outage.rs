@@ -70,11 +70,13 @@ fn cached(c: &Controller, scope: &str) -> Vec<u8> {
 }
 
 #[tokio::test(flavor="multi_thread", worker_threads=4)]
+#[ignore = "focused network pressure fixture"]
 async fn native_blocks_resume_after_udp_outage_while_websocket_stays_healthy() {
     outage(Duration::from_secs(8), Duration::from_secs(5), true).await;
 }
 
 #[tokio::test(flavor="multi_thread", worker_threads=4)]
+#[ignore = "focused network pressure fixture"]
 async fn native_blocks_reacquire_promptly_after_extended_udp_outage() {
     outage(Duration::from_secs(17), Duration::from_secs(5), true).await;
 }

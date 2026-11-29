@@ -9,7 +9,6 @@ pub struct Config {
     pub transfer_bind: SocketAddrV4,
     pub transfer_bind_v6: Option<SocketAddrV6>,
     pub settings_path: PathBuf,
-    pub import_pi_dir: Option<PathBuf>,
     /// Optional shared Codex credential source; renewal uses the primary Pi file lock.
     pub codex_auth_source: Option<PathBuf>,
     pub antigravity_bin: Option<PathBuf>,
@@ -24,9 +23,6 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        if std::env::var_os("TAU_STATE_PATH").is_some() || std::env::var_os("TAU_SESSION_DIR").is_some() {
-            bail!("Tau 2 uses TAU_DATABASE_PATH, not TAU_STATE_PATH/TAU_SESSION_DIR. Remove those variables; use --import-state PATH for legacy Tau 1 history.");
-        }
         let bind = std::env::var("TAU_BIND")
             .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())
             .parse()
@@ -39,7 +35,6 @@ impl Config {
         let settings_path = std::env::var_os("TAU_SETTINGS_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/var/lib/tau/settings.json".into());
-        let import_pi_dir = std::env::var_os("TAU_IMPORT_PI_DIR").map(PathBuf::from);
         let codex_auth_source = std::env::var_os("TAU_CODEX_AUTH_SOURCE").map(PathBuf::from);
         let antigravity_bin = std::env::var_os("TAU_ANTIGRAVITY_BIN").map(PathBuf::from);
         let antigravity_home = std::env::var_os("TAU_ANTIGRAVITY_HOME").map(PathBuf::from);
@@ -69,7 +64,6 @@ impl Config {
             || !database_path.is_absolute()
             || !telemetry_path.is_absolute()
             || !settings_path.is_absolute()
-            || import_pi_dir.as_ref().is_some_and(|path| !path.is_absolute())
             || codex_auth_source.as_ref().is_some_and(|path| !path.is_absolute())
             || antigravity_bin.as_ref().is_some_and(|path| !path.is_absolute())
             || antigravity_home.as_ref().is_some_and(|path| !path.is_absolute())
@@ -84,7 +78,6 @@ impl Config {
             transfer_bind,
             transfer_bind_v6,
             settings_path,
-            import_pi_dir,
             codex_auth_source,
             antigravity_bin,
             antigravity_home,

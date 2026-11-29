@@ -69,14 +69,6 @@ pub async fn login_codex() -> Result<()> {
     agent::auth::AuthStore::new(settings_path.with_file_name("auth.json"), http).login().await
 }
 
-/// Read-only import of deployed Tau 1 metadata/Pi histories; the destination must be empty.
-pub async fn import_state(config: Config, path: std::path::PathBuf) -> Result<usize> {
-    let _lease=maintenance::DatabaseLease::acquire(&config.database_path)?;
-    let legacy: serde_json::Value = serde_json::from_slice(&fs::read(path).await?)?;
-    let settings = settings::SettingsStore::load(&config,legacy["title_prompt"].as_str().unwrap_or(state::DEFAULT_TITLE_PROMPT).into()).await?;
-    StateStore::load(config.database_path).await?.import_legacy(legacy,settings.get()).await
-}
-
 pub async fn export_history(config: Config, session: &str, destination: &std::path::Path) -> Result<()> {
     if !config.database_path.is_file() { bail!("Database does not exist"); }
     let _lease=maintenance::DatabaseLease::acquire(&config.database_path)?;

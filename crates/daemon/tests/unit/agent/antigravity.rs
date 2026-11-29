@@ -16,7 +16,7 @@ async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) 
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = Config {
         bind: "127.0.0.1:0".parse().unwrap(), transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6: None,
-        settings_path: path.join("settings.json"), import_pi_dir: None, codex_auth_source: None,
+        settings_path: path.join("settings.json"), codex_auth_source: None,
         antigravity_bin: Some(bin), antigravity_home: Some(home), antigravity_host_tools: host_tools, cwd,
         database_path: path.join("tau.sqlite3"), telemetry_path: path.join("crashes.jsonl"),
         attachment_root: path.join("outbox"), upload_root: path.join("uploads"),

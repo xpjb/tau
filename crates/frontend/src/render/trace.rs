@@ -46,11 +46,11 @@ pub(super) struct Commands {
     pub submitted: bool,
 }
 pub(super) fn text_commands() -> Option<(u64, u64)> {
-    #[cfg(any(windows, test))] {
+    #[cfg(windows)] {
         let work = sanscale::profiling::work_counters();
         Some((work.text_draw_calls, work.emoji_draw_calls))
     }
-    #[cfg(not(any(windows, test)))] { None }
+    #[cfg(not(windows))] { None }
 }
 impl Commands {
     pub fn finish_text(&mut self, before: Option<(u64, u64)>) {
@@ -119,7 +119,7 @@ impl Trace {
     pub(crate) fn new(directory: PathBuf, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         Self::with_detail(directory, device, format, true)
     }
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn normal(directory: PathBuf, device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         Self::with_detail(directory, device, format, false)
     }

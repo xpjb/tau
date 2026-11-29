@@ -55,7 +55,7 @@ fn completion(text: &str, calls: Vec<Value>) -> Reply {
 fn call(id: &str, name: &str, arguments: Value) -> Value { json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}) }
 async fn fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentManager, String, tokio::task::JoinHandle<()>) {
     let root = tempfile::tempdir().unwrap(); let root_path = root.path().to_owned();
-    let config = Config { bind:"127.0.0.1:0".parse().unwrap(), transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root_path.join("settings.json"), import_pi_dir:None, codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root_path.clone(), database_path:root_path.join("tau.sqlite3"),
+    let config = Config { bind:"127.0.0.1:0".parse().unwrap(), transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root_path.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root_path.clone(), database_path:root_path.join("tau.sqlite3"),
         telemetry_path:root_path.join("crashes.jsonl"), attachment_root:root_path.join("outbox"), upload_root:root_path.join("uploads") };
     tokio::fs::create_dir_all(&config.attachment_root).await.unwrap();
     let mut settings = Settings::default();
@@ -395,76 +395,6 @@ async fn incomplete_stream_never_executes_tools_abort_kills_shell_group_and_retr
     client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
     assert!(client.open(&id).await["events"].as_array().unwrap().iter().any(|e| e["text"] == "Recovered"));
     manager.shutdown().await; server.abort();
-}
-
-#[tokio::test]
-async fn imports_deployed_pi_history_read_only_into_sqlite_without_rerunning_tools() {
-    let mut model = ModelServer::start(vec![codex("Migrated safely",vec![])]).await;
-    let (root, manager, _, server) = fixture(&model, Api::Codex).await;
-    let mut config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
-    tokio::fs::remove_file(&config.settings_path).await.unwrap();
-    tokio::fs::remove_file(root.path().join("auth.json")).await.unwrap();
-    let pi = root.path().join("legacy-agent"); tokio::fs::create_dir_all(&pi).await.unwrap();
-    let project = root.path().join(".pi"); tokio::fs::create_dir_all(&project).await.unwrap();
-    tokio::fs::write(pi.join("settings.json"),json!({"defaultProvider":"openai-codex","defaultModel":"gpt-6-astra","defaultThinkingLevel":"high","steeringMode":"one-at-a-time","compaction":{"enabled":false},"retry":{"maxRetries":2,"provider":{"maxRetries":1}}}).to_string()).await.unwrap();
-    tokio::fs::write(pi.join("models-store.json"),json!({"openai-codex":{"models":[{"id":"gpt-6-astra","name":"Fixture Codex","contextWindow":272000,"thinkingLevelMap":{"max":"max","high":"high"}}]}}).to_string()).await.unwrap();
-    tokio::fs::write(pi.join("SYSTEM.md"), "Global replacement").await.unwrap();
-    tokio::fs::write(pi.join("APPEND_SYSTEM.md"), "Global append").await.unwrap();
-    tokio::fs::write(project.join("SYSTEM.md"), "Project replacement").await.unwrap();
-    tokio::fs::write(project.join("APPEND_SYSTEM.md"), "Project append").await.unwrap();
-    tokio::fs::write(root.path().join("AGENTS.md"), "Project instructions").await.unwrap();
-    tokio::fs::write(pi.join("codex-fast-mode.json"), "{\"version\":1,\"enabled\":true}").await.unwrap();
-    tokio::fs::write(pi.join("codex-compaction.json"), "{\"providers\":{\"openai-codex\":\"native\"}}").await.unwrap();
-    let legacy_auth = json!({"openai-codex":{"type":"oauth","access":"fixture-access","refresh":"unused","accountId":"fixture-account","expires":u64::MAX}}).to_string();
-    tokio::fs::write(pi.join("auth.json"), &legacy_auth).await.unwrap();
-    config.import_pi_dir = Some(pi.clone());
-    let path = root.path().join("legacy.jsonl");
-    let saved = concat!(
-        "{\"type\":\"session\",\"version\":3}\n",
-        "{\"id\":\"root\",\"type\":\"model_change\",\"provider\":\"openai-codex\",\"modelId\":\"gpt-6-astra\",\"parentId\":null}\n",
-        "{\"id\":\"user\",\"type\":\"message\",\"parentId\":\"root\",\"message\":{\"role\":\"user\",\"content\":\"Legacy task\"}}\n",
-        "{\"id\":\"tool\",\"type\":\"message\",\"parentId\":\"user\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_old|fc_old\",\"name\":\"bash\",\"arguments\":{\"command\":\"touch must-not-rerun\"}}]}}\n",
-        "malformed middle line\n",
-        "{\"id\":\"abandoned\",\"type\":\"message\",\"parentId\":\"root\",\"message\":{\"role\":\"user\",\"content\":\"Abandoned task\"}}\n",
-        "{\"id\":\"active\",\"type\":\"thinking_level_change\",\"parentId\":\"tool\",\"thinkingLevel\":\"max\"}\n"
-    );
-    tokio::fs::write(&path, format!("{saved}{{\"torn\":" )).await.unwrap();
-    let id = uuid::Uuid::new_v4().to_string();
-    let legacy_path = root.path().join("old-state.json");
-    let legacy_state = json!({"schema":1,"title_prompt":"Legacy title template","sessions":{&id:{"title":"Legacy chat","session_file":path,"created_at_ms":1,"updated_at_ms":1}}}).to_string();
-    tokio::fs::write(&legacy_path,&legacy_state).await.unwrap();
-    assert_eq!(crate::import_state(config.clone(),legacy_path.clone()).await.unwrap(),1);
-    assert!(crate::import_state(config.clone(),legacy_path.clone()).await.is_err(), "Import must not overwrite a populated database");
-    assert_eq!(tokio::fs::read_to_string(legacy_path).await.unwrap(),legacy_state);
-    let manager = AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let mut settings = manager.inner.settings.get();
-    assert_eq!(settings.daemon.title_prompt, "Legacy title template"); assert!(settings.agent.fast_mode && settings.agent.compaction.native_codex);
-    assert_eq!(settings.agent.thinking_level, "high"); assert_eq!(settings.agent.retry.max_retries,2);
-    assert_eq!(settings.agent.system_prompt, "Global replacement\n\nGlobal append");
-    settings.providers.get_mut("openai-codex").unwrap().base_url = model.url.clone();
-    manager.set_settings(settings.revision,settings).await.unwrap();
-    let (url,server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-    let snapshot = client.open(&id).await;
-    assert_eq!(snapshot["events"].as_array().unwrap().len(),2);
-    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), format!("{saved}{{\"torn\":"), "The legacy source is read-only, including its torn tail");
-    assert_eq!(snapshot["queue"]["paused"], true, "A saved unfinished turn needs an explicit recovery action");
-    assert_eq!(client.request(json!({"id":"continue","type":"prompt","sessionId":id,"text":"Continue carefully"})).await["disposition"], "queued");
-    client.request(json!({"id":"resume-migrated","type":"queue_control","sessionId":id,"generation":snapshot["generation"],"operation":{"type":"resume","runId":null}})).await;
-    let payload = model.request().await;
-    assert_eq!(payload["reasoning"]["effort"],"max", "Saved chat thinking takes precedence over the default");
-    assert_eq!(payload["service_tier"],"priority");
-    assert!(payload["instructions"].as_str().unwrap().starts_with("Global replacement\n\nGlobal append"));
-    assert!(payload["instructions"].as_str().unwrap().contains("AGENTS.md instructions"));
-    for text in ["Project replacement", "Project append"] { assert!(!payload["instructions"].as_str().unwrap().contains(text)); }
-    assert!(!payload.to_string().contains("Abandoned task"));
-    assert!(payload["input"].as_array().unwrap().iter().any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_old" && item["output"].as_str().unwrap().contains("effects are unknown")));
-    client.until(|message| message["type"] == "session_state" && message["status"] == "idle").await;
-    assert!(!root.path().join("must-not-rerun").exists());
-    assert_eq!(tokio::fs::read_to_string(pi.join("auth.json")).await.unwrap(),legacy_auth);
-    manager.shutdown().await; server.abort();
-    tokio::fs::write(pi.join("settings.json"),"deliberately invalid after import").await.unwrap();
-    let restarted = AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    assert_eq!(restarted.inner.settings.get().revision,1); restarted.shutdown().await;
 }
 
 const GENERATED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";

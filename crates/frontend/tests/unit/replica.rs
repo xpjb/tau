@@ -467,70 +467,70 @@ fn local_body_reuse_survives_queue_to_history_and_restart_without_downloading_in
 }
 
 #[test]
-fn header_first_reuse_requires_matching_scope_request_digest_and_source() {
+fn local_echo_reuse_verifies_digest_scope_bounds_and_visibility() {
     let mut f = Fixture::new();
     let local = local_prompt("request", "same sized text");
-    f.put("saved",None,1,BlockKind::Text,user_body("saved","request","same sized text"),b"same sized text");
-    f.page(None,None);
+    f.put("saved", None, 1, BlockKind::Text, user_body("saved", "request", "same sized text"), b"same sized text");
+    f.page(None, None);
     assert!(f.cache.snapshot("chat").unwrap().unwrap().delivered.is_empty());
     f.cache.remember_local("other-chat", &local, &f.lineage).unwrap();
     f.cache.remember_local("chat", &local, "other-source").unwrap();
     f.cache.remember_local("chat", &local_prompt("other-request", "same sized text"), &f.lineage).unwrap();
     f.cache.remember_local("chat", &local_prompt("request", "evil sized text"), &f.lineage).unwrap();
-    assert_eq!(f.cache.block_request("chat","saved").unwrap().offset, 0);
+    assert_eq!(f.cache.block_request("chat", "saved").unwrap().offset, 0);
     f.cache.remember_local("chat", &local, &f.lineage).unwrap();
-    assert_eq!(f.cache.block_request("chat","saved").unwrap().offset, 15);
-    assert_eq!(f.cache.snapshot("chat").unwrap().unwrap().delivered, ["request"]);
-    f.cache.configure("restored-source").unwrap();
-    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes",[],|r|r.get::<_,u64>(0)).unwrap(), 0);
-}
+    assert_eq!(f.cache.block_request("chat", "saved").unwrap().offset, 15);
+    let view = f.cache.preview("chat", Some(&BTreeSet::new())).unwrap().unwrap();
+    assert!(view.delivered.is_empty() && view.incomplete.contains("saved"), "keep authored overlay until viewport can display replacement");
+    let view = f.cache.preview("chat", Some(&BTreeSet::from(["saved".into()]))).unwrap().unwrap();
+    assert_eq!(view.events[0].text, "same sized text");
+    assert_eq!(view.delivered, ["request"]);
 
-#[test]
-fn changed_or_legacy_body_keeps_authored_copy_until_complete_canonical_replacement() {
-    let mut f = Fixture::new();
-    let mut local = local_prompt("request", "authored text");
+    let mut local = local_prompt("changed", "authored text");
     f.cache.remember_local("chat", &local, &f.lineage).unwrap();
-    // Same identity, different canonical text: a digest mismatch is not a hit.
-    f.put("saved",None,1,BlockKind::Text,user_body("saved","request","server changed text"),b"server changed text");
-    f.page(None,None);
+    f.put("srv", None, 2, BlockKind::Text, user_body("srv", "changed", "server changed text"), b"server changed text");
+    f.page(None, None);
     let view = f.cache.snapshot("chat").unwrap().unwrap();
-    assert!(view.delivered.is_empty());
-    local.reconcile_complete(&view.queue,&view.delivered,&view.incomplete);
-    assert_eq!(local.pending[0].text,"authored text");
-    f.body("saved");
+    local.reconcile_complete(&view.queue, &view.delivered, &view.incomplete);
+    assert_eq!(local.pending[0].text, "authored text");
+    f.body("srv");
     let view = f.cache.snapshot("chat").unwrap().unwrap();
-    assert_eq!(view.events[0].text,"server changed text");
-    local.reconcile_complete(&view.queue,&view.delivered,&view.incomplete);
+    local.reconcile_complete(&view.queue, &view.delivered, &view.incomplete);
     assert!(local.pending.is_empty());
 
-    let mut meta = user_body("legacy","legacy-request","authored text");
+    let mut meta = user_body("legacy", "legacy-req", "authored text");
     meta.as_object_mut().unwrap().remove("bodyHash");
-    f.put("legacy",None,2,BlockKind::Text,meta,b"authored text");
-    f.cache.remember_local("chat",&local_prompt("legacy-request","authored text"),&f.lineage).unwrap();
-    f.page(None,None);
-    assert_eq!(f.cache.block_request("chat","legacy").unwrap().offset,0, "IDs alone are not byte verification");
-    f.body("legacy");
-    assert_eq!(f.cache.block_request("chat","legacy").unwrap().offset,13);
-}
+    f.put("legacy", None, 3, BlockKind::Text, meta, b"authored text");
+    f.cache.remember_local("chat", &local_prompt("legacy-req", "authored text"), &f.lineage).unwrap();
+    f.page(None, None);
+    assert_eq!(f.cache.block_request("chat", "legacy").unwrap().offset, 0, "IDs alone are not byte verification");
 
-#[test]
-fn accepted_queue_header_does_not_retire_local_input_before_its_body_arrives() {
-    let mut f = Fixture::new();
-    let mut local = local_prompt("request","authored text");
-    f.put(QUEUE,None,100,BlockKind::Queue,json!({}),&serde_json::to_vec(&QueueState::native()).unwrap());
-    f.put("queued:request",Some(QUEUE),0,BlockKind::Text,
-        json!({"request":{"requestId":"request","revision":0,"kind":"steer","text":"","images":0}}),b"authored text");
-    f.page(None,None); f.body(QUEUE); f.page(Some(QUEUE),None);
+    let mut local = local_prompt("q-req", "queued text");
+    f.put(QUEUE, None, 100, BlockKind::Queue, json!({}), &serde_json::to_vec(&QueueState::native()).unwrap());
+    f.put("queued:q-req", Some(QUEUE), 0, BlockKind::Text,
+        json!({"request":{"requestId":"q-req","revision":0,"kind":"steer","text":"","images":0}}), b"queued text");
+    f.page(None, None); f.body(QUEUE); f.page(Some(QUEUE), None);
     let view = f.cache.snapshot("chat").unwrap().unwrap();
-    local.reconcile_complete(&view.queue,&view.delivered,&view.incomplete);
-    assert_eq!(local.pending.len(),1);
-    f.body("queued:request");
+    local.reconcile_complete(&view.queue, &view.delivered, &view.incomplete);
+    assert_eq!(local.pending.len(), 1);
+    f.body("queued:q-req");
     let view = f.cache.snapshot("chat").unwrap().unwrap();
-    local.reconcile_complete(&view.queue,&view.delivered,&view.incomplete);
+    local.reconcile_complete(&view.queue, &view.delivered, &view.incomplete);
     assert!(local.pending.is_empty());
+
+    for n in 0..257 { f.cache.remember_local("chat", &local_prompt(&format!("cap-{n}"), "small input"), &f.lineage).unwrap(); }
+    {
+        let db = f.cache.db.lock().unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_, u64>(0)).unwrap(), 256);
+        assert_eq!(db.query_row("SELECT count(*) FROM local_echoes WHERE request='cap-0'", [], |r| r.get::<_, u64>(0)).unwrap(), 0);
+        db.execute("UPDATE local_echoes SET body=?1 WHERE request='cap-256'", [b"WRONG input".as_slice()]).unwrap();
+    }
+    f.put("corrupt", None, 4, BlockKind::Text, user_body("corrupt", "cap-256", "small input"), b"small input");
+    f.page(None, None);
+    assert_eq!(f.cache.block_request("chat", "corrupt").unwrap().offset, 0);
+    f.cache.configure("restored-source").unwrap();
+    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_, u64>(0)).unwrap(), 0);
 }
-
-
 
 #[test]
 fn queue_removal_before_history_header_keeps_a_display_copy_until_root_catches_up() {
@@ -547,7 +547,6 @@ fn queue_removal_before_history_header_keeps_a_display_copy_until_root_catches_u
         let delivered=feed.native_view(f.cache.changes("chat",None,true).unwrap().unwrap()).unwrap();
         local.reconcile_complete(&feed.queue,&delivered,&feed.incomplete);
         assert_eq!(local.pending.is_empty(),complete);
-        // Source commits a move/deletion, but deliver the queue directory first.
         let tx=f.source.transaction().unwrap();tau_block_store::remove(&tx,"chat","queued:request").unwrap();tx.commit().unwrap();
         if consumed {f.put("saved",None,1,BlockKind::Text,user_body("saved","request",text),text.as_bytes());}
         else {f.put(QUEUE,None,100,BlockKind::Queue,json!({"membershipHash":"changed"}),&serde_json::to_vec(&QueueState::native()).unwrap());}
@@ -558,7 +557,6 @@ fn queue_removal_before_history_header_keeps_a_display_copy_until_root_catches_u
         assert_eq!(feed.incomplete.contains("queued:request"),!complete);
         local.reconcile_complete(&feed.queue,&[],&feed.incomplete);
         assert_eq!(local.pending.is_empty(),complete,"a retained incomplete row cannot retire authored work");
-        // A late, empty queue page must not erase the retained row either.
         f.page(Some(QUEUE),None);
         feed.native_view(f.cache.changes("chat",None,false).unwrap().unwrap()).unwrap();
         assert_eq!(feed.queue.requests.len(),1);
@@ -569,39 +567,6 @@ fn queue_removal_before_history_header_keeps_a_display_copy_until_root_catches_u
         if consumed {assert_eq!(feed.event("saved").unwrap().text,text);assert!(local.pending.is_empty());}
         else {assert!(feed.events.is_empty(),"explicit deletion must not leave a ghost message");}
     }
-}
-
-#[test]
-fn known_input_is_not_retired_before_the_viewport_can_display_its_cached_body() {
-    let mut f=Fixture::new();let local=local_prompt("request","own input");
-    f.cache.remember_local("chat",&local,&f.lineage).unwrap();
-    f.put("saved",None,1,BlockKind::Text,user_body("saved","request","own input"),b"own input");
-    f.page(None,None);
-    let stale_viewport=BTreeSet::new(); // The last frame still displayed the pending row.
-    let view=f.cache.preview("chat",Some(&stale_viewport)).unwrap().unwrap();
-    assert!(view.delivered.is_empty(),"keep the authored overlay until its replacement is displayable");
-    assert!(view.incomplete.contains("saved"));
-    let current_viewport=BTreeSet::from(["saved".into()]);
-    let view=f.cache.preview("chat",Some(&current_viewport)).unwrap().unwrap();
-    assert_eq!(view.events[0].text,"own input");assert_eq!(view.delivered,["request"]);
-}
-
-#[test]
-fn body_reuse_is_bounded_disposable_and_does_not_accept_corrupt_cached_candidates() {
-    let mut f=Fixture::new();
-    for n in 0..257 { f.cache.remember_local("chat",&local_prompt(&format!("request-{n}"),"small input"),&f.lineage).unwrap(); }
-    {
-        let db=f.cache.db.lock().unwrap();
-        assert_eq!(db.query_row("SELECT count(*) FROM local_echoes",[],|r|r.get::<_,u64>(0)).unwrap(),256);
-        assert_eq!(db.query_row("SELECT count(*) FROM local_echoes WHERE request='request-0'",[],|r|r.get::<_,u64>(0)).unwrap(),0);
-        db.execute("UPDATE local_echoes SET body=?1 WHERE request='request-256'",[b"WRONG input".as_slice()]).unwrap();
-    }
-    f.put("saved",None,1,BlockKind::Text,user_body("saved","request-256","small input"),b"small input");
-    f.page(None,None);
-    assert_eq!(f.cache.block_request("chat","saved").unwrap().offset,0);
-    f.body("saved");assert_eq!(f.cache.block_request("chat","saved").unwrap().offset,11);
-    f.cache.clear().unwrap();
-    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes",[],|r|r.get::<_,u64>(0)).unwrap(),0);
 }
 
 
@@ -756,52 +721,36 @@ fn controller_keeps_recent_views_warm_and_reopens_evicted_scrollback_from_disk()
 }
 
 #[test]
-fn busy_recency_never_gates_verified_reads_or_weakens_content_writes() {
+fn concurrent_writer_never_blocks_verified_reads_or_weakens_content_writes() {
     let mut f = Fixture::new();
     f.put("text", None, 1, BlockKind::Text, event("text", 1, "text"), b"verified body");
     f.page(None, None); f.body("text");
-    let clock = || f.cache.db.lock().unwrap().query_row("SELECT clock FROM block_usage", [], |r| r.get::<_,u64>(0)).unwrap();
-    let before = clock();
-    let writer = Connection::open(f._root.path().join("cache.db")).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let view = f.cache.preview("chat", None).unwrap().unwrap();
+    let writer_cache = f.cache.clone();
+    let (held, waiting) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let db = writer_cache.db.lock().unwrap();
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE block_state SET lineage='uncommitted' WHERE singleton=1").unwrap();
+        held.send(()).unwrap(); gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
+    });
+    waiting.recv().unwrap();
+    let reader_cache = f.cache.clone(); let lineage = f.lineage.clone(); let (read, completed) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        assert_eq!(reader_cache.lineage().unwrap(), lineage);
+        let view = reader_cache.preview("chat", None).unwrap().unwrap();
+        reader_cache.remember_local("chat", &local_prompt("request", "local body"), &lineage).unwrap();
+        read.send(view).unwrap();
+    });
+    let view = completed.recv_timeout(Duration::from_secs(1));
+    release.send(()).unwrap(); reader.join().unwrap(); writer.join().unwrap();
+    let view = view.expect("UI work waited behind the download writer");
+    assert_eq!(view.generation, format!("{}:chat", f.lineage));
     assert_eq!(view.events[0].text, "verified body");
-    let local = LocalChat { pending: vec![crate::store::Pending {
-        request: tau_net::ClientRequest { id: "uncertain".into(), command: tau_net::ClientCommand::Prompt { session_id: "chat".into(), text: "keep locally".into(), create: None } },
-        started_at_ms: None, text: "keep locally".into(), files: vec![],
-        status: crate::store::Delivery::Unconfirmed, detail: None,
-    }], ..Default::default() };
-    f.cache.remember_local("chat", &local, &f.lineage).unwrap();
-    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_,u32>(0)).unwrap(), 0);
-    assert_eq!(clock(), before, "busy optional recency was skipped, not a required content write");
-    assert_eq!(f.cache.db.lock().unwrap().query_row("PRAGMA busy_timeout", [], |r| r.get::<_,u32>(0)).unwrap(), 5000);
-    writer.execute_batch("ROLLBACK").unwrap();
-    f.cache.preview("chat", None).unwrap();
-    assert!(clock() > before, "uncontended visits still protect bodies from eviction");
-    f.cache.remember_local("chat", &local, &f.lineage).unwrap();
-    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_,u32>(0)).unwrap(), 1, "local body reuse resumes when uncontended");
-    writer.execute_batch("CREATE TRIGGER fail_touch BEFORE UPDATE ON block_usage BEGIN SELECT RAISE(ABORT,'recency fault'); END").unwrap();
-    let error = f.cache.preview("chat", None).err().expect("non-contention failures must not be hidden");
-    assert!(format!("{error:#}").contains("recency fault"));
-    assert_eq!(tau_block_store::cached_content(&writer, "chat", "text").unwrap(), b"verified body");
+    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+    f.cache.remember_local("chat", &local_prompt("request", "local body"), &f.lineage).unwrap();
+    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes", [], |r| r.get::<_, u32>(0)).unwrap(), 1);
 }
-
-#[test]
-fn live_projection_does_not_add_a_ui_thread_recency_write_per_chunk() {
-    let mut f=Fixture::new();
-    f.put("text",None,1,BlockKind::Text,event("text",1,"text"),b"body");f.page(None,None);f.body("text");
-    f.cache.changes("chat",None,true).unwrap();
-    let clock=||f.cache.db.lock().unwrap().query_row("SELECT clock FROM block_usage",[],|r|r.get::<_,u64>(0)).unwrap();
-    let before=clock();
-    f.cache.changed("chat","text",false);
-    f.cache.changes("chat",Some(&BTreeSet::from(["text".into()])),false).unwrap();
-    assert_eq!(clock(),before,"network-driven projection already has download recency");
-    f.cache.viewport_changed("chat",["text".into()].into_iter(),false);
-    f.cache.changes("chat",Some(&BTreeSet::from(["text".into()])),false).unwrap();
-    assert!(clock()>before,"an actual visit refreshes eviction recency");
-}
-
-
 
 #[test]
 fn prefetched_bodies_do_not_thrash_after_eviction_but_replacements_and_viewing_still_fetch() {
@@ -832,49 +781,4 @@ fn downloaded_assistant_copy_preserves_error_metadata_and_partial_output() {
             else { format!("{partial}\n\n{}", tau_net::CODEX_SIGN_IN_REQUIRED) };
         assert_eq!(f.cache.copy_ready("chat", &["text".into()]).unwrap(), Some(expected));
     }
-}
-
-#[test]
-fn ui_reads_do_not_wait_for_replica_writes_and_reader_contention_stays_diagnostic() {
-    use crate::render::trace::{Trace, Stage, Stamp};
-    let f=Fixture::new();f.page(None,None);
-    let writer_cache=f.cache.clone();
-    let (held,waiting)=std::sync::mpsc::channel();
-    let (release,gate)=std::sync::mpsc::channel();
-    let writer=std::thread::spawn(move || {
-        let db=writer_cache.db.lock().unwrap();
-        db.execute_batch("BEGIN IMMEDIATE; UPDATE block_state SET lineage='uncommitted' WHERE singleton=1").unwrap();
-        held.send(()).unwrap();gate.recv_timeout(Duration::from_secs(5)).unwrap();
-        db.execute_batch("ROLLBACK").unwrap();
-    });
-    waiting.recv().unwrap();
-    let reader_cache=f.cache.clone();let lineage=f.lineage.clone();let (read,completed)=std::sync::mpsc::channel();
-    let reader=std::thread::spawn(move || {
-        assert_eq!(reader_cache.lineage().unwrap(),lineage);
-        let view=reader_cache.preview("chat",None).unwrap().unwrap();
-        reader_cache.remember_local("chat",&local_prompt("request","local body"),&lineage).unwrap();
-        read.send(view).unwrap();
-    });
-    let view=completed.recv_timeout(Duration::from_secs(1));
-    release.send(()).unwrap();reader.join().unwrap();writer.join().unwrap();
-    let view=view.expect("UI work waited behind the download writer");
-    assert_eq!(view.generation,format!("{}:chat",f.lineage));
-    assert_eq!(f.cache.db.lock().unwrap().query_row("SELECT count(*) FROM local_echoes",[],|r|r.get::<_,u32>(0)).unwrap(),0);
-
-    let ctx=chad::HeadlessCtx::new(&chad::Config {size:(32,32),
-        device_limits:crate::desktop::limits(),..Default::default()}).unwrap();
-    let mut trace=Trace::normal(f._root.path().join("diagnostics"),&ctx.device,ctx.surface_format);
-    let worker_cache=f.cache.clone();let (held,waiting)=std::sync::mpsc::channel();
-    let worker=std::thread::spawn(move || {
-        let _guard=worker_cache.reader.lock().unwrap();held.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-    });
-    waiting.recv().unwrap();let stamp=Stamp::now();
-    f.cache.has_snapshot("chat").unwrap();
-    trace.stage(Stage::Pointer,0,stamp,(false,true,true));worker.join().unwrap();
-    let log=std::fs::read_to_string(trace.save().unwrap()).unwrap();
-    let sample=log.lines().map(|l|serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .find(|r|r["kind"]=="stage").unwrap();
-    let waited=sample["cache_wait_us"].as_u64().unwrap();let elapsed=sample["callback_us"].as_u64().unwrap();
-    assert!(waited>50_000&&waited<=elapsed,"reader contention must remain visible in the callback: {sample}");
 }

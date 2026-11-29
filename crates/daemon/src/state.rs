@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tau_net::{ClientRequest, PromptDisposition, ServerMessage};
 use std::{path::Path, time::{Duration, Instant}};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use crate::transcript::{EventProjection, Event, QueueState};
+use crate::transcript::{Event, QueueState};
 
 pub(crate) use tau_net::settings::DEFAULT_TITLE_PROMPT;
 pub use tau_net::SessionModel;
@@ -393,70 +393,6 @@ impl StateStore {
             if tx.execute("DELETE FROM sessions WHERE id=?1",[&id])? != 1 { bail!("Unknown session"); }
             tx.execute("UPDATE sessions SET data=json_set(data,'$.parent_id',NULL) WHERE json_extract(data,'$.parent_id')=?1",[&id])?;
             tx.commit()?; Ok(())
-        }).await
-    }
-    // Explicit, offline Tau 1/Pi import into an empty database. Native Tau 2
-    // never writes JSONL, and there is no migration for its unreleased old format.
-    pub async fn import_legacy(&self, state: Value, settings: crate::settings::Settings) -> Result<usize> {
-        self.access(move |db| {
-            use std::collections::{HashMap, HashSet};
-            use std::io::BufRead;
-            if state["schema"] != 1 { bail!("Unsupported legacy Tau state"); }
-            let sessions = state["sessions"].as_object().context("Legacy state has no sessions")?;
-            let tx = db.transaction()?;
-            if tx.query_row("SELECT count(*) FROM sessions",[],|row| row.get::<_,u64>(0))? != 0 { bail!("Import requires an empty database"); }
-            for (id,old) in sessions {
-                uuid::Uuid::parse_str(id).context("Legacy session ID is invalid")?;
-                let model = old.get("model").filter(|model| !model.is_null()).map(|model| serde_json::from_value(model.clone())).transpose()?.unwrap_or_else(|| settings.agent.model.clone());
-                let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}",model.provider,model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
-                let mut session = StoredSession { title:old["title"].as_str().unwrap_or("Unnamed chat").into(),project_id:tau_net::general_project_id(),project_prompt:String::new(),
-                    parent_id:old["parent_id"].as_str().filter(|parent| sessions.contains_key(*parent)).map(str::to_owned),model,thinking,
-                    created_at_ms:old["created_at_ms"].as_u64().unwrap_or(0),updated_at_ms:old["updated_at_ms"].as_u64().unwrap_or(0),tokens:None,context_window:None,needs_turn:false,head:None,next_order:0,revision:0 };
-                let mut records = HashMap::new(); let mut head = None;
-                if let Some(path) = old["session_file"].as_str() {
-                    let mut options = std::fs::OpenOptions::new(); options.read(true);
-                    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.custom_flags(libc::O_NONBLOCK); }
-                    let file = options.open(path).context("Legacy history is unavailable")?;
-                    if !file.metadata()?.is_file() { bail!("Legacy history is not a regular file"); }
-                    for line in std::io::BufReader::new(file).lines() {
-                        let line = line?;
-                        let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue; };
-                        if entry["type"] == "session" { continue; }
-                        if entry["type"] == "tau_queue" { bail!("This importer accepts Tau 1/Pi history, not the unreleased Tau 2 JSONL format"); }
-                        let Some(id) = entry["id"].as_str() else { continue; }; let id = id.to_owned();
-                        if records.insert(id.clone(),entry).is_some() { bail!("Duplicate legacy history entry ID"); }
-                        head = Some(id);
-                    }
-                }
-                let mut entries = Vec::new(); let mut seen = HashSet::new();
-                while let Some(id) = head {
-                    if !seen.insert(id.clone()) { bail!("Legacy branch contains a cycle"); }
-                    let Some(entry) = records.remove(&id) else { break; };
-                    head = entry["parentId"].as_str().map(str::to_owned); entries.push(entry);
-                }
-                entries.push(json!({"id":uuid::Uuid::new_v4().to_string(),"type":"model_change","provider":session.model.provider,
-                    "modelId":session.model.model_id,"thinkingLevel":session.thinking}));
-                entries.reverse();
-                tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,0,?2,?3,?4)",params![id,session.updated_at_ms,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?])?;
-                for mut entry in entries {
-                    entry["parentId"] = json!(session.head);
-                    if entry["type"] == "model_change" && entry["thinkingLevel"].is_null() { entry["thinkingLevel"] = json!(session.thinking); }
-                    apply_entry(&mut session,&entry)?;
-                    session.head = entry["id"].as_str().map(str::to_owned);
-                    tx.execute("INSERT INTO entries(session_id,id,kind,data) VALUES(?1,?2,?3,?4)",params![id,entry["id"].as_str(),entry["type"].as_str().context("Legacy entry has no type")?,entry.to_string()])?;
-                    for mut event in Event::from_entry(&entry,false)? {
-                        event.order = session.next_order; session.next_order += 1;
-                        tx.execute("INSERT INTO events(session_id,position,id,entry_id,data) VALUES(?1,?2,?3,?4,?5)",params![id,event.order,event.id,event.entry_id,serde_json::to_string(&event)?])?;
-                    }
-                    if entry["message"]["role"] == "user" && let Some(request) = entry["origin"]["requestId"].as_str() {
-                        let receipt = Receipt { id:request.into(),command:None,text:entry["message"]["content"].as_str().unwrap_or_default().into(),disposition:PromptDisposition::Submitted,finished:true,notice:None,error:None };
-                        tx.execute("INSERT INTO receipts(session_id,request_id,data) VALUES(?1,?2,?3)",params![id,request,serde_json::to_string(&receipt)?])?;
-                    }
-                }
-                tx.execute("UPDATE sessions SET data=?2 WHERE id=?1",params![id,serde_json::to_string(&session)?])?;
-            }
-            crate::projection::project_existing(&tx)?;
-            tx.commit()?; Ok(sessions.len())
         }).await
     }
     /// Portable conversation export, not a backup of pending jobs or receipts.

@@ -123,57 +123,6 @@ impl SettingsStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut settings = Settings::default();
                 settings.daemon.title_prompt = title_prompt;
-                if let Some(dir) = &config.import_pi_dir {
-                    let legacy: Value = serde_json::from_slice(&tokio::fs::read(dir.join("settings.json")).await?)?;
-                    if let Some(v) = legacy.get("defaultProvider").and_then(Value::as_str) { settings.agent.model.provider = v.into(); }
-                    if let Some(v) = legacy.get("defaultModel").and_then(Value::as_str) { settings.agent.model.model_id = v.into(); }
-                    if let Some(v) = legacy.get("defaultThinkingLevel").and_then(Value::as_str) { settings.agent.thinking_level = v.into(); }
-                    if let Some(v) = legacy.get("steeringMode") { settings.agent.steering_mode = serde_json::from_value(v.clone())?; }
-                    if let Some(v) = legacy.get("modelThinkingLevels") { settings.agent.model_thinking_levels = serde_json::from_value(v.clone())?; }
-                    if let Some(v) = legacy.get("compaction") { settings.agent.compaction = serde_json::from_value(v.clone())?; }
-                    if let Some(v) = legacy.get("retry") {
-                        for (field, dest) in [("enabled", "enabled"), ("maxRetries", "maxRetries"), ("baseDelayMs", "baseDelayMs")] {
-                            if let Some(value) = v.get(field) {
-                                let mut retry = serde_json::to_value(&settings.agent.retry)?;
-                                retry[dest] = value.clone(); settings.agent.retry = serde_json::from_value(retry)?;
-                            }
-                        }
-                    }
-                    if let Some(v) = legacy.get("shellPath").and_then(Value::as_str) { settings.agent.shell_path = v.into(); }
-                    if let Some(v) = legacy.get("shellCommandPrefix").and_then(Value::as_str) { settings.agent.shell_command_prefix = v.into(); }
-                    if let Some(text) = optional_text(&dir.join("SYSTEM.md")).await? { settings.agent.system_prompt = text; }
-                    if let Some(text) = optional_text(&dir.join("APPEND_SYSTEM.md")).await? && !text.is_empty() {
-                        settings.agent.system_prompt.push_str("\n\n"); settings.agent.system_prompt.push_str(&text);
-                    }
-                    if let Some(text) = optional_text(&dir.join("codex-fast-mode.json")).await? {
-                        let raw: Value = serde_json::from_str(&text)?;
-                        settings.agent.fast_mode = raw.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                    }
-                    if let Some(text) = optional_text(&dir.join("codex-compaction.json")).await? {
-                        let raw: Value = serde_json::from_str(&text)?;
-                        settings.agent.compaction.native_codex = raw.pointer("/providers/openai-codex").and_then(Value::as_str) == Some("native");
-                    }
-                    if let Some(text) = optional_text(&dir.join("models-store.json")).await? {
-                        let raw: Value = serde_json::from_str(&text)?;
-                        let mut models = Vec::new();
-                        for provider in settings.providers.keys() {
-                            for model in raw.get(provider).and_then(|v| v.get("models")).and_then(Value::as_array).into_iter().flatten() {
-                                models.push(ModelSettings { provider: provider.clone(), id: model["id"].as_str().context("Legacy model has no ID")?.into(),
-                                    name: model["name"].as_str().unwrap_or_default().into(), context_window: model["contextWindow"].as_u64(),
-                                    thinking_level_map: if model.get("reasoning").and_then(Value::as_bool) == Some(false) {
-                                        LEVELS.iter().map(|level| ((*level).to_owned(), None)).collect()
-                                    } else { model.get("thinkingLevelMap").map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default() } });
-                            }
-                        }
-                        if !models.is_empty() { settings.models = models; }
-                    }
-                    settings.validate()?;
-                    let auth = config.settings_path.with_file_name("auth.json");
-                    if !auth.try_exists()? && let Some(text) = optional_text(&dir.join("auth.json")).await? {
-                        let _: Value = serde_json::from_str(&text).context("Invalid legacy credentials (values withheld)")?;
-                        atomic_write(&auth, text.as_bytes()).await?;
-                    }
-                }
                 settings.validate()?;
                 atomic_write(&config.settings_path, &serde_json::to_vec_pretty(&settings)?).await?;
                 settings
@@ -195,12 +144,6 @@ impl SettingsStore {
     }
 }
 
-pub async fn optional_text(path: &Path) -> Result<Option<String>> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(text) => Ok(Some(text)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("Could not read {}", path.display())),
-    }
-}
 pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = path.to_owned(); let bytes = bytes.to_vec();
     tokio::task::spawn_blocking(move || -> Result<()> {

@@ -28,7 +28,7 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS, Err(error) => { error!(%error,"History export failed"); ExitCode::FAILURE }
         };
     }
-    if !args.is_empty() && !(args.len() == 2 && args[0] == "--import-state") { error!("Usage: taud [--login-codex | --import-state PATH | --export-session ID PATH | --rotate-lineage DATABASE]"); return ExitCode::FAILURE; }
+    if !args.is_empty() { error!("Usage: taud [--login-codex | --export-session ID PATH | --rotate-lineage DATABASE]"); return ExitCode::FAILURE; }
 
     let config = match taud::Config::from_env() {
         Ok(config) => config,
@@ -37,12 +37,6 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if args.len() == 2 {
-        return match taud::import_state(config,args[1].clone().into()).await {
-            Ok(count) => { tracing::info!(count,"Imported legacy sessions into SQLite"); ExitCode::SUCCESS }
-            Err(error) => { error!(%error,"Legacy import failed"); ExitCode::FAILURE }
-        };
-    }
     match taud::run(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -58,7 +58,7 @@ async fn active_recent_chats_fetch_replies_without_selection_and_survive_client_
     {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(server.path().join("auth.json"),std::fs::Permissions::from_mode(0o600)).unwrap();}
     let address=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let daemon=tokio::spawn(taud::run(taud::Config {
-        bind:address,transfer_bind:"127.0.0.1:0".parse().unwrap(),transfer_bind_v6:None,settings_path:server.path().join("settings.json"),import_pi_dir:None,codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:server.path().into(),
+        bind:address,transfer_bind:"127.0.0.1:0".parse().unwrap(),transfer_bind_v6:None,settings_path:server.path().join("settings.json"), codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:server.path().into(),
         database_path:server.path().join("tau.sqlite3"),telemetry_path:server.path().join("crash.jsonl"),
         attachment_root:server.path().join("outbox"),upload_root:server.path().join("uploads"),
     }));
@@ -132,7 +132,7 @@ async fn twelve_recent_chats_and_six_live_replies_sync_without_materializing_bac
     {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(server.path().join("auth.json"),std::fs::Permissions::from_mode(0o600)).unwrap();}
     let address=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let daemon=tokio::spawn(taud::run(taud::Config {
-        bind:address,transfer_bind:"127.0.0.1:0".parse().unwrap(),transfer_bind_v6:None,settings_path:server.path().join("settings.json"),import_pi_dir:None,codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:server.path().into(),
+        bind:address,transfer_bind:"127.0.0.1:0".parse().unwrap(),transfer_bind_v6:None,settings_path:server.path().join("settings.json"), codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:server.path().into(),
         database_path:server.path().join("tau.sqlite3"),telemetry_path:server.path().join("crash.jsonl"),
         attachment_root:server.path().join("outbox"),upload_root:server.path().join("uploads"),
     }));

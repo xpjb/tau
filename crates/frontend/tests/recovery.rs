@@ -26,41 +26,19 @@ fn chat_model(c: &Controller, id: &str) -> Option<SessionModel> {
 }
 
 #[test]
-fn offline_new_chat_and_send_are_durable_before_any_server_ack() {
+fn offline_draft_model_topic_and_send_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
+    let topic = uuid::Uuid::new_v4().to_string();
+    c.account.projects.push(Project { id: topic.clone(), name: "Work".into(), prompt: String::new(), revision: 0 });
+    c.select_project(&topic, true).unwrap();
     c.new_chat().unwrap();
     let id = c.account.selected.clone().unwrap();
     assert_eq!(c.account.draft_chat.as_deref(), Some(id.as_str()));
     assert_eq!(c.account.sessions[0].title, "New chat");
-    c.draft("A message typed while offline".into()).unwrap();
-    c.send_prompt().unwrap();
-    let prompt = c.selected().unwrap().local.pending[0].request.id.clone();
-    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection);
-    drop(c);
-    let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
-    assert_eq!(c.account.draft_chat.as_deref(), Some(id.as_str()));
-    assert_eq!(c.account.selected.as_deref(), Some(id.as_str()));
-    assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
-    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection);
-    let summary = tau_net::SessionSummary { id:id.clone(), project_id:general_project_id(), title:"New chat".into(),
-        status:SessionStatus::Idle, detail:None, context_usage:None, model:None, thinking_level:None,
-        parent_id:None, created_at_ms:1, updated_at_ms:1 };
-    c.install_sessions(vec![summary]).unwrap();
-    assert!(c.account.draft_chat.is_none());
-    assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
-    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection,
-        "A saved prompt cannot be sent before the transport is ready");
-}
-
-#[test]
-fn new_chat_model_choice_is_local_durable_and_not_overwritten_by_late_metadata() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
-    c.new_chat().unwrap();
-    let id = c.account.selected.clone().unwrap();
+    assert_eq!(c.account.sessions[0].project_id, topic);
     assert!(c.quick_start(&id));
-    c.draft("Unsent draft".into()).unwrap();
+    c.draft("Offline work message".into()).unwrap();
     for slug in ["openai-codex/first", "openrouter/exact/manual-id", "openai-codex/last"] {
         c.choose_model(&id, slug).unwrap();
         assert_eq!(chat_model(&c, &id), Some(slug.parse().unwrap()));
@@ -70,54 +48,42 @@ fn new_chat_model_choice_is_local_durable_and_not_overwritten_by_late_metadata()
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     let chosen: SessionModel = "openai-codex/last".parse().unwrap();
+    assert_eq!(c.account.draft_chat.as_deref(), Some(id.as_str()));
+    assert_eq!(c.account.selected.as_deref(), Some(id.as_str()));
+    assert_eq!(c.account.selected_project, topic);
     assert_eq!(chat_model(&c, &id), Some(chosen.clone()));
     assert_eq!(c.account.last_model.as_ref(), Some(&chosen));
     c.install_sessions(vec![]).unwrap();
     c.message(ServerMessage::ModelCatalog { catalog: ModelCatalog { revision: 1, models: vec![] } }).unwrap();
     assert_eq!(chat_model(&c, &id), Some(chosen.clone()));
-    assert_eq!(c.selected().unwrap().local.draft, "Unsent draft");
-    c.send_prompt().unwrap();
-    assert_eq!(c.selected().unwrap().local.pending.len(), 1);
-    assert!(matches!(&c.selected().unwrap().local.pending[0].request.command,
-        ClientCommand::Prompt { create: Some(create), text, .. } if create.model == chosen && text == "Unsent draft"));
-    assert!(!c.quick_start(&id));
-    c.install_sessions(vec![SessionSummary {
-        id: id.clone(), project_id: general_project_id(), title: "Unsent draft".into(),
-        status: SessionStatus::Idle, detail: None, context_usage: None,
-        model: Some(chosen.clone()), thinking_level: None,
-        parent_id: None, created_at_ms: 1, updated_at_ms: 1,
-    }]).unwrap();
-    c.new_chat().unwrap();
-    assert_eq!(chat_model(&c, c.account.selected.as_ref().unwrap()), Some(chosen), "New chats use the last local choice immediately");
-}
-
-#[test]
-fn offline_draft_keeps_its_topic_across_restart_without_changing_selection() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
-    let topic = uuid::Uuid::new_v4().to_string();
-    c.account.projects.push(Project { id:topic.clone(), name:"Work".into(), prompt:String::new(), revision:0 });
-    c.select_project(&topic, true).unwrap();
-    c.new_chat().unwrap();
-    let draft = c.account.selected.clone().unwrap();
-    assert_eq!(c.account.sessions[0].project_id, topic);
-    c.draft("Keep this message in Work".into()).unwrap();
+    assert_eq!(c.selected().unwrap().local.draft, "Offline work message");
     c.send_prompt().unwrap();
     let prompt = c.selected().unwrap().local.pending[0].request.id.clone();
+    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection);
+    assert!(matches!(&c.selected().unwrap().local.pending[0].request.command,
+        ClientCommand::Prompt { create: Some(create), text, .. }
+            if create.model == chosen && create.project_id == topic && text == "Offline work message"));
+    assert!(!c.quick_start(&id));
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     assert_eq!(c.account.selected_project, topic);
     c.select_project(GENERAL_PROJECT_ID, true).unwrap();
-    c.install_sessions(vec![SessionSummary { id: draft.clone(), project_id: topic.clone(),
-        title: "Work chat".into(), status: SessionStatus::Idle, detail: None, context_usage: None,
-        model: c.account.last_model.clone(), thinking_level: None,
-        parent_id: None, created_at_ms: 1, updated_at_ms: 1 }]).unwrap();
+    c.install_sessions(vec![SessionSummary {
+        id: id.clone(), project_id: topic.clone(), title: "Work chat".into(),
+        status: SessionStatus::Idle, detail: None, context_usage: None,
+        model: Some(chosen.clone()), thinking_level: None,
+        parent_id: None, created_at_ms: 1, updated_at_ms: 1,
+    }]).unwrap();
     assert!(c.account.draft_chat.is_none());
     assert_eq!(c.account.selected_project, GENERAL_PROJECT_ID, "Server confirmation cannot switch the current topic");
-    assert_eq!(c.account.last_chat_by_project.get(&topic).map(String::as_str), Some(draft.as_str()));
+    assert_eq!(c.account.last_chat_by_project.get(&topic).map(String::as_str), Some(id.as_str()));
     c.select_project(&topic, true).unwrap();
-    assert_eq!(c.account.selected.as_deref(), Some(draft.as_str()));
+    assert_eq!(c.account.selected.as_deref(), Some(id.as_str()));
     assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
+    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection,
+        "A saved prompt cannot be sent before the transport is ready");
+    c.new_chat().unwrap();
+    assert_eq!(chat_model(&c, c.account.selected.as_ref().unwrap()), Some(chosen), "New chats use the last local choice immediately");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -215,7 +181,7 @@ async fn lost_ack_survives_restart_without_replay_and_reconciles_by_id() {
 }
 
 #[tokio::test]
-async fn protocol_mismatch_and_wrong_epoch_cannot_send() {
+async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
     use futures_util::StreamExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -224,113 +190,47 @@ async fn protocol_mismatch_and_wrong_epoch_cannot_send() {
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        use futures_util::SinkExt;
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
             r#"{"type":"hello","protocolVersion":999,"daemonVersion":"future"}"#.into(),
-        ))
-        .await
-        .unwrap();
-        while let Some(Ok(_)) = ws.next().await {
-            count.fetch_add(1, Ordering::SeqCst);
-        }
+        )).await.unwrap();
+        while let Some(Ok(_)) = ws.next().await { count.fetch_add(1, Ordering::SeqCst); }
     });
-    let mut n = Network::start(
-        Settings {
-            server_url: format!("http://{address}"),
-            },
-        Arc::new(|| {}),
-    );
+    let mut n = Network::start(Settings { server_url: format!("http://{address}") }, Arc::new(|| {}));
     n.send(Command::Request {
         epoch: 0,
-        request: ClientRequest {
-            id: "stale".into(),
-            command: ClientCommand::DeleteSession {
-                session_id: "never-delete".into(),
-            },
-        },
-    })
-    .unwrap();
+        request: ClientRequest { id: "stale".into(), command: ClientCommand::DeleteSession { session_id: "never-delete".into() } },
+    }).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(e) = n.events.recv().await {
-            if let NetworkEvent::Fatal(detail) = e {
-                assert!(detail.contains("999"));
-                break;
-            }
+            if let NetworkEvent::Fatal(detail) = e { assert!(detail.contains("999")); break; }
         }
-    })
-    .await
-    .unwrap();
+    }).await.unwrap();
     assert_eq!(seen.load(Ordering::SeqCst), 0);
-    drop(n);
-    server.abort();
-}
+    drop(n); server.abort();
 
-#[tokio::test]
-async fn stale_socket_epoch_is_rejected_after_a_successful_handshake() {
-    use futures_util::{SinkExt, StreamExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            serde_json::to_string(&tau_net::ServerMessage::Hello {
-                protocol_version: tau_net::PROTOCOL_VERSION,
-                daemon_version: "fixture".into(),lineage:Some("fixture".into()),
-            })
-            .unwrap()
-            .into(),
-        ))
-        .await
-        .unwrap();
-        let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
-        let request: Value = serde_json::from_str(&text).unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&tau_net::ServerMessage::Hello {
+            protocol_version: tau_net::PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+        }).unwrap().into())).await.unwrap();
+        let request: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(request["type"], "list_sessions");
         assert_eq!(request["id"], "current");
     });
-    let mut n = Network::start(
-        Settings {
-            server_url: format!("http://{address}"),
-            },
-        Arc::new(|| {}),
-    );
-    assert!(matches!(tokio::time::timeout(Duration::from_secs(3),n.events.recv()).await.unwrap(),Some(NetworkEvent::Connecting { attempt: 1, .. })));
-    let epoch = match tokio::time::timeout(Duration::from_secs(3), n.events.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        NetworkEvent::Ready { epoch, .. } => epoch,
-        _ => panic!("Expected hello"),
-    };
+    let mut n = Network::start(Settings { server_url: format!("http://{address}") }, Arc::new(|| {}));
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(3), n.events.recv()).await.unwrap(), Some(NetworkEvent::Connecting { attempt: 1, .. })));
+    let NetworkEvent::Ready { epoch, .. } = tokio::time::timeout(Duration::from_secs(3), n.events.recv()).await.unwrap().unwrap() else { panic!("Expected hello") };
     for (epoch, id, command) in [
-        (
-            epoch - 1,
-            "stale",
-            ClientCommand::DeleteSession {
-                session_id: "never-delete".into(),
-            },
-        ),
+        (epoch - 1, "stale", ClientCommand::DeleteSession { session_id: "never-delete".into() }),
         (epoch, "current", ClientCommand::ListSessions),
     ] {
-        n.send(Command::Request {
-            epoch,
-            request: ClientRequest {
-                id: id.into(),
-                command,
-            },
-        })
-        .unwrap();
+        n.send(Command::Request { epoch, request: ClientRequest { id: id.into(), command } }).unwrap();
     }
-    let reply = tokio::time::timeout(Duration::from_secs(3), n.events.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(reply,NetworkEvent::NotSent(id,_) if id=="stale"));
-    tokio::time::timeout(Duration::from_secs(3), server)
-        .await
-        .unwrap()
-        .unwrap();
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(3), n.events.recv()).await.unwrap().unwrap(), NetworkEvent::NotSent(id, _) if id == "stale"));
+    tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
 }
 
 #[test]

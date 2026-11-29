@@ -48,7 +48,7 @@ async fn native_loss_delay_bandwidth_upload_cancel_resume_and_two_client_control
     std::fs::write(source.path().join("auth.json"),r#"{"openai-codex":{"type":"api_key","key":"local-fixture"}}"#).unwrap();
     {use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(source.path().join("auth.json"),std::fs::Permissions::from_mode(0o600)).unwrap();}
     let tcp=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();let udp=std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let config=taud::Config {bind:tcp,transfer_bind:match udp {SocketAddr::V4(a)=>a,_=>unreachable!()},transfer_bind_v6:None,settings_path:source.path().join("settings.json"),import_pi_dir:None,codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:source.path().into(),database_path:source.path().join("tau.sqlite3"),telemetry_path:source.path().join("crashes.jsonl"),attachment_root:source.path().join("outbox"),upload_root:source.path().join("uploads")};
+    let config=taud::Config {bind:tcp,transfer_bind:match udp {SocketAddr::V4(a)=>a,_=>unreachable!()},transfer_bind_v6:None,settings_path:source.path().join("settings.json"), codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:source.path().into(),database_path:source.path().join("tau.sqlite3"),telemetry_path:source.path().join("crashes.jsonl"),attachment_root:source.path().join("outbox"),upload_root:source.path().join("uploads")};
     let daemon=tokio::spawn(taud::run(config));
     // Wait for the listener before starting transparent proxies.
     for _ in 0..200 {if TcpStream::connect(tcp).await.is_ok() {break;}tokio::time::sleep(Duration::from_millis(10)).await;}
