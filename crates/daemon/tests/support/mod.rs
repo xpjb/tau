@@ -1,119 +1,128 @@
-//! Real test client: bounded control plus explicit native reads.
-use std::time::Duration;
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value,json};
-use tau_net::blocks::*;
-use tau_net::native::{Client as DataClient, Peer, Priority, Update};
-use tokio_tungstenite::{connect_async,tungstenite::Message};
+//! Real QUIC test client: Stream 0 control + independent 1-RTT sync and blob streams.
+use std::{net::SocketAddr, time::Duration};
+use serde_json::{Value, json};
+use tau_net::{
+    ClientRequest, PROTOCOL_VERSION,
+    quic::{Client as QuicClient, Connection, Stream},
+    sync::{
+        BlobHeader, BlobRequest, BlobTarget, ControlClient, ControlServer, DEFAULT_TAIL_LIMIT,
+        StreamKind, SyncReply, SyncRequest,
+    },
+};
 
+#[allow(dead_code)]
 pub struct Client {
-    pub socket: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    pub client: QuicClient,
+    pub conn: Connection,
+    pub ctrl: Stream,
     pub seen: Vec<Value>,
-    pub data: DataClient,
-    pub peer: Option<Peer>,
 }
+
+#[allow(dead_code)]
 impl Client {
-    pub async fn connect(url: &str) -> Self {
-        let (socket,_)=connect_async(url).await.unwrap();
-        let mut client=Self {socket,seen:vec![],data:DataClient::bind().await.unwrap(),peer:None};
-        let hello=client.until(|m|m["type"]=="hello").await;
-        assert_eq!(hello["protocolVersion"],tau_net::PROTOCOL_VERSION);
-        client.request(json!({"id":"data","type":"connect_blocks","nodeId":client.data.node_id()})).await;
-        client.request(json!({"id":"initial-head","type":"list_sessions"})).await;
-        client
+    pub async fn connect(addr: &str) -> Self {
+        let addr: SocketAddr = addr.parse().expect("QUIC SocketAddr");
+        let client = QuicClient::bind().unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        let ctrl = conn.open(StreamKind::Control).await.unwrap();
+        let mut this = Self { client, conn, ctrl, seen: vec![] };
+        let hello = this.until(|m| m["type"] == "hello").await;
+        assert_eq!(hello["protocolVersion"], PROTOCOL_VERSION);
+        this.request(json!({"id":"initial-head","type":"list_sessions"})).await;
+        this
     }
-    pub async fn until(&mut self, predicate: impl Fn(&Value)->bool) -> Value {
-        tokio::time::timeout(Duration::from_secs(15),async {
+
+    pub async fn send_raw(&mut self, value: Value) {
+        let req: ClientRequest = serde_json::from_value(value).unwrap();
+        self.ctrl.send_json(&ControlClient::Request(req)).await.unwrap();
+    }
+
+    pub async fn until(&mut self, predicate: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                match self.socket.next().await.unwrap().unwrap() {
-                    Message::Text(text)=>{
-                        assert!(text.len()<=tau_net::MAX_CONTROL_BYTES);
-                        let mut value:Value=serde_json::from_str(&text).unwrap();
-                        assert!(!matches!(value["type"].as_str(),Some("transcript_update"|"transcript_snapshot"|"transcript_page")));
-                        if value["type"]=="block_connection" {
-                            let offer:BulkOffer=serde_json::from_value(value["offer"].clone()).unwrap();
-                            self.peer=Some(self.data.configure(&offer,"127.0.0.1").await.unwrap());
+                match self.ctrl.recv_json::<ControlServer>().await.unwrap().expect("QUIC control stream closed") {
+                    ControlServer::Message(msg) => {
+                        let mut value = serde_json::to_value(&*msg).unwrap();
+                        if value["type"] == "resync_required" && value["sessionId"].is_null() {
+                            self.send_raw(json!({"id":"head-sync","type":"list_sessions"})).await;
                         }
-                        if value["type"]=="data" {
-                            let reference:ContentRef=serde_json::from_value(value["content"].clone()).unwrap();
-                            assert_eq!(reference.lineage,self.peer.as_ref().unwrap().lineage());
-                            let bytes=self.body(&reference.scope,&reference.id).await;
-                            assert_eq!(blake3::hash(&bytes).to_hex().as_str(),reference.hash);
-                            value=serde_json::from_slice(&bytes).unwrap();
+                        if value["type"] == "session_page" {
+                            assert!(value["next"].is_null(), "Use the paged frontend for large-catalogue scenarios");
+                            value["type"] = json!("sessions");
                         }
-                        if value["type"]=="resync_required" && value["sessionId"].is_null() {
-                            self.socket.send(Message::Text(json!({"id":"head-sync","type":"list_sessions"}).to_string().into())).await.unwrap();
+                        if value["type"] == "project_page" {
+                            assert!(value["next"].is_null());
+                            value["type"] = json!("projects");
                         }
-                        if value["type"]=="session_page" {assert!(value["next"].is_null(),"Use the paged frontend for large-catalogue scenarios");value["type"]=json!("sessions");}
-                        if value["type"]=="project_page" {assert!(value["next"].is_null());value["type"]=json!("projects");}
-                        self.seen.push(value.clone());if predicate(&value) {return value;}
+                        self.seen.push(value.clone());
+                        if predicate(&value) { return value; }
                     }
-                    Message::Ping(_)=>self.socket.flush().await.unwrap(),
-                    other=>panic!("Unexpected socket event {other:?}"),
+                    ControlServer::Pong { .. } | ControlServer::CrashAck { .. } => {}
                 }
             }
         }).await.expect("Expected daemon control event")
     }
-    pub async fn request(&mut self, value:Value)->Value {
-        let id=value["id"].clone();let bytes=serde_json::to_vec(&value).unwrap();
-        let value=if bytes.len()>tau_net::MAX_CONTROL_BYTES {
-            let hash=blake3::hash(&bytes).to_hex().to_string();
-            let spec=UploadSpec {id:hash.clone(),length:bytes.len() as u64,hash:hash.clone(),purpose:UploadPurpose::Command};
-            let mut upload=self.peer.as_ref().unwrap().uploader(spec).await.unwrap();
-            upload.copy_from(&mut std::io::Cursor::new(&bytes)).await.unwrap();
-            upload.finish().await.unwrap();
-            json!({"id":id,"type":"input","content":ContentRef {lineage:self.peer.as_ref().unwrap().lineage().to_owned(),scope:UPLOAD_SCOPE.into(),id:hash.clone(),length:bytes.len() as u64,hash}})
-        } else {value};
-        self.socket.send(Message::Text(value.to_string().into())).await.unwrap();
-        self.until(|m|m["type"]=="response" && m["requestId"]==id).await
+
+    pub async fn request(&mut self, value: Value) -> Value {
+        let id = value["id"].clone();
+        self.send_raw(value).await;
+        self.until(|m| m["type"] == "response" && m["requestId"] == id).await
     }
-    pub async fn body(&self,scope:&str,id:&str)->Vec<u8> {
-        let mut reader=self.peer.as_ref().unwrap().read(BlockWatch::Block(BlockRequest {scope:scope.into(),id:id.into(),version:0,offset:0,follow:false}),Priority::Foreground).await.unwrap();
-        let mut bytes=vec![];
-        while let Some(update)=reader.next().await.unwrap() {match update {
-            Update::Range {range,..}=>{assert_eq!(range.offset,bytes.len() as u64);bytes.extend(range.bytes);}
-            Update::Block {..}=>{},other=>panic!("Unexpected body update {other:?}"),
-        }}bytes
-    }
-    async fn directory(&self,scope:&str,parent:Option<String>,before:Option<FeedPosition>)->FeedPage {
-        let mut reader=self.peer.as_ref().unwrap().read(BlockWatch::Feed(FeedRequest {scope:scope.into(),parent,cursor:None,floor:0,before}),Priority::Foreground).await.unwrap();
-        let Some(Update::Page {page,..})=reader.next().await.unwrap() else {panic!("Expected directory page");};page
-    }
-    pub async fn page(&self,id:&str,before:Option<FeedPosition>)->Value {
-        let page=self.directory(id,None,before).await;
-        let mut events=vec![];let mut queue=tau_net::QueueState::native();
-        for record in page.records {
-            let BlockRecord::Put {block:h}=record else {continue;};
-            if h.id=="@queue" {queue=serde_json::from_slice(&self.body(id,"@queue").await).unwrap();}
-            if let Some(value)=h.meta.get("event") {
-                let mut event:tau_net::Event=serde_json::from_value(value.clone()).unwrap();
-                event.text=if h.kind==BlockKind::Tool {String::new()} else {String::from_utf8(self.body(id,&h.id).await).unwrap()};
-                events.push(event);
-            }
-            if h.kind==BlockKind::Tool || h.id=="@queue" {
-                let mut before=None;
-                loop {
-                    let children=self.directory(id,Some(h.id.clone()),before).await;
-                    for child in children.records {
-                        let BlockRecord::Put {block:c}=child else {continue;};
-                        if c.meta.get("inputFor").is_some() {events.last_mut().unwrap().text=String::from_utf8(self.body(id,&c.id).await).unwrap();}
-                        else if let Some(value)=c.meta.get("event") {
-                            let mut event:tau_net::Event=serde_json::from_value(value.clone()).unwrap();
-                            event.text=String::from_utf8(self.body(id,&c.id).await).unwrap();events.push(event);
-                        } else if let Some(value)=c.meta.get("request") {
-                            let mut request:tau_net::QueuedRequest=serde_json::from_value(value.clone()).unwrap();
-                            request.text=String::from_utf8(self.body(id,&c.id).await).unwrap();queue.requests.push(request);
-                        }
-                    }
-                    before=children.before;if before.is_none() {break;}
-                }
-            }
+
+    pub async fn attachment_bytes(&self, session_id: &str, entry_id: &str) -> Vec<u8> {
+        let mut stream = self.conn.open(StreamKind::Blob).await.unwrap();
+        stream.send_json(&BlobRequest {
+            target: BlobTarget::Attachment { session_id: session_id.into(), entry_id: entry_id.into() },
+            offset: 0,
+            limit: 0,
+        }).await.unwrap();
+        stream.finish().unwrap();
+        let Some(BlobHeader::Ok { total_bytes, .. }) = stream.recv_json().await.unwrap() else {
+            panic!("Expected BlobHeader::Ok");
+        };
+        let mut out = Vec::with_capacity(total_bytes as usize);
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 { break; }
+            out.extend_from_slice(&buf[..n]);
         }
-        events.sort_by_key(|e|e.order);
-        json!({"generation":format!("{}:{id}",page.cursor.lineage),"sequence":page.cursor.sequence,"events":events,"queue":queue,"before":page.before,"delivered":[]})
+        assert_eq!(out.len() as u64, total_bytes);
+        out
     }
-    pub async fn open(&mut self,id:&str)->Value {
-        assert_eq!(self.request(json!({"id":format!("open-{}",uuid::Uuid::new_v4()),"type":"get_session","sessionId":id})).await["ok"],true);
-        self.page(id,None).await
+
+    pub async fn page(&self, id: &str, before: Option<u64>) -> Value {
+        let mut stream = self.conn.open(StreamKind::Sync).await.unwrap();
+        let req = match before {
+            None => SyncRequest::Chat { session_id: id.into(), since_seq: 0, limit: DEFAULT_TAIL_LIMIT },
+            Some(before_order) => SyncRequest::History { session_id: id.into(), before_order, limit: tau_net::sync::MAX_HISTORY_PAGE },
+        };
+        stream.send_json(&req).await.unwrap();
+        stream.finish().unwrap();
+        match stream.recv_json::<SyncReply>().await.unwrap().unwrap() {
+            SyncReply::Chat(chat) => json!({
+                "generation": format!("{}:{id}", chat.lineage),
+                "sequence": chat.head_seq,
+                "events": chat.events,
+                "queue": chat.queue,
+                "before": chat.before_order,
+                "delivered": []
+            }),
+            SyncReply::History { events, before_order, .. } => json!({
+                "events": events,
+                "before": before_order,
+            }),
+            other => panic!("Unexpected sync reply: {other:?}"),
+        }
+    }
+
+    pub async fn open(&mut self, id: &str) -> Value {
+        assert_eq!(self.request(json!({"id":format!("open-{}", uuid::Uuid::new_v4()),"type":"get_session","sessionId":id})).await["ok"], true);
+        self.page(id, None).await
+    }
+
+    pub async fn close(self) {
+        self.conn.close("test-close");
+        self.client.shutdown().await;
     }
 }

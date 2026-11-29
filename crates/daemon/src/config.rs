@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{SocketAddr, SocketAddrV6};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -6,10 +6,9 @@ use anyhow::{Context, Result, bail};
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
-    pub transfer_bind: SocketAddrV4,
-    pub transfer_bind_v6: Option<SocketAddrV6>,
+    pub bind_v6: Option<SocketAddrV6>,
     pub settings_path: PathBuf,
-    /// Optional shared Codex credential source; renewal uses the primary Pi file lock.
+    /// Optional shared Codex credential source; renewal uses the primary file lock.
     pub codex_auth_source: Option<PathBuf>,
     pub antigravity_bin: Option<PathBuf>,
     pub antigravity_home: Option<PathBuf>,
@@ -26,12 +25,13 @@ impl Config {
         let bind = std::env::var("TAU_BIND")
             .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())
             .parse()
-            .context("TAU_BIND must be an IP address and port")?;
-        let transfer_bind = std::env::var("TAU_TRANSFER_BIND")
-            .unwrap_or_else(|_| "127.0.0.1:8788".to_owned())
-            .parse()
-            .context("TAU_TRANSFER_BIND must be an IPv4 address and UDP port")?;
-        let transfer_bind_v6=std::env::var("TAU_TRANSFER_BIND_V6").ok().map(|value|value.parse()).transpose().context("TAU_TRANSFER_BIND_V6 must be an IPv6 address and UDP port")?;
+            .context("TAU_BIND must be an IP address and UDP port")?;
+        let bind_v6 = std::env::var("TAU_BIND_V6")
+            .or_else(|_| std::env::var("TAU_TRANSFER_BIND_V6"))
+            .ok()
+            .map(|value| value.parse())
+            .transpose()
+            .context("TAU_BIND_V6 must be an IPv6 address and UDP port")?;
         let settings_path = std::env::var_os("TAU_SETTINGS_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/var/lib/tau/settings.json".into());
@@ -75,8 +75,7 @@ impl Config {
 
         Ok(Self {
             bind,
-            transfer_bind,
-            transfer_bind_v6,
+            bind_v6,
             settings_path,
             codex_auth_source,
             antigravity_bin,

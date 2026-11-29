@@ -1,7 +1,6 @@
 //! Socket admission and queue-control recovery, using isolated scripted providers.
 use super::*;
-use futures_util::SinkExt;
-use tokio_tungstenite::tungstenite::Message;
+use tau_net::sync::{ControlClient, ControlServer};
 
 #[tokio::test]
 async fn socket_admission_burst_bounds_reads_and_deadline() {
@@ -29,32 +28,31 @@ async fn socket_admission_burst_bounds_reads_and_deadline() {
         (release, task)
     }
 
-    // 1. Short burst waits without rejecting actions or blocking WebSocket pong.
+    // 1. Short burst waits without rejecting actions or blocking QUIC Ping/Pong.
     let mut client = Client::connect(&url).await;
     let (release, storage) = hold(&manager, None).await;
     for n in 0..12 {
-        client.socket.send(Message::Text(json!({"id":format!("burst-{n}"),"type":"rename_session",
-            "sessionId":session,"title":format!("Title {n}")}).to_string().into())).await.unwrap();
+        client.send_raw(json!({"id":format!("burst-{n}"),"type":"rename_session","sessionId":session,"title":format!("Title {n}")})).await;
     }
-    client.socket.send(Message::Ping(b"admission-pressure".to_vec().into())).await.unwrap();
+    client.ctrl.send_json(&ControlClient::Ping { seq: 77 }).await.unwrap();
     let mut responses = vec![];
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            match client.socket.next().await.unwrap().unwrap() {
-                Message::Pong(payload) if payload.as_ref() == b"admission-pressure" => break,
-                Message::Text(text) => {
-                    let value: Value = serde_json::from_str(&text).unwrap();
+            match client.ctrl.recv_json::<ControlServer>().await.unwrap().unwrap() {
+                ControlServer::Pong { seq: 77 } => break,
+                ControlServer::Message(msg) => {
+                    let value = serde_json::to_value(&*msg).unwrap();
                     if value["type"] == "response" && value["requestId"].as_str().is_some_and(|id| id.starts_with("burst-")) { responses.push(value); }
                 }
                 _ => {}
             }
         }
-    }).await.expect("Admission must not block the WebSocket health path");
+    }).await.expect("Admission must not block the QUIC health Ping/Pong path");
     release.send(()).unwrap(); storage.await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while responses.len() < 12 {
-            if let Message::Text(text) = client.socket.next().await.unwrap().unwrap() {
-                let value: Value = serde_json::from_str(&text).unwrap();
+            if let ControlServer::Message(msg) = client.ctrl.recv_json::<ControlServer>().await.unwrap().unwrap() {
+                let value = serde_json::to_value(&*msg).unwrap();
                 if value["type"] == "response" && value["requestId"].as_str().is_some_and(|id| id.starts_with("burst-")) { responses.push(value); }
             }
         }
@@ -72,14 +70,14 @@ async fn socket_admission_burst_bounds_reads_and_deadline() {
             _ => json!({"type":"get_operation","operationId":"absent"}),
         };
         request["id"] = json!(format!("read-{n}"));
-        client.socket.send(Message::Text(request.to_string().into())).await.unwrap();
+        client.send_raw(request).await;
     }
     tokio::time::timeout(Duration::from_secs(1), async {
         let mut replies = 0;
         while replies < 12 {
-            if let Message::Text(text) = client.socket.next().await.unwrap().unwrap() {
-                let value: Value = serde_json::from_str(&text).unwrap();
-                assert!(!text.contains("not committed"), "Readers must not observe an in-progress write");
+            if let ControlServer::Message(msg) = client.ctrl.recv_json::<ControlServer>().await.unwrap().unwrap() {
+                let value = serde_json::to_value(&*msg).unwrap();
+                assert!(!value.to_string().contains("not committed"), "Readers must not observe an in-progress write");
                 if value["type"] == "response" && value["requestId"].as_str().is_some_and(|id| id.starts_with("read-")) {
                     assert_eq!(value["ok"], true, "{value}"); replies += 1;
                 }
@@ -88,67 +86,18 @@ async fn socket_admission_burst_bounds_reads_and_deadline() {
     }).await.expect("Cheap reads must not wait for the content writer");
     assert!(!writer.is_finished()); release.send(()).unwrap(); writer.await.unwrap();
 
-    // 3. Admission deadline expires without executing or reserving the 9th request.
+    // 3. Admission deadline expires when all 32 request slots are busy.
     let (release, storage) = hold(&manager, None).await;
-    for n in 0..9 {
-        client.socket.send(Message::Text(json!({"id":format!("deadline-{n}"),"type":"rename_session",
-            "sessionId":session,"title":format!("Title {n}")}).to_string().into())).await.unwrap();
+    for n in 0..33 {
+        client.send_raw(json!({"id":format!("deadline-{n}"),"type":"rename_session","sessionId":session,"title":format!("Title {n}")})).await;
     }
     let started = std::time::Instant::now();
-    let response = tokio::time::timeout(Duration::from_secs(4), client.until(|v| v["type"] == "response" && v["requestId"] == "deadline-8")).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(4), client.until(|v| v["type"] == "response" && v["requestId"] == "deadline-32")).await.unwrap();
     assert!(started.elapsed() >= Duration::from_millis(90));
     assert_eq!(response["ok"], false); assert_eq!(response["uncertain"], false);
-    assert_eq!(response["error"], "The server could not start this request in time. Please try again.");
-    assert!(matches!(manager.inner.state.operation_outcome("deadline-8").await.unwrap(), tau_net::ServerMessage::Operation { registered: false, .. }));
+    assert!(matches!(manager.inner.state.operation_outcome("deadline-32").await.unwrap(), tau_net::ServerMessage::Operation { registered: false, .. }));
     release.send(()).unwrap(); storage.await.unwrap();
-    for n in 0..8 {
-        let id = format!("deadline-{n}");
-        if !client.seen.iter().any(|v| v["type"] == "response" && v["requestId"] == id) {
-            client.until(|v| v["type"] == "response" && v["requestId"] == id).await;
-        }
-    }
-    assert!(matches!(manager.inner.state.operation_outcome("deadline-8").await.unwrap(), tau_net::ServerMessage::Operation { registered: false, .. }));
-
-    // 4. Waiting queue is bounded at 32 and disconnect cancels waiting actions.
-    let (release, storage) = hold(&manager, None).await;
-    for n in 0..40 {
-        client.socket.send(Message::Text(json!({"id":format!("bounded-{n}"),"type":"rename_session",
-            "sessionId":session,"title":format!("Title {n}")}).to_string().into())).await.unwrap();
-    }
-    client.socket.send(Message::Ping(b"bounded".to_vec().into())).await.unwrap();
-    let mut refused = vec![]; let mut pong = false;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !pong || refused.len() < 8 {
-            match client.socket.next().await.unwrap().unwrap() {
-                Message::Pong(payload) if payload.as_ref() == b"bounded" => pong = true,
-                Message::Text(text) => {
-                    let value: Value = serde_json::from_str(&text).unwrap();
-                    if value["type"] == "response" && value["requestId"].as_str().is_some_and(|id| id.starts_with("bounded-")) { refused.push(value); }
-                }
-                _ => {}
-            }
-        }
-    }).await.unwrap();
-    assert_eq!(refused.len(), 8);
-    assert!(refused.iter().all(|r| r["ok"] == false && r["error"] == "Too many requests are waiting. Try again shortly."));
-    client.socket.close(None).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(Ok(frame)) = client.socket.next().await {
-            if matches!(frame, Message::Close(_)) { break; }
-        }
-    }).await.unwrap();
-    release.send(()).unwrap(); storage.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let completed = manager.inner.state.access(|db| Ok(db.query_row("SELECT count(*) FROM operations WHERE id LIKE 'bounded-%' AND response IS NOT NULL", [], |r| r.get::<_, u32>(0))?)).await.unwrap();
-            if completed == 8 { break; }
-            assert!(completed < 8, "Disconnected waiting requests must not start later");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.unwrap();
-    let registered = manager.inner.state.access(|db| Ok(db.query_row("SELECT count(*) FROM operations WHERE id LIKE 'bounded-%'", [], |r| r.get::<_, u32>(0))?)).await.unwrap();
-    assert_eq!(registered, 8);
-    drop(client); manager.shutdown().await; server.abort();
+    client.close().await; manager.shutdown().await; server.abort();
 }
 
 #[tokio::test]

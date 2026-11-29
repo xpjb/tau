@@ -55,7 +55,7 @@ fn completion(text: &str, calls: Vec<Value>) -> Reply {
 fn call(id: &str, name: &str, arguments: Value) -> Value { json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}) }
 async fn manager_fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentManager) {
     let root = tempfile::tempdir().unwrap(); let root_path = root.path().to_owned();
-    let config = Config { bind:"127.0.0.1:0".parse().unwrap(), transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root_path.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root_path.clone(), database_path:root_path.join("tau.sqlite3"),
+    let config = Config { bind:"127.0.0.1:0".parse().unwrap(), bind_v6:None, settings_path:root_path.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root_path.clone(), database_path:root_path.join("tau.sqlite3"),
         telemetry_path:root_path.join("crashes.jsonl"), attachment_root:root_path.join("outbox"), upload_root:root_path.join("uploads") };
     tokio::fs::create_dir_all(&config.attachment_root).await.unwrap();
     let mut settings = Settings::default();
@@ -84,9 +84,11 @@ async fn wait_event(events: &mut tokio::sync::broadcast::Receiver<tau_net::Serve
     }).await.expect("Expected manager event")
 }
 async fn serve(manager: &AgentManager) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
-    let manager = manager.clone(); let config = manager.inner.config.clone();
-    (url, tokio::spawn(async move { crate::net::serve(config, manager, listener).await.unwrap(); }))
+    let server = tau_net::quic::Server::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+    let addr = server.addr().unwrap().to_string();
+    let manager = manager.clone();
+    let config = manager.inner.config.clone();
+    (addr, tokio::spawn(async move { crate::net::serve(config, manager, server).await.unwrap(); }))
 }
 #[path = "../../support/mod.rs"]
 mod native_client;
@@ -217,17 +219,9 @@ async fn websocket_acceptance_tools_queue_restart_and_settings_are_one_native_pa
         assert_eq!(attachment["attachment"]["kind"], kind);
         manager.resolve_attachment(&id, attachment["entryId"].as_str().unwrap()).await.unwrap();
     }
-    // The native file primitive materializes only after an explicit body read.
-    let native_file=crate::projection::file_id(attachment["entryId"].as_str().unwrap());
-    let scope=id.clone();let file_id=native_file.clone();
-    let before=manager.inner.state.access(move |db|Ok(tau_block_store::header(db,&scope,&file_id)?.unwrap())).await.unwrap();
-    assert!(!before.sealed);assert_eq!(before.length,0);
-    use tau_net::native::Backend;
-    let range=manager.read(tau_net::blocks::BlockRequest {scope:id.clone(),id:native_file.clone(),version:0,offset:0,follow:false}).await.unwrap().unwrap();
-    assert_eq!(range.bytes,b"beta\n");assert!(range.header.sealed);assert_eq!(range.header.version,before.version);
-    assert!(range.header.meta["sha256"].is_string());
-    let end=manager.read(tau_net::blocks::BlockRequest {scope:id.clone(),id:native_file,version:range.header.version,offset:5,follow:false}).await.unwrap().unwrap();
-    assert!(end.bytes.is_empty());
+    // Attachments stream directly from disk over the QUIC Blob stream.
+    let blob = client.attachment_bytes(&id, attachment["entryId"].as_str().unwrap()).await;
+    assert_eq!(blob, b"beta\n");
     let staged = events.iter().find(|event| event["attachment"]["fileName"] == "outside.txt").unwrap();
     assert_eq!(staged["attachment"]["caption"], "Report");
     tokio::fs::write(root.path().join("outside.txt"), "changed").await.unwrap();
@@ -243,7 +237,7 @@ async fn websocket_acceptance_tools_queue_restart_and_settings_are_one_native_pa
     let restored = client.open(&id).await;
     assert_eq!(restored["queue"]["paused"], true); assert_eq!(restored["queue"]["requests"][0]["text"], "Edited queued text");
     let config = manager.inner.config.clone();
-    client.socket.close(None).await.unwrap(); manager.shutdown().await; server.abort();
+    client.close().await; manager.shutdown().await; server.abort();
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
     let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
     let snapshot = client.open(&id).await;
@@ -440,18 +434,14 @@ async fn native_images_are_delivered_reopened_and_replayed_as_references_without
     let image = before["events"].as_array().unwrap().iter().find(|event| event["attachment"]["kind"] == "image").unwrap().clone();
     assert_eq!(image["role"], "assistant"); assert_eq!(image["kind"], "image");
     assert_eq!(before["queue"]["paused"], false, "An image-only answer finishes normally");
-    let download = format!("{}/v1/sessions/{id}/attachments/{}",url.trim_end_matches("/v1/ws").replace("ws://","http://"),image["entryId"].as_str().unwrap());
-    let http = reqwest::Client::new();
-    assert_eq!(http.get(&download).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
-    assert_eq!(http.get(&download).bearer_auth("isolated-test-token").send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
     use base64::Engine as _;
-    let bytes=client.body(&id,&format!("file:{}",image["entryId"].as_str().unwrap())).await;
-    assert_eq!(bytes,base64::engine::general_purpose::STANDARD.decode(GENERATED_PNG).unwrap());
+    let bytes = client.attachment_bytes(&id, image["entryId"].as_str().unwrap()).await;
+    assert_eq!(bytes, base64::engine::general_purpose::STANDARD.decode(GENERATED_PNG).unwrap());
     let journal = manager.inner.state.context(&id,&manager.inner.settings.get().agent.model).await.unwrap();
     assert!(!serde_json::to_string(&journal).unwrap().contains(GENERATED_PNG));
     assert!(!client.seen.iter().any(|message| message.to_string().contains(GENERATED_PNG)));
     let config = manager.inner.config.clone();
-    client.socket.close(None).await.unwrap(); manager.shutdown().await; server.abort();
+    client.close().await; manager.shutdown().await; server.abort();
 
     let manager = AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
     let (url,server) = serve(&manager).await; let mut client = Client::connect(&url).await;
@@ -566,20 +556,26 @@ async fn sqlite_transactions_roll_back_consumption_and_forks_while_history_pages
     runtime.content.lock().await.commit(&id,entries,None,None).await.unwrap();
     manager.close_session(&id).await.unwrap();
     let snapshot = client.open(&id).await;
-    assert!(snapshot["events"].as_array().unwrap().len() <= tau_net::blocks::MAX_FEED_PAGE);
+    assert_eq!(snapshot["events"].as_array().unwrap().len(), 43);
     assert!(runtime.content.lock().await.transcript.is_none(),"Native reads must not reload the runtime");
-    let mut all = snapshot["events"].as_array().unwrap().clone();
-    let mut before = snapshot["before"].clone();
-    while !before.is_null() {
-        let position:tau_net::blocks::FeedPosition=serde_json::from_value(before).unwrap();
-        let page=client.page(&id,Some(position.clone())).await;
-        let older=page["events"].as_array().unwrap();
-        assert!(older.len()<=tau_net::blocks::MAX_FEED_PAGE);
-        assert!(older.iter().all(|e|e["order"].as_u64().unwrap()*2<=position.order));
-        all.extend(older.iter().cloned());before=page["before"].clone();
+    // Exercise bounded history paging with smaller windows.
+    let mut page_stream = client.conn.open(tau_net::sync::StreamKind::Sync).await.unwrap();
+    page_stream.send_json(&tau_net::sync::SyncRequest::Chat { session_id: id.clone(), since_seq: 0, limit: 20 }).await.unwrap();
+    page_stream.finish().unwrap();
+    let tau_net::sync::SyncReply::Chat(tail) = page_stream.recv_json().await.unwrap().unwrap() else { panic!() };
+    assert_eq!(tail.events.len(), 20);
+    let mut all: Vec<Value> = tail.events.into_iter().map(|e| serde_json::to_value(e).unwrap()).collect();
+    let mut before = tail.before_order;
+    while let Some(order) = before {
+        let page = client.page(&id, Some(order)).await;
+        let older = page["events"].as_array().unwrap();
+        assert!(older.len() <= tau_net::sync::MAX_HISTORY_PAGE);
+        assert!(older.iter().all(|e| e["order"].as_u64().unwrap() < order));
+        all.extend(older.iter().cloned());
+        before = page["before"].as_u64();
     }
     all.sort_by_key(|e| e["order"].as_u64().unwrap());
-    assert_eq!(all.len(),43); assert!(all.windows(2).all(|pair| pair[0]["order"].as_u64() < pair[1]["order"].as_u64()));
+    assert_eq!(all.len(), 43); assert!(all.windows(2).all(|pair| pair[0]["order"].as_u64() < pair[1]["order"].as_u64()));
     let source = id.clone();
     manager.inner.state.access(move |db| {
         db.execute_batch(&format!("CREATE TRIGGER reject_branch BEFORE INSERT ON events WHEN NEW.session_id!='{source}' BEGIN SELECT RAISE(ABORT,'fixture failed branch copy'); END;"))?; Ok(())
@@ -959,7 +955,7 @@ async fn project_prompts_moves_and_project_delete_work_atomically() {
     assert_eq!(manager.inner.state.get(&session).await.unwrap().unwrap().project_prompt, "DESTINATION");
     let upload = root.path().join("uploads").join(&session);
     let bytes = b"private upload"; let hash = blake3::hash(bytes).to_hex().to_string();
-    let spec = tau_net::blocks::UploadSpec { id: "project-delete-file".into(), length: bytes.len() as u64, hash: hash.clone(), purpose: tau_net::blocks::UploadPurpose::File { session_id: session.clone(), file_name: "file".into() } };
+    let spec = tau_net::sync::UploadSpec { id: "project-delete-file".into(), session_id: session.clone(), file_name: "file".into(), length: bytes.len() as u64, hash: hash.clone() };
     manager.begin_upload(spec.clone()).await.unwrap(); manager.write_upload(spec.clone(), 0, bytes.to_vec()).await.unwrap(); manager.finish_upload(spec).await.unwrap();
     manager.inner.state.access(|db| { db.execute_batch("CREATE TRIGGER fail_project_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'fixture disk failure'); END;")?; Ok(()) }).await.unwrap();
     assert_eq!(client.request(json!({"id":"fail-delete","type":"delete_project","projectId":project,"revision":1,"mode":"delete_chats"})).await["ok"], false);

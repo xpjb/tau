@@ -23,6 +23,7 @@ use crate::state::{StateStore, Receipt};
 
 pub struct AgentSession {
     pub store: StateStore,
+    pub events: tokio::sync::broadcast::Sender<tau_net::ServerMessage>,
     pub revision: u64,
     pub model: SessionModel,
     pub thinking: String,
@@ -70,9 +71,10 @@ impl SessionContent {
             change.head = next.head; entries.push(entry);
         }
         change.queue = queue.clone();
-        let saved = agent.store.commit(id,agent.revision,entries,change.events.clone(),queue,receipt,bump).await?;
+        let (saved, head_seq) = agent.store.commit(id,agent.revision,entries,change.events.clone(),queue,receipt,bump).await?;
         agent.revision = saved.revision; agent.model = saved.model; agent.thinking = saved.thinking;
         agent.tokens = saved.tokens; agent.context_window = saved.context_window; agent.needs_turn = saved.needs_turn;
+        let _ = agent.events.send(tau_net::ServerMessage::SessionSynced { session_id: id.into(), head_seq });
         self.transcript.as_mut().unwrap().apply(&change)
     }
     pub async fn save_queue(&mut self, id: &str, queue: QueueState, receipt: Option<Receipt>) -> Result<()> {
@@ -81,15 +83,9 @@ impl SessionContent {
     pub async fn live(&mut self, id: &str, stream: &str, message: Value) -> Result<()> {
         let transcript = self.transcript.as_mut().unwrap();
         let mut change = transcript.project(&json!({"streamId":stream,"parentId":transcript.head,"message":message}), true)?;
-        if let Some(agent) = &self.agent {
-            let values=change.events.iter().map(|event| {
-                let append=transcript.event(&event.id).filter(|old|old.kind==event.kind && event.text.starts_with(&old.text)).map(|old|old.text.len());
-                (event.clone(),append)
-            }).collect();
-            agent.store.project_live(id,values,change.removed.clone()).await?;
-        }
-        // Internal runtime updates also append tool input rather than re-copy it.
         change.events.retain(|event| transcript.event(&event.id).is_none_or(|old| old != event));
+        let pushed_events: Vec<tau_net::Event> = change.events.iter().cloned().map(tau_net::Event::truncated_for_wire).collect();
+        let pushed_removed = change.removed.clone();
         if change.events.len() == 1 && let Some(old) = transcript.event(&change.events[0].id) {
             let event = &change.events[0];
             if old.kind == event.kind && matches!(event.kind, crate::transcript::EventKind::Text | crate::transcript::EventKind::Thinking | crate::transcript::EventKind::Tool)
@@ -98,7 +94,15 @@ impl SessionContent {
             }
         }
         if change.events.is_empty() && change.delta.is_none() && change.removed.is_empty() { return Ok(()); }
-        self.transcript.as_mut().unwrap().apply(&change)
+        self.transcript.as_mut().unwrap().apply(&change)?;
+        if let Some(agent) = &self.agent && (!pushed_events.is_empty() || !pushed_removed.is_empty()) {
+            let _ = agent.events.send(tau_net::ServerMessage::LiveUpdate {
+                session_id: id.into(),
+                events: pushed_events,
+                removed: pushed_removed,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -175,8 +179,11 @@ impl AgentManager {
                 interrupted.events.push(event);
             }
             if !interrupted.events.is_empty() {
-                if let Some(agent) = &content.agent { let _ = agent.store.project_live(&id,interrupted.events.iter().cloned().map(|e|(e,None)).collect(),vec![]).await; }
+                let pushed: Vec<tau_net::Event> = interrupted.events.iter().cloned().map(tau_net::Event::truncated_for_wire).collect();
                 let _ = content.transcript.as_mut().unwrap().apply(&interrupted);
+                if let Some(agent) = &content.agent {
+                    let _ = agent.events.send(tau_net::ServerMessage::LiveUpdate { session_id: id.clone(), events: pushed, removed: vec![] });
+                }
             }
             if let Err(error) = &result && !cancelled {
                 tracing::warn!(session=%id, error=%bounded(&error.to_string(),480), "Agent run failed; waiting for explicit resume");

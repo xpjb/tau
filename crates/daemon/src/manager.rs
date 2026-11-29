@@ -74,7 +74,7 @@ impl SessionRuntime {
 }
 impl AgentManager {
     pub async fn new(config: Config, state: StateStore) -> Result<Self> {
-        state.recover_blocks().await?;
+        state.recover_after_restart().await?;
         state.recover_operations().await?;
         let settings = SettingsStore::load(&config, crate::state::DEFAULT_TITLE_PROMPT.into()).await?;
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none()).build()?;
@@ -556,9 +556,9 @@ impl AgentManager {
         let usage = self.context_usage(&settings, &stored.model, stored.tokens, stored.context_window);
         // The agent needs only the durable queue/head, not display history.
         // Provider context is loaded by the owned run *after* acceptance.
-        let generation = format!("{}:{id}",self.inner.state.block_cursor().await?.lineage);
+        let generation = format!("{}:{id}", self.inner.state.lineage().await?);
         content.transcript = Some(Transcript::new(generation,stored.head,stored.next_order,queue));
-        content.agent = Some(AgentSession { store:self.inner.state.clone(), revision:stored.revision, model:stored.model, thinking:stored.thinking,
+        content.agent = Some(AgentSession { store:self.inner.state.clone(), events:self.inner.events.clone(), revision:stored.revision, model:stored.model, thinking:stored.thinking,
             running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens,
             context_window:stored.context_window, needs_turn:stored.needs_turn, antigravity:None });
         self.set_runtime_state(id,runtime,SessionStatus::Idle,detail,Some(usage)); Ok(())
@@ -592,6 +592,23 @@ impl AgentManager {
     pub(crate) async fn broadcast_sessions(&self) {
         let _=self.inner.events.send(ServerMessage::ResyncRequired {session_id:None});
     }
+    pub async fn sync_chat(&self, id: &str, since_seq: u64, limit: usize) -> Result<tau_net::sync::ChatSync> {
+        let mut sync = self.inner.state.sync_chat(id, since_seq, limit).await?;
+        let runtime = { self.inner.runtimes.lock().await.get(id).cloned() };
+        if let Some(runtime) = runtime {
+            let content = runtime.content.lock().await;
+            if let Some(transcript) = &content.transcript {
+                for live in transcript.events().filter(|e| e.phase != crate::transcript::EventPhase::Saved) {
+                    if !sync.events.iter().any(|e| e.id == live.id) {
+                        sync.events.push(live.clone().truncated_for_wire());
+                    }
+                }
+                sync.events.sort_by_key(|e| e.order);
+            }
+        }
+        Ok(sync)
+    }
+
     pub async fn set_settings(&self, revision: u64, settings: Settings) -> Result<Settings> {
         let updated = self.inner.settings.set(revision, settings).await?;
         // Publish suggestions independently of any chat's commands/feed.

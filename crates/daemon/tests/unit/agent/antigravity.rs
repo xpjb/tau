@@ -1,6 +1,6 @@
 use super::{AgentManager, Config, Settings, StateStore, Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
-use tau_net::{ContextUsage, PromptDisposition, SessionStatus, blocks::ToolState};
+use tau_net::{ContextUsage, PromptDisposition, SessionStatus, ToolState};
 
 async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) {
     let root = tempfile::tempdir().unwrap();
@@ -15,7 +15,7 @@ async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) 
     std::fs::write(&bin, include_bytes!("../../support/fake-agy.py")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = Config {
-        bind: "127.0.0.1:0".parse().unwrap(), transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6: None,
+        bind: "127.0.0.1:0".parse().unwrap(), bind_v6: None,
         settings_path: path.join("settings.json"), codex_auth_source: None,
         antigravity_bin: Some(bin), antigravity_home: Some(home), antigravity_host_tools: host_tools, cwd,
         database_path: path.join("tau.sqlite3"), telemetry_path: path.join("crashes.jsonl"),
@@ -108,7 +108,8 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     let id_for_check = id.clone();
     let read_id = read_call["id"].as_str().unwrap().to_owned();
     let recovered = manager.inner.state.read(move |db| {
-        Ok(tau_block_store::header(db, &id_for_check, &read_id)?.and_then(|h| h.tool_state()))
+        let raw: String = db.query_row("SELECT data FROM events WHERE session_id=?1 AND id=?2", rusqlite::params![id_for_check, read_id], |r| r.get(0))?;
+        Ok(serde_json::from_str::<tau_net::Event>(&raw)?.tool_state)
     }).await.unwrap();
     assert_eq!(recovered, Some(ToolState::Completed), "Completed non-shell tool must not become interrupted on restart");
     manager.prompt(&id, "after restart", "third").await.unwrap();

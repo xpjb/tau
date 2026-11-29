@@ -20,7 +20,7 @@ fn interrupted(items: &[Value]) -> Reply {
     Reply {status:200,bytes,gate:None,body_gate:None}
 }
 async fn resume(manager: &AgentManager, id: &str, command: &str) {
-    let generation = format!("{}:{id}", manager.inner.state.block_cursor().await.unwrap().lineage);
+    let generation = format!("{}:{id}", manager.inner.state.lineage().await.unwrap());
     manager.queue_control(id, &generation, command, QueueOperation::Resume { run_id: None }).await.unwrap();
 }
 async fn wait_status(events: &mut tokio::sync::broadcast::Receiver<ServerMessage>, seen: &mut Vec<ServerMessage>, id: &str, expected: SessionStatus) -> Option<String> {

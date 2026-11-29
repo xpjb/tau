@@ -44,7 +44,7 @@ pub struct Receipt {
     pub error: Option<String>,
 }
 #[derive(Clone)]
-pub struct StateStore { connection: Arc<Mutex<Connection>>, readers: Arc<Readers>, path: PathBuf, pub(crate) block_changes: tokio::sync::watch::Sender<u64>, #[cfg(test)] pub(crate) context_gate:Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>> }
+pub struct StateStore { connection: Arc<Mutex<Connection>>, readers: Arc<Readers>, path: PathBuf, #[cfg(test)] pub(crate) context_gate:Arc<std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>> }
 
 impl StateStore {
     pub async fn load(path: PathBuf) -> Result<Self> {
@@ -61,7 +61,7 @@ impl StateStore {
             db.busy_timeout(std::time::Duration::from_secs(5))?;
             db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
             let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version > 5 { bail!("Unsupported Tau database version {version}"); }
+            if version > 6 { bail!("Unsupported Tau database version {version}"); }
             let page_size:u64=db.query_row("PRAGMA page_size",[],|r|r.get(0))?;
             let pages:u64=db.query_row("PRAGMA page_count",[],|r|r.get(0))?;
             anyhow::ensure!(pages<=8u64*1024*1024*1024/page_size,"Source exceeds the 8 GiB database quota; archive it offline before migration");
@@ -76,79 +76,184 @@ impl StateStore {
                 tx.execute_batch(include_str!("schema_projects.sql"))?;
                 tx.commit()?;
             }
-            if version < 3 {
-                let tx = db.transaction()?;
-                tau_block_store::initialize(&tx)?;
-                crate::projection::project_existing(&tx)?;
-                tx.execute_batch("PRAGMA user_version=3")?;
-                tx.commit()?;
-            }
             if version < 4 {
-                let tx=db.transaction()?;
-                tx.execute_batch("CREATE TABLE operations(id TEXT PRIMARY KEY,payload TEXT NOT NULL,response TEXT); CREATE INDEX receipts_request ON receipts(request_id); PRAGMA user_version=4;")?;
+                let tx = db.transaction()?;
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,payload TEXT NOT NULL,response TEXT); CREATE INDEX IF NOT EXISTS receipts_request ON receipts(request_id); PRAGMA user_version=4;")?;
                 tx.commit()?;
             }
-            if version<5 {
-                let tx=db.transaction()?;tau_block_store::initialize(&tx)?;
-                tx.execute_batch("CREATE TABLE file_publications(id TEXT PRIMARY KEY,session TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,created INTEGER NOT NULL,sealed INTEGER NOT NULL DEFAULT 0);
-                    CREATE TABLE file_owners(id TEXT NOT NULL REFERENCES file_publications(id) ON DELETE CASCADE,session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(id,session));
-                    INSERT INTO file_publications SELECT id,json_extract(header,'$.meta.upload.purpose.sessionId'),json_extract(header,'$.meta.file.path'),json_extract(header,'$.length'),position,1 FROM blocks WHERE scope='@uploads' AND json_extract(header,'$.sealed')=1 AND json_extract(header,'$.meta.file.path') IS NOT NULL;
-                    WITH RECURSIVE ownership(id,session) AS (SELECT id,session FROM file_publications UNION SELECT o.id,s.id FROM ownership o JOIN sessions s ON json_extract(s.data,'$.parent_id')=o.session)
-                    INSERT INTO file_owners SELECT o.id,o.session FROM ownership o JOIN sessions s ON s.id=o.session;
-                    CREATE TABLE restore_guards(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,lineage TEXT NOT NULL);
-                    CREATE TABLE catalogue_clock(singleton INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
-                    INSERT INTO catalogue_clock VALUES(1,1);
-                    CREATE TRIGGER catalogue_insert AFTER INSERT ON sessions BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER catalogue_delete AFTER DELETE ON sessions BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER catalogue_session AFTER UPDATE OF data ON sessions WHEN json_extract(NEW.data,'$.title')!=json_extract(OLD.data,'$.title') OR json_extract(NEW.data,'$.project_id')!=json_extract(OLD.data,'$.project_id') OR json_extract(NEW.data,'$.model')!=json_extract(OLD.data,'$.model') OR NEW.starter!=OLD.starter BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER catalogue_project_insert AFTER INSERT ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER catalogue_project_update AFTER UPDATE ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER catalogue_project_delete AFTER DELETE ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
-                    CREATE TRIGGER session_admission BEFORE INSERT ON sessions WHEN (SELECT count(*) FROM sessions)>=20000 BEGIN SELECT RAISE(ABORT,'Session quota reached; archive/delete old chats'); END;
-                    PRAGMA user_version=5")?;
-                {
-                    let mut rows=tx.prepare("SELECT session_id,data FROM events WHERE json_type(data,'$.attachment')='object'")?;
-                    for row in rows.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
-                        let (scope,data)=row?;crate::projection::event(&tx,&scope,&serde_json::from_str(&data)?)?;
-                    }
-                    let mut rows=tx.prepare("SELECT scope,header FROM blocks WHERE json_type(header,'$.meta.fullEvent')='object' AND json_extract(header,'$.meta.fullEvent.length') IS NULL")?;
-                    for row in rows.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
-                        let (scope,raw)=row?;let mut h:tau_net::blocks::BlockHeader=serde_json::from_str(&raw)?;
-                        if let Some(id)=h.meta["fullEvent"]["id"].as_str() && let Some(meta)=tau_block_store::header(&tx,&scope,id)? {
-                            h.meta["fullEvent"]["length"]=json!(meta.length);tau_block_store::set_header(&tx,&scope,h)?;
-                        }
-                    }
+            if version < 5 {
+                let tx = db.transaction()?;
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS file_publications(id TEXT PRIMARY KEY,session TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,created INTEGER NOT NULL,sealed INTEGER NOT NULL DEFAULT 0);
+                    CREATE TABLE IF NOT EXISTS file_owners(id TEXT NOT NULL REFERENCES file_publications(id) ON DELETE CASCADE,session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,PRIMARY KEY(id,session));
+                    CREATE TABLE IF NOT EXISTS restore_guards(session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,lineage TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS catalogue_clock(singleton INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
+                    INSERT OR IGNORE INTO catalogue_clock VALUES(1,1);
+                    CREATE TRIGGER IF NOT EXISTS catalogue_insert AFTER INSERT ON sessions BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS catalogue_delete AFTER DELETE ON sessions BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS catalogue_session AFTER UPDATE OF data ON sessions WHEN json_extract(NEW.data,'$.title')!=json_extract(OLD.data,'$.title') OR json_extract(NEW.data,'$.project_id')!=json_extract(OLD.data,'$.project_id') OR json_extract(NEW.data,'$.model')!=json_extract(OLD.data,'$.model') OR NEW.starter!=OLD.starter BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS catalogue_project_insert AFTER INSERT ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS catalogue_project_update AFTER UPDATE ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS catalogue_project_delete AFTER DELETE ON projects BEGIN UPDATE catalogue_clock SET revision=revision+1; END;
+                    CREATE TRIGGER IF NOT EXISTS session_admission BEFORE INSERT ON sessions WHEN (SELECT count(*) FROM sessions)>=20000 BEGIN SELECT RAISE(ABORT,'Session quota reached; archive/delete old chats'); END;
+                    PRAGMA user_version=5;")?;
+                tx.commit()?;
+            }
+            if version < 6 {
+                let tx = db.transaction()?;
+                let existing_lineage: Option<String> = tx
+                    .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='block_state'", [], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .map(|_| tx.query_row("SELECT lineage FROM block_state WHERE singleton=1", [], |r| r.get::<_, String>(0)).optional())
+                    .transpose()?
+                    .flatten();
+                let lineage = existing_lineage.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS sync_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),lineage TEXT NOT NULL,sequence INTEGER NOT NULL);")?;
+                tx.execute("INSERT OR IGNORE INTO sync_state(singleton,lineage,sequence) VALUES(1,?1,0)", [&lineage])?;
+                let has_event_seq: bool = tx.prepare("PRAGMA table_info(events)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .any(|col| col.as_deref() == Ok("seq"));
+                if !has_event_seq {
+                    tx.execute_batch("ALTER TABLE events ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;")?;
                 }
+                let has_head_seq: bool = tx.prepare("PRAGMA table_info(sessions)")?
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .any(|col| col.as_deref() == Ok("head_seq"));
+                if !has_head_seq {
+                    tx.execute_batch("ALTER TABLE sessions ADD COLUMN head_seq INTEGER NOT NULL DEFAULT 0;")?;
+                }
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_seq ON events(session_id,seq);
+                    DROP TABLE IF EXISTS block_chunks;
+                    DROP TABLE IF EXISTS block_changes;
+                    DROP TABLE IF EXISTS blocks;
+                    DROP TABLE IF EXISTS block_state;
+                    PRAGMA user_version=6;")?;
+                // Seed monotonic seq for any pre-v6 events so since_seq sync works immediately.
+                let mut seq: u64 = tx.query_row("SELECT sequence FROM sync_state WHERE singleton=1", [], |r| r.get(0))?;
+                let rows: Vec<(String, u64)> = tx.prepare("SELECT session_id,position FROM events WHERE seq=0 ORDER BY session_id,position")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (session_id, pos) in rows {
+                    seq += 1;
+                    tx.execute("UPDATE events SET seq=?3 WHERE session_id=?1 AND position=?2", params![session_id, pos, seq])?;
+                    tx.execute("UPDATE sessions SET head_seq=?2 WHERE id=?1 AND head_seq<?2", params![session_id, seq])?;
+                }
+                tx.execute("UPDATE sync_state SET sequence=?1 WHERE singleton=1", [seq])?;
                 tx.commit()?;
             }
-            #[cfg(unix)] if let Some(parent) = location.parent() { std::fs::File::open(parent)?.sync_all()?; }
+            #[cfg(all(unix, not(test)))] if let Some(parent) = location.parent() { std::fs::File::open(parent)?.sync_all()?; }
             Ok(db)
         }).await??;
         let reader_path = path.clone();
         let readers = tokio::task::spawn_blocking(move || Readers::open(&reader_path)).await??;
-        Ok(Self { connection:Arc::new(Mutex::new(connection)), readers:Arc::new(readers), path, block_changes:tokio::sync::watch::channel(0).0, #[cfg(test)] context_gate:Arc::new(std::sync::Mutex::new(None)) })
+        Ok(Self { connection: Arc::new(Mutex::new(connection)), readers: Arc::new(readers), path, #[cfg(test)] context_gate: Arc::new(std::sync::Mutex::new(None)) })
     }
     /// Read one committed snapshot without taking the writer's mutex.
     pub(crate) async fn read<T: Send + 'static>(&self, action: impl FnOnce(&Connection) -> Result<T> + Send + 'static) -> Result<T> {
         self.readers.read(action).await
     }
     pub(crate) async fn access<T: Send + 'static>(&self, action: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static) -> Result<T> {
-        // Wait asynchronously; don't fill the blocking pool with database lock waiters.
-        let mut timing=Timing::new("writer");
+        let mut timing = Timing::new("writer");
         let mut connection = self.connection.clone().lock_owned().await;
         timing.acquired();
-        let changes = self.block_changes.clone();
         tokio::task::spawn_blocking(move || {
             timing.working();
-            let result=(|| {
-                let before = tau_block_store::cursor(&connection)?.sequence;
-                let result = action(&mut connection);
-                let after = tau_block_store::cursor(&connection)?.sequence;
-                if after != before { changes.send_replace(after); }
-                result
-            })();
-            timing.finished(result.is_ok());result
+            let result = action(&mut connection);
+            timing.finished(result.is_ok());
+            result
         }).await?
+    }
+    pub async fn lineage(&self) -> Result<String> {
+        self.read(|db| Ok(db.query_row("SELECT lineage FROM sync_state WHERE singleton=1", [], |r| r.get(0))?)).await
+    }
+    pub async fn recover_after_restart(&self) -> Result<()> {
+        self.access(|db| {
+            let tx = db.transaction()?;
+            let mut after = String::new();
+            loop {
+                let mut q = tx.prepare("SELECT id,data,queue FROM sessions WHERE id>?1 ORDER BY id LIMIT 32")?;
+                let rows = q.query_map([&after], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if rows.is_empty() { break; }
+                for (id, raw, state) in rows {
+                    after = id.clone();
+                    let stored: StoredSession = serde_json::from_str(&raw)?;
+                    let mut value: QueueState = serde_json::from_str(&state)?;
+                    value.run_id = None;
+                    if let Some(control) = &mut value.control && control.status == "waiting" {
+                        control.status = "failed".into();
+                        control.detail = Some("Interrupted by daemon restart".into());
+                    }
+                    let has_queued: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE session_id=?1)", [&id], |r| r.get(0))?;
+                    if stored.needs_turn || has_queued { value.paused = true; }
+                    let encoded = serde_json::to_string(&value)?;
+                    if encoded != state {
+                        let seq = next_seq(&tx)?;
+                        tx.execute("UPDATE sessions SET queue=?2,head_seq=?3 WHERE id=?1", params![id, encoded, seq])?;
+                    }
+                }
+            }
+            tx.execute(
+                "UPDATE receipts SET data=json_set(data,'$.finished',json('true'),'$.error',
+                'Command interrupted by daemon restart; inspect effects before issuing a new operation') WHERE json_extract(data,'$.finished')=0",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+    pub async fn sync_chat(&self, id: &str, since_seq: u64, limit: usize) -> Result<tau_net::sync::ChatSync> {
+        let id = id.to_owned();
+        let limit = limit.clamp(1, 512);
+        self.read(move |db| {
+            let lineage: String = db.query_row("SELECT lineage FROM sync_state WHERE singleton=1", [], |r| r.get(0))?;
+            let (head_seq, queue_raw): (u64, String) = db.query_row("SELECT head_seq,queue FROM sessions WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .context("Chat no longer exists")?;
+            let mut queue: QueueState = serde_json::from_str(&queue_raw)?;
+            let mut q = db.prepare("SELECT data FROM queue WHERE session_id=?1 ORDER BY position")?;
+            queue.requests = q.query_map([&id], |r| r.get::<_, String>(0))?
+                .map(|raw| Ok(serde_json::from_str(&raw?)?)).collect::<Result<_>>()?;
+            let (full, events, before_order) = if since_seq == 0 {
+                let mut stmt = db.prepare("SELECT position,data FROM events WHERE session_id=?1 ORDER BY position DESC LIMIT ?2")?;
+                let mut rows: Vec<(u64, String)> = stmt.query_map(params![id, (limit + 1) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let has_more = rows.len() > limit;
+                if has_more { rows.truncate(limit); }
+                rows.reverse();
+                let before_order = has_more.then(|| rows.first().map(|(pos, _)| *pos)).flatten();
+                let events = rows.into_iter().map(|(_, s)| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
+                (true, events, before_order)
+            } else {
+                let mut stmt = db.prepare("SELECT data FROM events WHERE session_id=?1 AND seq>?2 ORDER BY position ASC")?;
+                let rows: Vec<String> = stmt.query_map(params![id, since_seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                let events = rows.into_iter().map(|s| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
+                (false, events, None)
+            };
+            Ok(tau_net::sync::ChatSync { session_id: id, lineage, head_seq, full, events, queue, before_order })
+        }).await
+    }
+    pub async fn history_page(&self, id: &str, before_order: u64, limit: usize) -> Result<(Vec<Event>, Option<u64>)> {
+        let id = id.to_owned();
+        let limit = limit.clamp(1, tau_net::sync::MAX_HISTORY_PAGE);
+        self.read(move |db| {
+            ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&id], |r| r.get::<_, bool>(0))?, "Chat no longer exists");
+            let mut stmt = db.prepare("SELECT position,data FROM events WHERE session_id=?1 AND position<?2 ORDER BY position DESC LIMIT ?3")?;
+            let mut rows: Vec<(u64, String)> = stmt.query_map(params![id, before_order, (limit + 1) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let has_more = rows.len() > limit;
+            if has_more { rows.truncate(limit); }
+            rows.reverse();
+            let next_before = has_more.then(|| rows.first().map(|(pos, _)| *pos)).flatten();
+            let events = rows.into_iter().map(|(_, s)| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
+            Ok((events, next_before))
+        }).await
+    }
+    pub async fn event_body(&self, id: &str, event_id: &str) -> Result<Option<String>> {
+        let id = id.to_owned();
+        let event_id = event_id.to_owned();
+        self.read(move |db| {
+            let raw: Option<String> = db.query_row("SELECT data FROM events WHERE session_id=?1 AND id=?2", params![id, event_id], |r| r.get(0)).optional()?;
+            Ok(raw.map(|s| serde_json::from_str::<Event>(&s).map(|e| e.text)).transpose()?)
+        }).await
     }
     pub async fn get(&self, id: &str) -> Result<Option<StoredSession>> {
         let id = id.to_owned();
@@ -184,10 +289,10 @@ impl StateStore {
             let entry = json!({"id":uuid::Uuid::new_v4().to_string(),"type":"model_change","parentId":null,
                 "timestamp":chrono::Utc::now().to_rfc3339(),"provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking});
             session.head = entry["id"].as_str().map(str::to_owned);
-            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,0,?2,?3,?4)",
-                params![id,now,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?])?;
+            let seq = next_seq(&tx)?;
+            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue,head_seq) VALUES(?1,0,?2,?3,?4,?5)",
+                params![id,now,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?,seq])?;
             tx.execute("INSERT INTO entries(session_id,id,kind,data) VALUES(?1,?2,'model_change',?3)",params![id,entry["id"].as_str(),entry.to_string()])?;
-            crate::projection::queue(&tx,&id,&QueueState::native())?;
             tx.commit()?; Ok(id)
         }).await
     }
@@ -208,7 +313,7 @@ impl StateStore {
     }
     // Commit before publishing any saved transcript/queue change. The revision is
     // a database CAS, not another transcript event sequence.
-    pub async fn commit(&self, id: &str, revision: u64, entries: Vec<Value>, events: Vec<Event>, queue: Option<QueueState>, receipt: Option<Receipt>, bump: bool) -> Result<StoredSession> {
+    pub async fn commit(&self, id: &str, revision: u64, entries: Vec<Value>, events: Vec<Event>, queue: Option<QueueState>, receipt: Option<Receipt>, bump: bool) -> Result<(StoredSession, u64)> {
         let id = id.to_owned();
         self.access(move |db| {
             let tx = db.transaction()?;
@@ -220,8 +325,8 @@ impl StateStore {
                 anyhow::ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1)",[&receipt.id],|r|r.get::<_,bool>(0))?,"Operation ID belongs to another control mutation");
                 tx.execute("INSERT INTO receipts(session_id,request_id,data) VALUES(?1,?2,?3)",params![id,receipt.id,serde_json::to_string(&receipt)?])?;
             }
+            let mut head_seq = next_seq(&tx)?;
             if let Some(mut queue) = queue {
-                crate::projection::queue(&tx,&id,&queue)?;
                 if queue.requests.len() > 256 || queue.requests.iter().map(|r| r.text.len()).sum::<usize>() > 4 * 1024 * 1024 { bail!("Pending queue exceeds its limit"); }
                 let ids = queue.requests.iter().map(|r| &r.request_id).collect::<Vec<_>>();
                 tx.execute("DELETE FROM queue WHERE session_id=?1 AND request_id NOT IN (SELECT value FROM json_each(?2))",params![id,serde_json::to_string(&ids)?])?;
@@ -241,20 +346,18 @@ impl StateStore {
                 session.head = Some(entry_id.into());
             }
             for event in events {
-                crate::projection::event(&tx,&id,&event)?;
+                head_seq = next_seq(&tx)?;
                 session.next_order = session.next_order.max(event.order + 1);
-                tx.execute("INSERT INTO events(session_id,position,id,entry_id,data) VALUES(?1,?2,?3,?4,?5)",
-                    params![id,event.order,event.id,event.entry_id,serde_json::to_string(&event)?])?;
+                tx.execute("INSERT INTO events(session_id,position,id,entry_id,data,seq) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![id,event.order,event.id,event.entry_id,serde_json::to_string(&event)?,head_seq])?;
             }
-            // Thinking is catalogue metadata too. Fence in-flight page walks in
-            // the same commit, without changing schema or bumping chat activity.
             if session.thinking != previous_thinking {
                 tx.execute("UPDATE catalogue_clock SET revision=revision+1", [])?;
             }
             session.revision += 1;
             if bump { session.updated_at_ms = activity(&tx)?; }
-            tx.execute("UPDATE sessions SET starter=0,activity=?2,data=?3 WHERE id=?1",params![id,session.updated_at_ms,serde_json::to_string(&session)?])?;
-            tx.commit()?; Ok(session)
+            tx.execute("UPDATE sessions SET starter=0,activity=?2,data=?3,head_seq=?4 WHERE id=?1",params![id,session.updated_at_ms,serde_json::to_string(&session)?,head_seq])?;
+            tx.commit()?; Ok((session, head_seq))
         }).await
     }
     pub async fn finish_command(&self, id: &str, mut receipt: Receipt, result: &Result<crate::manager::PromptOutcome>) -> Result<()> {
@@ -354,13 +457,14 @@ impl StateStore {
             session.title = crate::manager::bounded(&format!("{}{}",if entry_id.is_some() {"Fork of "} else {"Copy of "},session.title),tau_net::MAX_TITLE_CHARS);
             session.parent_id = Some(id.clone()); session.revision = 0;
             session.created_at_ms = activity(&tx)?; session.updated_at_ms = session.created_at_ms;
-            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,0,?2,?3,?4)",params![child,session.updated_at_ms,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?])?;
+            let seq = next_seq(&tx)?;
+            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue,head_seq) VALUES(?1,0,?2,?3,?4,?5)",params![child,session.updated_at_ms,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?,seq])?;
             tx.execute("INSERT INTO entries(session_id,id,kind,data) SELECT ?1,id,kind,data FROM entries WHERE session_id=?2 AND position<=?3 ORDER BY position",params![child,id,cut])?;
             // A fork may keep immutable upload paths from its parent's history.
             tx.execute("INSERT INTO file_owners SELECT id,?1 FROM file_owners WHERE session=?2",params![child,id])?;
             tx.execute("INSERT INTO restore_guards SELECT ?1,lineage FROM restore_guards WHERE session_id=?2",params![child,id])?;
-            tx.execute("INSERT INTO events(session_id,position,id,entry_id,data) SELECT ?1,position,id,entry_id,data FROM events WHERE session_id=?2
-                AND entry_id IN (SELECT id FROM entries WHERE session_id=?1)",params![child,id])?;
+            tx.execute("INSERT INTO events(session_id,position,id,entry_id,data,seq) SELECT ?1,position,id,entry_id,data,?3 FROM events WHERE session_id=?2
+                AND entry_id IN (SELECT id FROM entries WHERE session_id=?1)",params![child,id,seq])?;
             // Only already-consumed user receipts belong to the copied history.
             tx.execute("INSERT INTO receipts(session_id,request_id,data) SELECT ?1,request_id,data FROM receipts WHERE session_id=?2
                 AND request_id IN (SELECT json_extract(data,'$.origin.requestId') FROM entries WHERE session_id=?1 AND json_extract(data,'$.message.role')='user')",params![child,id])?;
@@ -375,12 +479,6 @@ impl StateStore {
             session.needs_turn = false;
             if let Some(raw) = message { apply_entry(&mut session,&json!({"type":"message","message":serde_json::from_str::<Value>(&raw)?}))?; }
             tx.execute("UPDATE sessions SET data=?2 WHERE id=?1",params![child,serde_json::to_string(&session)?])?;
-            let mut projected = tx.prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY position")?;
-            for raw in projected.query_map([&child],|r|r.get::<_,String>(0))? {
-                crate::projection::event(&tx,&child,&serde_json::from_str(&raw?)?)?;
-            }
-            drop(projected);
-            crate::projection::queue(&tx,&child,&QueueState::native())?;
             tx.commit()?; Ok((child,draft))
         }).await
     }
@@ -388,8 +486,6 @@ impl StateStore {
         let id = id.to_owned();
         self.access(move |db| {
             let tx = db.transaction()?;
-            tau_block_store::remove_scope(&tx,&id)?;
-            tx.execute("DELETE FROM blocks WHERE scope='@uploads' AND json_extract(header,'$.meta.upload.purpose.sessionId')=?1",[&id])?;
             if tx.execute("DELETE FROM sessions WHERE id=?1",[&id])? != 1 { bail!("Unknown session"); }
             tx.execute("UPDATE sessions SET data=json_set(data,'$.parent_id',NULL) WHERE json_extract(data,'$.parent_id')=?1",[&id])?;
             tx.commit()?; Ok(())
@@ -457,6 +553,10 @@ fn apply_entry(session: &mut StoredSession, entry: &Value) -> Result<()> {
         _ => {},
     }
     Ok(())
+}
+
+fn next_seq(db: &Connection) -> Result<u64> {
+    Ok(db.query_row("UPDATE sync_state SET sequence=sequence+1 WHERE singleton=1 RETURNING sequence", [], |r| r.get(0))?)
 }
 
 fn activity(db: &Connection) -> Result<u64> {

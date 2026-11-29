@@ -11,7 +11,7 @@ impl Fixture {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let config = Config {
-            bind: "127.0.0.1:0".parse().unwrap(), transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6: None,
+            bind: "127.0.0.1:0".parse().unwrap(), bind_v6: None,
             settings_path: root.path().join("settings.json"), codex_auth_source: None, antigravity_bin: None, antigravity_home: None, antigravity_host_tools: false, cwd: root.path().into(), database_path: root.path().join("tau.sqlite3"),
             telemetry_path: root.path().join("crashes.jsonl"), attachment_root: root.path().join("outbox"), upload_root: root.path().join("uploads"),
         };

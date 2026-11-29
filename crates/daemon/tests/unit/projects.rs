@@ -28,7 +28,7 @@ async fn version_one_database_migrates_in_place_without_changing_history_or_prom
     let again = StateStore::load(path).await.unwrap();
     assert_eq!(again.project_prompt(&chat).await.unwrap(),"Pinned");
     again.access(|db| {
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,u32>(0))?,5);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,u32>(0))?,6);
         assert_eq!(db.query_row("SELECT count(*) FROM entries WHERE session_id='old'",[],|r|r.get::<_,u32>(0))?,1);
         Ok(())
     }).await.unwrap();

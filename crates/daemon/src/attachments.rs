@@ -8,15 +8,14 @@ use tokio_util::sync::CancellationToken;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::{manager::{AgentManager, safe_file_name}, state::StateStore};
-use tau_net::blocks::*;
+use crate::manager::{AgentManager, safe_file_name};
+use tau_net::sync::{CHUNK_BYTES, UploadSpec, UploadStatus};
 use crate::transcript::{AttachmentKind, AttachmentRequest, attachment_request, FILE_LIMIT, IMAGE_LIMIT};
 
 pub struct ResolvedAttachment {
     pub file: fs::File,
     pub sha256: Option<String>,
     pub mime_type: &'static str,
-    #[cfg(test)]
     pub size: u64,
 }
 
@@ -62,7 +61,7 @@ async fn open_attachment(root: &Path, request: &AttachmentRequest) -> Result<Res
             _ => bail!("Attachment is not a supported image"),
         }
     } else { "application/octet-stream" };
-    Ok(ResolvedAttachment { file, sha256:request.sha256.clone(), mime_type, #[cfg(test)] size })
+    Ok(ResolvedAttachment { file, sha256: request.sha256.clone(), mime_type, size })
 }
 
 async fn attachment_result(path: &Path, file: &mut fs::File, caption: Option<&str>) -> Result<Value> {
@@ -160,211 +159,229 @@ pub(crate) async fn image_reference(root: &Path, request: &AttachmentRequest) ->
 #[path = "../tests/unit/attachments.rs"]
 mod snapshot_tests;
 
-struct StagedFile { state:StateStore, id:String }
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        // Cancellation may happen while the QUIC stream is being dropped. Any
-        // interrupted cleanup is also performed transactionally at startup.
-        let state=self.state.clone(); let id=self.id.clone();
-        tokio::spawn(async move { let _=state.access(move |db| {let tx=db.transaction()?; tau_block_store::discard_stage(&tx,&id)?;tx.commit()?;Ok(())}).await; });
-    }
+fn stage_path(root: &Path, spec: &UploadSpec) -> Result<std::path::PathBuf> {
+    let key = blake3::hash(&serde_json::to_vec(spec)?).to_hex().to_string();
+    Ok(root.join(".staging").join(format!("{key}.part")))
 }
-impl AgentManager {
-    pub(crate) async fn materialize_file(&self, scope: &str, id: &str) -> Result<()> {
-        let scope=scope.to_owned(); let id=id.to_owned();
-        let read_header = || {let scope=scope.clone(); let id=id.clone(); self.inner.state.read(move |db|tau_block_store::header(db,&scope,&id))};
-        let Some(h)=read_header().await? else {return Ok(());};
-        if h.meta.get("materialized") != Some(&json!(false)) {return Ok(());}
-        let _permit=self.inner.block_imports.acquire().await?;
-        let Some(h)=read_header().await? else {return Ok(());};
-        if h.meta.get("materialized") != Some(&json!(false)) {return Ok(());}
-        let entry=h.meta["entry"].as_str().context("File has no source reference")?;
-        let attachment=self.resolve_attachment(&scope,entry).await?;
-        let mut file=attachment.file;
-        let before=file.metadata().await?;
-        ensure!(before.len() <= tau_net::blocks::MAX_BLOCK_BYTES,"File is too large");
-        let staging=StagedFile {state:self.inner.state.clone(),id:uuid::Uuid::new_v4().to_string()};
-        let mut offset=0; let mut buffer=vec![0; tau_net::blocks::BLOCK_CHUNK_BYTES*8];
-        use sha2::Digest;
-        use tokio::io::AsyncReadExt;
-        let mut hash=sha2::Sha256::new();
-        loop {
-            let n=file.read(&mut buffer).await?;
-            let bytes=buffer[..n].to_vec(); let stage=staging.id.clone();
-            self.inner.state.access(move |db| {let tx=db.transaction()?;tau_block_store::stage_append(&tx,&stage,offset,&bytes)?;tx.commit()?;Ok(())}).await?;
-            hash.update(&buffer[..n]); offset+=n as u64;
-            if n==0 {break;}
-        }
-        let after=file.metadata().await?;
-        ensure!(offset==before.len() && before.len()==after.len() && before.modified()?==after.modified()?,"File changed while importing");
-        let digest=format!("{:x}",hash.finalize());
-        ensure!(attachment.sha256.is_none_or(|expected|expected==digest),"Owned file failed integrity verification");
-        let mut meta=h.meta.clone(); meta["materialized"]=json!(true);meta["sha256"]=json!(digest);
-        let stage=staging.id.clone();
-        self.inner.state.access(move |db| {
-            let tx=db.transaction()?;
-            let current=tau_block_store::header(&tx,&scope,&id)?.context("File no longer exists")?;
-            if current.meta.get("materialized") == Some(&json!(false)) {tau_block_store::publish_stage(&tx,&stage,&scope,&id,meta)?;}
-            else {tau_block_store::discard_stage(&tx,&stage)?;}
-            tx.commit()?;Ok(())
-        }).await
-    }
-}
-
 
 impl AgentManager {
     pub(crate) async fn begin_upload(&self, spec: UploadSpec) -> Result<UploadStatus> {
-        let expected=spec.clone();
-        let status=self.inner.state.access(move |db| {
-            if let UploadPurpose::File {session_id,..} = &spec.purpose {
-                ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",[session_id],|r|r.get::<_,bool>(0))?,"Chat no longer exists");
-            }
-            let tx = db.transaction()?;
-            let result = tau_block_store::begin_upload(&tx,&spec)?;
-            tx.commit()?;
-            Ok(result)
+        ensure!(!spec.id.is_empty() && spec.id.len() <= 128, "Invalid upload ID");
+        ensure!(spec.length <= tau_net::MAX_UPLOAD_BYTES as u64, "Upload exceeds size limit");
+        let session_id = spec.session_id.clone();
+        let upload_id = spec.id.clone();
+        let existing: Option<(String, String, u64, bool)> = self.inner.state.read(move |db| {
+            use rusqlite::OptionalExtension;
+            ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&session_id], |r| r.get::<_, bool>(0))?, "Chat no longer exists");
+            Ok(db.query_row(
+                "SELECT session,path,size,sealed!=0 FROM file_publications WHERE id=?1",
+                [&upload_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?)
         }).await?;
-        if status.sealed && matches!(expected.purpose,UploadPurpose::File {..}) {
-            let _permit=self.inner.block_imports.acquire().await?;
-            let published=status.file.as_ref().context("Sealed upload has no owned file")?;
-            let mut file=crate::attachments::regular_file(std::path::Path::new(&published.path)).await?;
-            let mut hash=blake3::Hasher::new();let mut length=0u64;let mut buffer=[0;BLOCK_CHUNK_BYTES];
-            loop {
-                use tokio::io::AsyncReadExt;
-                let n=file.read(&mut buffer).await?;if n==0 {break;}
-                length+=n as u64;ensure!(length<=expected.length,"Published upload changed");hash.update(&buffer[..n]);
+        if let Some((session, path, size, sealed)) = existing {
+            ensure!(session == spec.session_id && size == spec.length, "Retained publication ID is bound to a different file");
+            if sealed {
+                let _permit = self.inner.block_imports.acquire().await?;
+                let mut file = regular_file(Path::new(&path)).await?;
+                let mut hash = blake3::Hasher::new();
+                let mut length = 0u64;
+                let mut buffer = vec![0u8; CHUNK_BYTES];
+                loop {
+                    let n = file.read(&mut buffer).await?;
+                    if n == 0 { break; }
+                    length += n as u64;
+                    ensure!(length <= spec.length, "Published upload changed");
+                    hash.update(&buffer[..n]);
+                }
+                ensure!(length == spec.length && hash.finalize().to_hex().as_str() == spec.hash,
+                    "Published upload failed integrity verification; preserve the local original");
+                return Ok(UploadStatus {
+                    offset: spec.length,
+                    sealed: true,
+                    file: Some(tau_net::UploadedFile { name: safe_file_name(&spec.file_name), path, size }),
+                    error: None,
+                });
             }
-            ensure!(length==expected.length && hash.finalize().to_hex().as_str()==expected.hash,"Published upload failed integrity verification; preserve the local original");
         }
-        Ok(status)
+        let stage = stage_path(&self.inner.config.upload_root, &spec)?;
+        let offset = match fs::metadata(&stage).await {
+            Ok(meta) if meta.len() <= spec.length => meta.len(),
+            Ok(_) => { let _ = fs::remove_file(&stage).await; 0 }
+            Err(_) => 0,
+        };
+        Ok(UploadStatus { offset, sealed: false, file: None, error: None })
     }
+
     pub(crate) async fn write_upload(&self, spec: UploadSpec, offset: u64, bytes: Vec<u8>) -> Result<()> {
-        self.inner.state.access(move |db| {
-            let tx = db.transaction()?;
-            tau_block_store::write_upload(&tx,&spec,offset,&bytes)?;
-            tx.commit()?;
+        ensure!(offset.saturating_add(bytes.len() as u64) <= spec.length, "Upload write exceeds declared length");
+        let session_id = spec.session_id.clone();
+        self.inner.state.read(move |db| {
+            ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&session_id], |r| r.get::<_, bool>(0))?, "Chat no longer exists");
             Ok(())
-        }).await
+        }).await?;
+        let stage = stage_path(&self.inner.config.upload_root, &spec)?;
+        if let Some(parent) = stage.parent() { fs::create_dir_all(parent).await?; }
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).read(true);
+        #[cfg(unix)] opts.mode(0o600);
+        let mut file = opts.open(&stage).await?;
+        let current = file.metadata().await?.len();
+        ensure!(offset == current, "Upload offset mismatch: expected {current}, got {offset}");
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        file.write_all(&bytes).await?;
+        Ok(())
     }
+
     pub(crate) async fn finish_upload(&self, spec: UploadSpec) -> Result<UploadStatus> {
-        let gate={let mut gates=self.inner.upload_finishes.lock().await;gates.retain(|_,gate|gate.strong_count()>0);
-            if let Some(gate)=gates.get(&spec.id).and_then(std::sync::Weak::upgrade) {gate} else {let gate=std::sync::Arc::new(tokio::sync::Mutex::new(()));gates.insert(spec.id.clone(),std::sync::Arc::downgrade(&gate));gate}};
-        let finish=gate.lock_owned().await;
+        let gate = {
+            let mut gates = self.inner.upload_finishes.lock().await;
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = gates.get(&spec.id).and_then(std::sync::Weak::upgrade) { gate }
+            else {
+                let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(spec.id.clone(), std::sync::Arc::downgrade(&gate));
+                gate
+            }
+        };
+        let finish = gate.lock_owned().await;
         let current = self.begin_upload(spec.clone()).await?;
         if current.sealed { return Ok(current); }
         let permit = self.inner.block_imports.clone().acquire_owned().await?;
-        ensure!(current.offset == spec.length,"Upload is incomplete");
-        let mut export = None;
-        if let UploadPurpose::File {session_id,file_name} = &spec.purpose {
-            tokio::fs::create_dir_all(&self.inner.config.upload_root).await?;
-            let root = tokio::fs::canonicalize(&self.inner.config.upload_root).await?;
-            let directory = root.join(session_id);
-            tokio::fs::create_dir_all(&directory).await?;
-            let directory = tokio::fs::canonicalize(directory).await?;
-            ensure!(directory.starts_with(&root) && directory != root,"Unsafe upload directory");
-            // The ID fixes the destination, so a lost final acknowledgement or
-            // crash after rename never creates another attachment/path.
-            let name = safe_file_name(file_name);
-            let export_id=blake3::hash(&serde_json::to_vec(&spec)?).to_hex().to_string();
-            let target = directory.join(format!("{export_id}-{name}"));
-            let (id,session,path,size)=(spec.id.clone(),session_id.clone(),target.to_string_lossy().into_owned(),spec.length);
-            self.inner.state.access(move |db| {
-                let tx=db.transaction()?;
-                use rusqlite::OptionalExtension;
-                let existing:Option<(String,String,u64)>=tx.query_row("SELECT session,path,size FROM file_publications WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-                if let Some(old)=existing {
-                    ensure!(old==(session.clone(),path.clone(),size),"Retained publication ID is bound to a different file");
-                } else {
-                    let (count,bytes):(u64,u64)=tx.query_row("SELECT count(*),coalesce(sum(size),0) FROM file_publications",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                    ensure!(count<8192 && bytes+size<=4*1024*1024*1024,"Retained uploads quota reached; archive/delete chats before another upload");
-                    tx.execute("INSERT INTO file_publications(id,session,path,size,created) VALUES(?1,?2,?3,?4,?5)",rusqlite::params![id,session,path,size,crate::agent::now_ms()/1000])?;
-                }
-                tx.execute("INSERT OR IGNORE INTO file_owners VALUES(?1,?2)",rusqlite::params![id,session])?;
-                tx.commit()?;Ok(())
-            }).await?;
-            let temp = tempfile::NamedTempFile::new_in(&directory)?;
-            let file = tokio::fs::File::from_std(temp.reopen()?);
-            export = Some((temp,file,target,name,root));
-        }
+        ensure!(current.offset == spec.length, "Upload is incomplete");
+
+        fs::create_dir_all(&self.inner.config.upload_root).await?;
+        let root = fs::canonicalize(&self.inner.config.upload_root).await?;
+        let directory = root.join(&spec.session_id);
+        fs::create_dir_all(&directory).await?;
+        let directory = fs::canonicalize(directory).await?;
+        ensure!(directory.starts_with(&root) && directory != root, "Unsafe upload directory");
+        let name = safe_file_name(&spec.file_name);
+        let export_id = blake3::hash(&serde_json::to_vec(&spec)?).to_hex().to_string();
+        let target = directory.join(format!("{export_id}-{name}"));
+
+        let stage = stage_path(&self.inner.config.upload_root, &spec)?;
+        let mut staged = regular_file(&stage).await?;
         let mut hash = blake3::Hasher::new();
-        let mut offset = 0;
-        while offset < spec.length {
-            let id = spec.id.clone();
-            let range = self.inner.state.read(move |db|tau_block_store::read(db,&BlockRequest {scope:UPLOAD_SCOPE.into(),id,version:1,offset,follow:false})).await?.context("Upload has a missing block")?;
-            ensure!(range.offset == offset && !range.bytes.is_empty(),"Upload has a missing range");
-            hash.update(&range.bytes);
-            if let Some((_,file,..)) = &mut export {file.write_all(&range.bytes).await?;}
-            offset += range.bytes.len() as u64;
+        let mut offset = 0u64;
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        loop {
+            let n = staged.read(&mut buf).await?;
+            if n == 0 { break; }
+            hash.update(&buf[..n]);
+            offset += n as u64;
         }
-        let hash = hash.finalize().to_hex().to_string();
-        ensure!(offset == spec.length && hash == spec.hash,"Upload integrity check failed");
-        // Publication is owned after complete verification. Cancelling the QUIC
-        // stream cannot release its exclusion gates while rename/fsync is still
-        // running on a blocking thread, nor orphan an untracked exported file.
-        let manager=self.clone();let state=self.inner.state.clone();
+        drop(staged);
+        let digest = hash.finalize().to_hex().to_string();
+        ensure!(offset == spec.length && digest == spec.hash, "Upload integrity check failed");
+
+        let (id, session, path_str, size) = (spec.id.clone(), spec.session_id.clone(), target.to_string_lossy().into_owned(), spec.length);
+        self.inner.state.access(move |db| {
+            let tx = db.transaction()?;
+            use rusqlite::OptionalExtension;
+            let existing: Option<(String, String, u64)> = tx.query_row("SELECT session,path,size FROM file_publications WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            if let Some(old) = existing {
+                ensure!(old == (session.clone(), path_str.clone(), size), "Retained publication ID is bound to a different file");
+            } else {
+                let (count, bytes): (u64, u64) = tx.query_row("SELECT count(*),coalesce(sum(size),0) FROM file_publications", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                ensure!(count < 8192 && bytes + size <= 4 * 1024 * 1024 * 1024, "Retained uploads quota reached; archive/delete chats before another upload");
+                tx.execute("INSERT INTO file_publications(id,session,path,size,created) VALUES(?1,?2,?3,?4,?5)", rusqlite::params![id, session, path_str, size, crate::agent::now_ms() / 1000])?;
+            }
+            tx.execute("INSERT OR IGNORE INTO file_owners VALUES(?1,?2)", rusqlite::params![id, session])?;
+            tx.commit()?;
+            Ok(())
+        }).await?;
+
+        let manager = self.clone();
+        let state = self.inner.state.clone();
         tokio::spawn(async move {
-        let _permit=permit;let _finish=finish;let _publication=manager.inner.upload_publication.lock().await;
-        if export.is_some() {
-            let root=manager.inner.config.upload_root.clone();
-            tokio::task::spawn_blocking(move ||->Result<()> {
-                let mut pending=vec![root];let mut count=0u64;let mut size=0u64;
-                while let Some(directory)=pending.pop() {for entry in std::fs::read_dir(directory)? {
-                    let entry=entry?;count+=1;ensure!(count<=100000,"Retained upload entry quota reached");
-                    let kind=entry.file_type()?;if kind.is_dir() {pending.push(entry.path());} else if kind.is_file() {size=size.saturating_add(entry.metadata()?.len());}
-                    ensure!(size<=4*1024*1024*1024,"Retained upload byte quota reached; archive owned files before retrying");
-                }}Ok(())
-            }).await??;
-        }
-        let file = if let Some((temp,mut file,target,name,root)) = export {
-            file.flush().await?; file.sync_all().await?; drop(file);
-            let path = target.clone();
+            let _permit = permit;
+            let _finish = finish;
+            let _publication = manager.inner.upload_publication.lock().await;
+            let root_scan = manager.inner.config.upload_root.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
-                temp.persist(&path)?;
-                std::fs::File::open(path.parent().unwrap())?.sync_all()?;
-                std::fs::File::open(&root)?.sync_all()?;
-                if let Some(parent)=root.parent() {std::fs::File::open(parent)?.sync_all()?;}
+                let mut pending = vec![root_scan];
+                let mut count = 0u64;
+                let mut size = 0u64;
+                while let Some(directory) = pending.pop() {
+                    for entry in std::fs::read_dir(directory)? {
+                        let entry = entry?;
+                        count += 1;
+                        ensure!(count <= 100000, "Retained upload entry quota reached");
+                        let kind = entry.file_type()?;
+                        if kind.is_dir() { pending.push(entry.path()); }
+                        else if kind.is_file() { size = size.saturating_add(entry.metadata()?.len()); }
+                        ensure!(size <= 4 * 1024 * 1024 * 1024, "Retained upload byte quota reached; archive owned files before retrying");
+                    }
+                }
                 Ok(())
             }).await??;
-            Some(tau_net::UploadedFile {name,path:target.to_str().context("Upload path is not UTF-8")?.into(),size:spec.length})
-        } else {None};
-        state.access(move |db| {
-            let tx = db.transaction()?;
-            if let UploadPurpose::File {session_id,..} = &spec.purpose {
-                ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",[session_id],|r|r.get::<_,bool>(0))?,"Chat was deleted during upload");
-            }
-            if file.is_some() {tx.execute("UPDATE file_publications SET sealed=1 WHERE id=?1",[&spec.id])?;}
-            let status = tau_block_store::seal_upload(&tx,&spec,&hash,file)?;
-            tx.commit()?; Ok(status)
-        }).await
+
+            let target_path = target.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let file = std::fs::File::open(&stage)?;
+                #[cfg(not(test))] file.sync_all()?;
+                drop(file);
+                std::fs::rename(&stage, &target_path)?;
+                #[cfg(all(unix, not(test)))] {
+                    std::fs::File::open(target_path.parent().unwrap())?.sync_all()?;
+                    std::fs::File::open(&root)?.sync_all()?;
+                    if let Some(parent) = root.parent() { std::fs::File::open(parent)?.sync_all()?; }
+                }
+                Ok(())
+            }).await??;
+
+            let file = tau_net::UploadedFile {
+                name,
+                path: target.to_str().context("Upload path is not UTF-8")?.into(),
+                size: spec.length,
+            };
+            state.access(move |db| {
+                let tx = db.transaction()?;
+                ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&spec.session_id], |r| r.get::<_, bool>(0))?, "Chat was deleted during upload");
+                tx.execute("UPDATE file_publications SET sealed=1 WHERE id=?1", [&spec.id])?;
+                tx.commit()?;
+                Ok(UploadStatus { offset: spec.length, sealed: true, file: Some(file), error: None })
+            }).await
         }).await?
     }
-}
 
-impl AgentManager {
-    pub(crate) async fn maintain_uploads(&self)->Result<()> {
-        // Exclude complete native publication, including detached final fsyncs.
-        let _permit=self.inner.block_imports.acquire_many(2).await?;
-        let expired=crate::agent::now_ms()/1000-7*24*3600;
-        let candidates=self.inner.state.access(move |db| {
+    pub(crate) async fn maintain_uploads(&self) -> Result<()> {
+        let _permit = self.inner.block_imports.acquire_many(2).await?;
+        let expired = crate::agent::now_ms() / 1000 - 7 * 24 * 3600;
+        let candidates = self.inner.state.access(move |db| {
             Ok(db.prepare("SELECT id,path FROM file_publications p WHERE NOT EXISTS(SELECT 1 FROM file_owners o WHERE o.id=p.id) OR (sealed=0 AND created<?1) LIMIT 128")?
-                .query_map([expired],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+                .query_map([expired], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
-        for (id,path) in candidates {
-            let path=std::path::PathBuf::from(path);let root=&self.inner.config.upload_root;
-            ensure!(path.starts_with(root) && path.strip_prefix(root)?.components().count()==2,"Quarantined upload outside the configured root; inspect storage manually");
-            match tokio::fs::remove_file(&path).await {Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
-            if let Some(parent)=path.parent() {let _=tokio::fs::remove_dir(parent).await;}
+        for (id, path) in candidates {
+            let path = std::path::PathBuf::from(path);
+            let root = &self.inner.config.upload_root;
+            ensure!(path.starts_with(root) && path.strip_prefix(root)?.components().count() == 2,
+                "Quarantined upload outside the configured root; inspect storage manually");
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            if let Some(parent) = path.parent() { let _ = fs::remove_dir(parent).await; }
             self.inner.state.access(move |db| {
-                let tx=db.transaction()?;tx.execute("DELETE FROM file_publications WHERE id=?1",[&id])?;
-                tx.execute("DELETE FROM blocks WHERE scope='@uploads' AND id=?1",[&id])?;tx.commit()?;Ok(())
+                db.execute("DELETE FROM file_publications WHERE id=?1", [&id])?;
+                Ok(())
             }).await?;
         }
-        self.inner.state.access(move |db| {
-            let tx=db.transaction()?;
-            tx.execute("DELETE FROM blocks WHERE scope='@uploads' AND position<?1",[expired])?;
-            tx.execute("DELETE FROM blocks WHERE scope='@control' AND position<?1",[crate::agent::now_ms()/1000-24*3600])?;
-            tx.execute("DELETE FROM block_changes WHERE scope='@control' AND id NOT IN (SELECT id FROM blocks WHERE scope='@control')",[])?;
-            tx.commit()?;Ok(())
-        }).await
+        // Clean stale incomplete .staging files older than 7 days.
+        let staging = self.inner.config.upload_root.join(".staging");
+        if let Ok(mut entries) = fs::read_dir(&staging).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if let Ok(meta) = entry.metadata().await
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600))
+                {
+                    let _ = fs::remove_file(entry.path()).await;
+                }
+            }
+        }
+        Ok(())
     }
 }

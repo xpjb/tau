@@ -13,6 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled", "blob"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+axum = { version = "0.8", features = ["json"] }
 tempfile = "3"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -25,5 +26,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-axum = { version = "0.8", features = ["json"] }
 tokio = { version = "1", features = ["test-util"] }

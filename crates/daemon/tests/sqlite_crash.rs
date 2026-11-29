@@ -3,34 +3,37 @@ use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
 use axum::{Router, Json, body::Body, response::Response, routing::post};
-use futures_util::SinkExt;
 use serde_json::{Value, json};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod support;
 use support::Client;
 async fn boot(root: &Path) -> (tokio::process::Child, Client) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap(); drop(listener);
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = sock.local_addr().unwrap();
+    drop(sock);
     let log = std::fs::OpenOptions::new().create(true).append(true).open(root.join("daemon.log")).unwrap();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_taud"))
-        .env("TAU_BIND",address.to_string()).env("TAU_TRANSFER_BIND","127.0.0.1:0")
-        .env("TAU_DATABASE_PATH",root.join("tau.sqlite3")).env("TAU_SETTINGS_PATH",root.join("settings.json"))
-        .env("TAU_CWD",root).env("TAU_ATTACHMENT_ROOT",root.join("outbox")).env("TAU_UPLOAD_ROOT",root.join("uploads"))
-        .env("TAU_TELEMETRY_PATH",root.join("crashes.jsonl")).env("RUST_LOG","info")
+        .env("TAU_BIND", address.to_string())
+        .env("TAU_DATABASE_PATH", root.join("tau.sqlite3")).env("TAU_SETTINGS_PATH", root.join("settings.json"))
+        .env("TAU_CWD", root).env("TAU_ATTACHMENT_ROOT", root.join("outbox")).env("TAU_UPLOAD_ROOT", root.join("uploads"))
+        .env("TAU_TELEMETRY_PATH", root.join("crashes.jsonl")).env("RUST_LOG", "info")
         .env_remove("TAU_STATE_PATH").env_remove("TAU_SESSION_DIR").env_remove("TAU_TITLE_COMMAND")
-        .env_remove("TAU_TRANSFER_BIND_V6").env_remove("TAU_CODEX_AUTH_SOURCE")
+        .env_remove("TAU_BIND_V6").env_remove("TAU_TRANSFER_BIND_V6").env_remove("TAU_CODEX_AUTH_SOURCE")
         .stdin(std::process::Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).kill_on_drop(true).spawn().unwrap();
-    let socket = tokio::time::timeout(Duration::from_secs(10),async {
+    let probe = tau_net::quic::Client::bind().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            assert!(child.try_wait().unwrap().is_none(),"Daemon exited: {}",std::fs::read_to_string(root.join("daemon.log")).unwrap());
-            if let Ok((socket,_)) = connect_async(format!("ws://{address}/v1/ws")).await { break socket; }
+            assert!(child.try_wait().unwrap().is_none(), "Daemon exited: {}", std::fs::read_to_string(root.join("daemon.log")).unwrap());
+            if let Ok(conn) = probe.connect(address).await {
+                conn.close("probe");
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
-    drop(socket);
-    let client = Client::connect(&format!("ws://{address}/v1/ws")).await;
-    (child,client)
+    probe.shutdown().await;
+    let client = Client::connect(&address.to_string()).await;
+    (child, client)
 }
 
 #[tokio::test]
@@ -101,7 +104,7 @@ async fn sigkill_after_ack_recovers_wal_queue_receipts_and_unfinished_turn_witho
     assert!(snapshot["queue"]["requests"].as_array().unwrap().is_empty());
     // A command can call a billed provider before its final acknowledgement.
     // Reserve its ID first; a killed compaction must not run again on a retry.
-    client.socket.send(Message::Text(json!({"id":"compact","type":"prompt","sessionId":id,"text":"/compact"}).to_string().into())).await.unwrap();
+    client.send_raw(json!({"id":"compact","type":"prompt","sessionId":id,"text":"/compact"})).await;
     tokio::time::timeout(Duration::from_secs(10),requests.recv()).await.unwrap().unwrap();
     daemon.kill().await.unwrap(); daemon.wait().await.unwrap(); drop(client);
     let (mut daemon,mut client) = boot(root.path()).await;

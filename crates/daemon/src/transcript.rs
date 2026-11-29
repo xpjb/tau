@@ -112,7 +112,7 @@ impl EventProjection for Event {
                 request_id: raw.pointer("/origin/requestId").and_then(Value::as_str).map(str::to_owned),
                 request_revision: raw.pointer("/origin/requestRevision").and_then(Value::as_u64), stream_id,
             },
-            role, kind: EventKind::Hidden, text: String::new(),
+            role, kind: EventKind::Hidden, text: String::new(), body_bytes: None,
             timestamp: raw.get("timestamp").and_then(Value::as_str).map(str::to_owned),
             timestamp_ms: message.get("timestamp").and_then(Value::as_u64),
             tool_call_id: message.get("toolCallId").and_then(Value::as_str).map(str::to_owned),
@@ -176,7 +176,7 @@ impl EventProjection for Event {
                 self.tool_call_id = block.get("id").and_then(Value::as_str).map(str::to_owned);
                 self.tool_name = block.get("name").and_then(Value::as_str).map(str::to_owned);
                 self.tool_state = block.get("toolState").and_then(|v| serde_json::from_value(v.clone()).ok());
-                if self.tool_state == Some(tau_net::blocks::ToolState::Failed) { self.is_error = true; }
+                if self.tool_state == Some(tau_net::ToolState::Failed) { self.is_error = true; }
                 EventKind::Tool
             }
             Some("externalToolResult") => {
@@ -196,7 +196,6 @@ impl Transcript {
     pub fn new(generation: String, head: Option<String>, next_order: u64, queue: QueueState) -> Self {
         Self { generation, events:BTreeMap::new(), by_id:BTreeMap::new(), next_order, head, queue }
     }
-    #[cfg(test)]
     pub(crate) fn events(&self) -> std::collections::btree_map::Values<'_,u64,Event> { self.events.values() }
     pub fn event(&self, id: &str) -> Option<&Event> { self.by_id.get(id).and_then(|order| self.events.get(order)) }
     pub fn events_mut(&mut self) -> impl Iterator<Item = &mut Event> { self.events.values_mut() }
