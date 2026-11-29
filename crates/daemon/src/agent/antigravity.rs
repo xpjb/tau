@@ -1,6 +1,7 @@
-use std::{collections::HashMap, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+use axum::{Router, extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::post};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::{Child, ChildStdin, ChildStdout, Command}, time::{Instant, sleep_until, timeout, timeout_at}};
@@ -27,14 +28,139 @@ pub(super) struct Start {
     pub prompts: Vec<String>,
 }
 
+#[derive(Clone)]
+struct McpTurn {
+    cancel: CancellationToken,
+    attachments: Arc<StdMutex<Vec<Value>>>,
+}
+
+#[derive(Clone)]
+struct McpState {
+    token: String,
+    cwd: PathBuf,
+    attachment_root: PathBuf,
+    turn: Arc<StdMutex<Option<McpTurn>>>,
+}
+
+struct McpBridge {
+    url: String,
+    token: String,
+    turn: Arc<StdMutex<Option<McpTurn>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for McpBridge {
+    fn drop(&mut self) { self.task.abort(); }
+}
+impl McpBridge {
+    async fn start(config: &Config) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("Could not bind Antigravity MCP loopback listener")?;
+        let addr = listener.local_addr()?;
+        let token = uuid::Uuid::new_v4().to_string();
+        let turn = Arc::new(StdMutex::new(None));
+        let state = McpState {
+            token: token.clone(),
+            cwd: config.cwd.clone(),
+            attachment_root: config.attachment_root.clone(),
+            turn: turn.clone(),
+        };
+        let router = Router::new().route("/mcp", post(|State(state): State<McpState>, headers: HeaderMap, body: String| async move {
+            let expected = format!("Bearer {}", state.token);
+            if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
+                return (StatusCode::UNAUTHORIZED, "").into_response();
+            }
+            let Ok(req) = serde_json::from_str::<Value>(&body) else {
+                return (StatusCode::BAD_REQUEST, "").into_response();
+            };
+            let Some(id) = req.get("id").cloned() else {
+                return (StatusCode::ACCEPTED, "").into_response();
+            };
+            let response = match req["method"].as_str() {
+                Some("initialize") => json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-03-26"),
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "tau", "version": env!("CARGO_PKG_VERSION")},
+                    }
+                }),
+                Some("tools/list") => json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "tools": [{
+                            "name": "send_file",
+                            "description": "Send a local file to the user through Tau. Files are staged automatically; PNG, JPEG, and WebP files up to 10 MB appear inline.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string", "minLength": 1},
+                                    "caption": {"type": "string", "maxLength": 1024},
+                                },
+                                "required": ["path"],
+                                "additionalProperties": false,
+                            }
+                        }]
+                    }
+                }),
+                Some("tools/call") => {
+                    let params = &req["params"];
+                    let outcome: Result<Value> = async {
+                        ensure!(params["name"].as_str() == Some("send_file"), "Unknown Tau MCP tool");
+                        let args = &params["arguments"];
+                        let raw = args["path"].as_str().filter(|s| !s.is_empty()).context("path must be a non-empty string")?;
+                        let caption = match args.get("caption") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.as_str()),
+                            _ => bail!("caption must be a string"),
+                        };
+                        let active = state.turn.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                            .context("No active Tau turn for send_file")?;
+                        let stripped = raw.strip_prefix('@').unwrap_or(raw);
+                        let source = if let Some(rest) = stripped.strip_prefix("~/") {
+                            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
+                        } else {
+                            state.cwd.join(stripped)
+                        };
+                        let staged = crate::attachments::send_file(&state.attachment_root, &source, caption, &active.cancel).await?;
+                        let is_image = staged["details"]["tauAttachment"]["kind"].as_str() == Some("image");
+                        let content = if is_image { json!([{"type":"image","mimeType":"image/png"}]) } else { json!([{"type":"text","text":""}]) };
+                        active.attachments.lock().unwrap_or_else(|e| e.into_inner()).push(json!({
+                            "type": "tau_attachment",
+                            "message": {"role": "assistant", "content": content, "details": staged["details"], "timestamp": now_ms()}
+                        }));
+                        Ok(json!({"content": staged["content"], "isError": false}))
+                    }.await;
+                    match outcome {
+                        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                        Err(error) => json!({"jsonrpc": "2.0", "id": id, "result": {
+                            "content": [{"type": "text", "text": bounded(&error.to_string(), 2000)}],
+                            "isError": true,
+                        }}),
+                    }
+                }
+                _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}),
+            };
+            axum::Json(response).into_response()
+        })).with_state(state);
+        let task = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        Ok(Self { url: format!("http://{addr}/mcp"), token, turn, task })
+    }
+    fn acp_entry(&self) -> Value {
+        json!({"type": "http", "name": "tau", "url": self.url,
+            "headers": [{"name": "Authorization", "value": format!("Bearer {}", self.token)}]})
+    }
+}
+
 pub(crate) struct LiveSession {
     client: Client,
+    mcp: McpBridge,
     session_id: String,
     scope: String,
 }
 impl LiveSession {
     pub(crate) async fn close(self) {
-        self.client.shutdown(Some(&self.session_id)).await;
+        let Self { client, mcp, session_id, .. } = self;
+        client.shutdown(Some(&session_id)).await;
+        drop(mcp);
     }
 }
 
@@ -126,9 +252,9 @@ impl Client {
         Ok(client)
     }
 
-    pub(crate) async fn session(&mut self, config: &Config, previous: Option<&str>, append_system: &str, cancel: &CancellationToken) -> Result<(String, Value, bool)> {
+    pub(crate) async fn session(&mut self, config: &Config, previous: Option<&str>, append_system: &str, mcp: Option<Value>, cancel: &CancellationToken) -> Result<(String, Value, bool)> {
         let cwd = config.cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
-        let mut params = json!({"cwd":cwd,"mcpServers":[]});
+        let mut params = json!({"cwd":cwd,"mcpServers": mcp.into_iter().collect::<Vec<_>>()});
         if !append_system.is_empty() {
             params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":append_system}}});
         }
@@ -387,6 +513,7 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
         dirty:false, permission_rejected:false, tokens:None, context_window:None};
     let mut sent = false;
     let mut keep_live: Option<LiveSession> = None;
+    let attachments = Arc::new(StdMutex::new(Vec::new()));
     let result: Result<(&str, Value)> = async {
         let system = settings.agent.model_system_prompts.get(&format!("{PROVIDER}/{}", selected.model_id)).map(String::as_str)
             .unwrap_or_else(|| if settings.agent.system_prompt == DEFAULT_SYSTEM_PROMPT { "" } else { &settings.agent.system_prompt });
@@ -408,14 +535,15 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
         let reusable = existing.as_mut().is_some_and(|live| !start.pending && live.scope == scope
             && previous.as_deref() == Some(live.session_id.as_str())
             && matches!(live.client.child.try_wait(), Ok(None)));
-        let (mut client, session, resumed) = if reusable {
+        let (mut client, mcp, session, resumed) = if reusable {
             let mut live = existing.unwrap();
             live.client.idle = idle;
-            (live.client, live.session_id, true)
+            (live.client, live.mcp, live.session_id, true)
         } else {
             if let Some(old) = existing { old.close().await; }
+            let mcp = McpBridge::start(config).await?;
             let mut client = Client::connect(config, idle, cancel).await?;
-            let (session, mut options, resumed) = client.session(config, previous.as_deref(), &append_system, cancel).await?;
+            let (session, mut options, resumed) = client.session(config, previous.as_deref(), &append_system, Some(mcp.acp_entry()), cancel).await?;
             manager.publish_antigravity_models(&options);
             for (category, desired, required) in [("model", selected.model_id.as_str(), selected.model_id != "default"),
                 ("thought_level", if thinking == "minimal" {"low"} else {thinking}, false)] {
@@ -430,7 +558,7 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
                     }
                 } else if required { bail!("Antigravity model {} is not available. Refresh the `antigravity` model catalog or choose `antigravity/default`.", selected.model_id); }
             }
-            (client, session, resumed)
+            (client, mcp, session, resumed)
         };
         let mut prompt = Vec::new();
         let mut current = start.prompts;
@@ -485,7 +613,10 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
             json!({"type":"text","text": if i < last { format!("{text}\n\n") } else { text }})
         }));
         sent = true;
-        let reply = client.rpc("session/prompt", json!({"sessionId":session,"prompt":prompt}), cancel, Some(&mut turn)).await?;
+        *mcp.turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(McpTurn { cancel: cancel.clone(), attachments: attachments.clone() });
+        let reply = client.rpc("session/prompt", json!({"sessionId":session,"prompt":prompt}), cancel, Some(&mut turn)).await;
+        *mcp.turn.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let reply = reply?;
         let stop = match reply["stopReason"].as_str() {
             Some("end_turn" | "refusal") => "stop",
             Some("max_tokens" | "max_turn_requests") => "length",
@@ -494,7 +625,7 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
         };
         turn.tokens = turn.tokens.or_else(|| reply["usage"]["totalTokens"].as_u64());
         let checkpoint = json!({"owner":start.owner,"scope":scope,"sessionId":session});
-        keep_live = Some(LiveSession { client, session_id: session, scope });
+        keep_live = Some(LiveSession { client, mcp, session_id: session, scope });
         Ok((stop, checkpoint))
     }.await;
     for block in &mut turn.blocks {
@@ -518,6 +649,13 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
     {
         let mut content = runtime.content.lock().await;
         content.append(id, json!({"type":"message","origin":{"streamId":turn.stream},"message":message})).await?;
+        let delivered = std::mem::take(&mut *attachments.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut attachment in delivered {
+            if let Ok((_, checkpoint)) = &result {
+                attachment["message"]["tauAntigravitySession"] = checkpoint.clone();
+            }
+            content.append(id, attachment).await?;
+        }
         if let Some(live) = keep_live.take() {
             if !cancel.is_cancelled() && !manager.inner.shutting_down.load(Ordering::Acquire)
                 && let Some(agent) = content.agent.as_mut() {

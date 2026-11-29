@@ -10,6 +10,8 @@ async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) 
     let bin = path.join("agy");
     std::fs::create_dir(&cwd).unwrap();
     std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(path.join("outbox")).unwrap();
+    std::fs::write(cwd.join("deliver.txt"), "hello tau attachment").unwrap();
     std::fs::write(&bin, include_bytes!("../../support/fake-agy.py")).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = Config {
@@ -79,6 +81,9 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert_eq!(call["toolState"], "completed");
     assert!(events.iter().any(|e| e["role"] == "tool" && e["toolCallId"] == call["toolCallId"]
         && e["text"] == "Fixture shell output\nExit code: 0" && e["isError"] == false));
+    assert!(events.iter().any(|e| e["attachment"]["fileName"] == "deliver.txt"
+        && e["attachment"]["caption"] == "Fixture artifact" && e["attachment"]["kind"] == "file"),
+        "MCP send_file must publish a Tau attachment card: {events:?}");
     let transcript = manager.inner.state.get(&id).await.unwrap().unwrap();
     assert!(!transcript.needs_turn, "external tool activity is not a new Tau tool request");
     assert_eq!(transcript.tokens, Some(24));

@@ -211,7 +211,7 @@ impl AgentManager {
             let cancel = tokio_util::sync::CancellationToken::new();
             let config = &self.inner.config;
             let mut client = antigravity::Client::connect(config, Duration::from_secs(settings.agent.http_idle_timeout_seconds), &cancel).await?;
-            let (id, session, _) = client.session(config, None, "", &cancel).await?;
+            let (id, session, _) = client.session(config, None, "", None, &cancel).await?;
             let count = self.publish_antigravity_models(&session);
             client.shutdown(Some(&id)).await;
             return Ok(format!("Refreshed {provider} model catalog: {count} models"));

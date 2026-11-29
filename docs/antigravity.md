@@ -23,6 +23,8 @@ variables while stripping Tau/provider secrets.
 Tau lazy-starts one persistent `agy acp` worker per active Antigravity chat and
 reuses it across consecutive turns until model/thinking/settings change, abort,
 idle sleep, close, or shutdown. Custom Tau system and project instructions are
-sent via ACP `_meta.antigravity.systemPrompt.append`. Context usage (`used` and
-`size`) is reported through `ContextUsage`, and read-only Antigravity plan and
-quota windows are served through `GetCodexUsage` with `provider: "antigravity"`.
+sent via ACP `_meta.antigravity.systemPrompt.append`, and Tau exposes its
+`send_file` delivery tool over an authenticated loopback MCP endpoint in
+`mcpServers`. Context usage (`used` and `size`) is reported through
+`ContextUsage`, and read-only Antigravity plan and quota windows are served
+through `GetCodexUsage` with `provider: "antigravity"`.

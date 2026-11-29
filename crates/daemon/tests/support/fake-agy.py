@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import urllib.request
 import uuid
 
 assert sys.argv[1] == "acp"
@@ -32,6 +33,21 @@ log_wire({"method": "process/start", "pid": os.getpid(), "home": os.environ.get(
 session = None
 model = "default"
 prompt_id = None
+mcp_server = None
+
+
+def mcp_call(method, params, call_id=1):
+    headers = {"Content-Type": "application/json"}
+    for h in mcp_server.get("headers", []):
+        headers[h["name"]] = h["value"]
+    req = urllib.request.Request(
+        mcp_server["url"],
+        data=json.dumps({"jsonrpc": "2.0", "id": call_id, "method": method, "params": params}).encode(),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode())
 
 
 def options():
@@ -73,7 +89,10 @@ for line in sys.stdin:
             },
         })
     elif method in ("session/new", "session/resume"):
-        assert Path(params["cwd"]) == Path.cwd() and params["mcpServers"] == []
+        assert Path(params["cwd"]) == Path.cwd()
+        servers = params["mcpServers"]
+        assert isinstance(servers, list)
+        mcp_server = servers[0] if servers else None
         if Path("needs-login").exists():
             send(id=call, error={"code": -32000, "message": "Authentication required"})
         elif method == "session/resume" and Path("missing-cache").exists():
@@ -118,6 +137,13 @@ for line in sys.stdin:
             while not Path("release-first").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert Path("release-first").exists()
+        if text == "queued second" and mcp_server is not None and Path("deliver.txt").exists():
+            init = mcp_call("initialize", {"protocolVersion": "2025-11-25"}, 1)
+            assert init["result"]["serverInfo"]["name"] == "tau"
+            tools = mcp_call("tools/list", {}, 2)["result"]["tools"]
+            assert [t["name"] for t in tools] == ["send_file"]
+            called = mcp_call("tools/call", {"name": "send_file", "arguments": {"path": "deliver.txt", "caption": "Fixture artifact"}}, 3)
+            assert called["result"]["isError"] is False
         if text != "wait for stop":
             update("agent_message_chunk", content={"type": "text", "text": " — done"})
             update("usage_update", used=24, size=1048576)
