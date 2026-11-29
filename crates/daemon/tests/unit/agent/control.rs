@@ -96,7 +96,7 @@ async fn socket_admission_burst_bounds_reads_and_deadline() {
     }
     let started = std::time::Instant::now();
     let response = tokio::time::timeout(Duration::from_secs(4), client.until(|v| v["type"] == "response" && v["requestId"] == "deadline-8")).await.unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert!(started.elapsed() >= Duration::from_millis(90));
     assert_eq!(response["ok"], false); assert_eq!(response["uncertain"], false);
     assert_eq!(response["error"], "The server could not start this request in time. Please try again.");
     assert!(matches!(manager.inner.state.operation_outcome("deadline-8").await.unwrap(), tau_net::ServerMessage::Operation { registered: false, .. }));

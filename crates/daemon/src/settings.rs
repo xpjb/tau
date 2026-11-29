@@ -152,9 +152,10 @@ pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?; }
-        file.write_all(&bytes)?; file.as_file().sync_all()?;
+        file.write_all(&bytes)?;
+        #[cfg(not(test))] file.as_file().sync_all()?;
         file.persist(&path).map_err(|e| e.error)?;
-        #[cfg(unix)] std::fs::File::open(parent)?.sync_all()?;
+        #[cfg(all(unix, not(test)))] std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     }).await?
 }

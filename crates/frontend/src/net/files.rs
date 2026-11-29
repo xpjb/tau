@@ -58,7 +58,9 @@ async fn refresh_files(peer: Peer, plan: FileInterest, updates: &watch::Sender<O
             updates.send_replace(Some(Arc::new(FileUpdate { generation: plan.generation, session: request.session_id.clone(), lineage: peer.lineage().to_owned(), response, document: document.clone() })));
             (wake)();
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        #[cfg(test)] let delay = Duration::from_millis(50);
+        #[cfg(not(test))] let delay = Duration::from_secs(1);
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -131,7 +133,9 @@ async fn refresh_index(peer: Peer, plan: IndexInterest, cached: &mut Option<Cach
             updates.send_replace(Some(Arc::new(IndexUpdate { generation: plan.generation, session: plan.session.clone(), lineage: peer.lineage().to_owned(), index: visible.map(|c| c.index.clone()), indexing, limited, error: error.clone() })));
             (wake)();
         }
-        tokio::time::sleep(if indexing || error.is_some() { Duration::from_secs(1) } else { Duration::from_secs(10) }).await;
+        #[cfg(test)] let retry = Duration::from_millis(50);
+        #[cfg(not(test))] let retry = Duration::from_secs(1);
+        tokio::time::sleep(if indexing || error.is_some() { retry } else { Duration::from_secs(10) }).await;
     }
 }
 

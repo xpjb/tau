@@ -109,10 +109,12 @@ impl AuthStore {
         *slot = Some(LoginAttempt { id:id.clone(), state:state.clone(), cancel:cancel.clone() });
         let this = self.clone();
         tokio::spawn(async move {
+            #[cfg(test)] let limit = std::time::Duration::from_millis(lifetime * 50);
+            #[cfg(not(test))] let limit = std::time::Duration::from_secs(lifetime);
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                result = tokio::time::timeout(std::time::Duration::from_secs(lifetime), this.approve_device(&device_id, &code, interval)) =>
+                result = tokio::time::timeout(limit, this.approve_device(&device_id, &code, interval)) =>
                     result.context("Codex sign-in expired. Try again for a new code.").and_then(|r| r),
             };
             // Cancellation and credential publication have one ordering. An old
@@ -147,7 +149,9 @@ impl AuthStore {
     }
     async fn approve_device(&self, id: &str, code: &str, mut interval: u64) -> Result<Value> {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            #[cfg(test)] let delay = std::time::Duration::from_millis(interval * 50);
+            #[cfg(not(test))] let delay = std::time::Duration::from_secs(interval);
+            tokio::time::sleep(delay).await;
             let (status, result) = auth_json(self.http.post(format!("{}/api/accounts/deviceauth/token", self.issuer))
                 .json(&json!({"device_auth_id":id,"user_code":code}))).await?;
             if status.is_success() {

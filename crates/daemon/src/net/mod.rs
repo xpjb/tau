@@ -223,9 +223,11 @@ async fn serve_socket(socket: WebSocket, state: AppState) {
                     // Waiting never stalls the socket reader. A dead socket
                     // cancels only requests that have not started; admitted
                     // effects still finish and record their durable receipts.
+                    #[cfg(test)] let deadline = Duration::from_millis(100);
+                    #[cfg(not(test))] let deadline = Duration::from_secs(2);
                     let _permits = tokio::select! { biased;
                         _ = disconnected.cancelled() => {admission_timing(admission_started,"cancelled");return;},
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                        _ = tokio::time::sleep(deadline) => {
                             admission_timing(admission_started,"timeout");
                             queue_server(&response_outbound, &ServerMessage::failure(request.id,
                                 "The server could not start this request in time. Please try again.")).await;

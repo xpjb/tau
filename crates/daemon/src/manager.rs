@@ -576,7 +576,9 @@ impl AgentManager {
         if schedule && timeout > 0 {
             let manager = self.clone(); let id = id.to_owned(); let runtime = runtime.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(timeout)).await;
+                #[cfg(test)] let delay = Duration::from_millis(timeout * 50);
+                #[cfg(not(test))] let delay = Duration::from_secs(timeout);
+                tokio::time::sleep(delay).await;
                 let _guard = runtime.operation.lock().await;
                 let content = runtime.content.lock().await;
                 // Unlike a Pi worker, the native runtime owns no unsaved queue.

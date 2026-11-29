@@ -269,7 +269,8 @@ async fn generate_request(http: &reqwest::Client, auth: &AuthStore, request: Req
         "max" | "xhigh" if provider.api == Api::ChatCompletions => Some("high".into()),
         other => Some(other.into()),
     });
-    let idle = Duration::from_secs(settings.agent.http_idle_timeout_seconds);
+    #[cfg(test)] let idle = Duration::from_millis(settings.agent.http_idle_timeout_seconds * 100);
+    #[cfg(not(test))] let idle = Duration::from_secs(settings.agent.http_idle_timeout_seconds);
     // An image-only request may be billed even if its response headers are lost.
     let attempts = if mode != Mode::Image && settings.agent.retry.enabled { settings.agent.retry.max_retries } else { 0 };
     let mut rejected = None;

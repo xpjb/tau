@@ -155,7 +155,9 @@ pub async fn execute(config: &Config, settings: &Settings, name: &str, args: &Va
             #[cfg(unix)] process.process_group(0);
             let mut child = process.spawn().context("Could not start bash")?;
             let mut group = super::ProcessGroup(Some(child.id().context("Shell has no process ID")?));
-            let timeout = async { match seconds { Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds)).await, None => std::future::pending::<()>().await } };
+            #[cfg(test)] let delay = |s| std::time::Duration::from_millis(s * 100);
+            #[cfg(not(test))] let delay = std::time::Duration::from_secs;
+            let timeout = async { match seconds { Some(seconds) => tokio::time::sleep(delay(seconds)).await, None => std::future::pending::<()>().await } };
             let status = tokio::select! {
                 result = child.wait() => { let status = result?; group.0 = None; format!("Exit status: {status}") },
                 _ = cancel.cancelled() => "Cancelled".into(),
