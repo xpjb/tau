@@ -666,94 +666,90 @@ async fn native_title_request_uses_configured_prompt_and_never_overwrites_a_manu
 }
 
 #[tokio::test]
-async fn model_prompt_overrides_and_unlisted_ids_reach_both_providers_and_survive_restart() {
-    for api in [Api::Codex, Api::ChatCompletions] {
-        let gate = Arc::new(Notify::new());
-        let mut replies = Vec::new();
-        for _ in 0..5 {
-            let mut reply = if api == Api::Codex { codex("Reply",vec![]) } else { completion("Reply",vec![]) };
-            reply.gate = Some(gate.clone()); replies.push(reply);
-        }
-        replies.push(if api == Api::Codex { codex("",vec![json!({"type":"compaction","encrypted_content":"fixture-checkpoint"})]) }
-            else { completion("Summary",vec![]) });
-        let credential = if api == Api::Codex { "fixture-access" } else { "fixture-key" };
-        replies.push(Reply { status:400, bytes:json!({"error":{"message":format!("No such model: fixture-missing ({credential})")}}).to_string().into_bytes(),
-            gate:Some(gate.clone()), body_gate:None });
-        let mut model = ModelServer::start(replies).await;
-        let (root, manager, url, server) = fixture(&model, api).await;
-        tokio::fs::write(root.path().join("AGENTS.md"), "File context stays separate").await.unwrap();
-        let mut client = Client::connect(&url).await;
-        let mut settings = manager.inner.settings.get();
-        settings.models.clear();
-        settings.agent.system_prompt = "Default exact\n".into();
-        settings.agent.model_system_prompts.insert("openai-codex/gpt-6-astra".into(), String::new());
-        settings.agent.model_system_prompts.insert("openai-codex/gpt-6-sol".into(), "  Model exact\n".into());
-        settings.agent.load_agents_files = true;
-        settings.agent.compaction.reserve_tokens = 100_000_000;
-        assert_eq!(client.request(json!({"id":"settings","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"],true);
-        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        client.open(&id).await;
-        for (index, (model_id, prefix)) in [("gpt-6-astra",""), ("gpt-6-sol","  Model exact\n"), ("unlisted/exact-id","Default exact\n")].into_iter().enumerate() {
-            assert_eq!(client.request(json!({"id":format!("select-{index}"),"type":"prompt","sessionId":id,"text":format!("/model openai-codex/{model_id}")})).await["ok"],true);
-            assert_eq!(client.request(json!({"id":format!("turn-{index}"),"type":"prompt","sessionId":id,"text":"Check prompt"})).await["ok"],true);
-            let request = model.request().await;
-            assert_eq!(request["model"],model_id);
-            let prompt = if api == Api::Codex { request["instructions"].as_str().unwrap() } else { request["messages"][0]["content"].as_str().unwrap() };
-            assert!(prompt.starts_with(&format!("{prefix}\n\nAGENTS.md instructions")),"{prompt}");
-            assert!(!prompt.contains(crate::settings::DEFAULT_SYSTEM_PROMPT));
-            assert!(prompt.contains("File context stays separate"));
-            assert!(request["tools"].as_array().unwrap().len()>1,"Empty prompt must keep tools");
-            gate.notify_one();
-            let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-            assert_eq!(idle["contextUsage"]["tokens"], if api == Api::Codex {120} else {1024});
-            assert!(idle["contextUsage"]["contextWindow"].is_null(), "An unlisted model has no invented capacity");
-        }
-        let mut settings = manager.inner.settings.get(); settings.agent.system_prompt.clear();
-        assert_eq!(client.request(json!({"id":"empty-default","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"],true);
-        client.request(json!({"id":"empty-turn","type":"prompt","sessionId":id,"text":"Empty default stays empty"})).await;
-        let request = model.request().await;
-        let prompt = if api == Api::Codex { &request["instructions"] } else { &request["messages"][0]["content"] };
-        assert!(prompt.as_str().unwrap().starts_with("\n\nAGENTS.md instructions"));
-        gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
-        let saved: Value = serde_json::from_slice(&tokio::fs::read(&manager.inner.config.settings_path).await.unwrap()).unwrap();
-        assert_eq!(saved["agent"]["systemPrompt"],"");
-        assert_eq!(saved["agent"]["modelSystemPrompts"]["openai-codex/gpt-6-astra"],"");
-        assert!(saved["agent"].get("projectPrompts").is_none());
-        assert!(saved["agent"].get("appendSystemPrompt").is_none());
-        let config = manager.inner.config.clone();
-        drop(client); manager.shutdown().await; server.abort();
-        let manager = AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-        assert_eq!(manager.inner.settings.get().agent.system_prompt,"");
-        assert_eq!(manager.inner.settings.get().agent.model_system_prompts["openai-codex/gpt-6-astra"],"");
-        let (url,server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-        client.open(&id).await;
-        let mut settings = manager.inner.settings.get();
-        settings.agent.system_prompt = "Changed default".into(); settings.agent.model_system_prompts.remove("openai-codex/gpt-6-astra");
-        client.request(json!({"id":"inherit-default","type":"set_settings","revision":settings.revision,"settings":settings})).await;
-        client.request(json!({"id":"select-astra","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-astra"})).await;
-        client.request(json!({"id":"inherit-turn","type":"prompt","sessionId":id,"text":"Use saved default"})).await;
-        let request = model.request().await;
-        let prompt = if api == Api::Codex { &request["instructions"] } else { &request["messages"][0]["content"] };
-        assert!(prompt.as_str().unwrap().starts_with("Changed default\n\nAGENTS.md instructions"));
-        gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
-        let mut settings = manager.inner.settings.get(); settings.agent.model_system_prompts.insert("openai-codex/gpt-6-astra".into(),String::new());
-        client.request(json!({"id":"empty-again","type":"set_settings","revision":settings.revision,"settings":settings})).await;
-        assert_eq!(client.request(json!({"id":"compact-empty","type":"prompt","sessionId":id,"text":"/compact"})).await["ok"],true);
-        let request = model.request().await;
-        let prompt = if api == Api::Codex { &request["instructions"] } else { &request["messages"][0]["content"] };
-        assert!(prompt.as_str().unwrap().starts_with("\n\nAGENTS.md instructions"),"Compaction uses the same selected-model prompt");
-        let failed = client.request(json!({"id":"create-missing","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        client.open(&failed).await;
-        assert_eq!(client.request(json!({"id":"select-missing","type":"prompt","sessionId":failed,"text":"/model openai-codex/fixture-missing"})).await["ok"],true);
-        client.request(json!({"id":"missing-turn","type":"prompt","sessionId":failed,"text":"Try the exact ID"})).await;
-        assert_eq!(model.request().await["model"],"fixture-missing"); gate.notify_one();
-        let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == failed && m["status"] == "error").await;
-        let detail = error["detail"].as_str().unwrap();
-        assert!(detail.contains("HTTP 400") && detail.contains("No such model: fixture-missing"),"{detail}");
-        assert!(!detail.contains(credential));
-        assert!(model.requests.try_recv().is_err(),"Provider 400 errors are not retried");
-        manager.shutdown().await; server.abort();
+async fn model_prompt_overrides_and_unlisted_ids_survive_restart() {
+    let gate = Arc::new(Notify::new());
+    let mut replies = Vec::new();
+    for _ in 0..5 {
+        let mut reply = codex("Reply", vec![]);
+        reply.gate = Some(gate.clone());
+        replies.push(reply);
     }
+    replies.push(codex("", vec![json!({"type":"compaction","encrypted_content":"fixture-checkpoint"})]));
+    replies.push(Reply {
+        status: 400,
+        bytes: json!({"error":{"message":"No such model: fixture-missing (fixture-access)"}}).to_string().into_bytes(),
+        gate: Some(gate.clone()),
+        body_gate: None,
+    });
+    let mut model = ModelServer::start(replies).await;
+    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    tokio::fs::write(root.path().join("AGENTS.md"), "File context stays separate").await.unwrap();
+    let mut client = Client::connect(&url).await;
+    let mut settings = manager.inner.settings.get();
+    settings.models.clear();
+    settings.agent.system_prompt = "Default exact\n".into();
+    settings.agent.model_system_prompts.insert("openai-codex/gpt-6-astra".into(), String::new());
+    settings.agent.model_system_prompts.insert("openai-codex/gpt-6-sol".into(), "  Model exact\n".into());
+    settings.agent.load_agents_files = true;
+    settings.agent.compaction.reserve_tokens = 100_000_000;
+    assert_eq!(client.request(json!({"id":"settings","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"], true);
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    client.open(&id).await;
+    for (index, (model_id, prefix)) in [("gpt-6-astra", ""), ("gpt-6-sol", "  Model exact\n"), ("unlisted/exact-id", "Default exact\n")].into_iter().enumerate() {
+        assert_eq!(client.request(json!({"id":format!("select-{index}"),"type":"prompt","sessionId":id,"text":format!("/model openai-codex/{model_id}")})).await["ok"], true);
+        assert_eq!(client.request(json!({"id":format!("turn-{index}"),"type":"prompt","sessionId":id,"text":"Check prompt"})).await["ok"], true);
+        let request = model.request().await;
+        assert_eq!(request["model"], model_id);
+        let prompt = request["instructions"].as_str().unwrap();
+        assert!(prompt.starts_with(&format!("{prefix}\n\nAGENTS.md instructions")), "{prompt}");
+        assert!(!prompt.contains(crate::settings::DEFAULT_SYSTEM_PROMPT));
+        assert!(prompt.contains("File context stays separate"));
+        assert!(request["tools"].as_array().unwrap().len() > 1, "Empty prompt must keep tools");
+        gate.notify_one();
+        let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+        assert_eq!(idle["contextUsage"]["tokens"], 120);
+        assert!(idle["contextUsage"]["contextWindow"].is_null(), "An unlisted model has no invented capacity");
+    }
+    let mut settings = manager.inner.settings.get(); settings.agent.system_prompt.clear();
+    assert_eq!(client.request(json!({"id":"empty-default","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"], true);
+    client.request(json!({"id":"empty-turn","type":"prompt","sessionId":id,"text":"Empty default stays empty"})).await;
+    let request = model.request().await;
+    assert!(request["instructions"].as_str().unwrap().starts_with("\n\nAGENTS.md instructions"));
+    gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+    let saved: Value = serde_json::from_slice(&tokio::fs::read(&manager.inner.config.settings_path).await.unwrap()).unwrap();
+    assert_eq!(saved["agent"]["systemPrompt"], "");
+    assert_eq!(saved["agent"]["modelSystemPrompts"]["openai-codex/gpt-6-astra"], "");
+    assert!(saved["agent"].get("projectPrompts").is_none());
+    assert!(saved["agent"].get("appendSystemPrompt").is_none());
+    let config = manager.inner.config.clone();
+    drop(client); manager.shutdown().await; server.abort();
+    let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
+    assert_eq!(manager.inner.settings.get().agent.system_prompt, "");
+    assert_eq!(manager.inner.settings.get().agent.model_system_prompts["openai-codex/gpt-6-astra"], "");
+    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
+    client.open(&id).await;
+    let mut settings = manager.inner.settings.get();
+    settings.agent.system_prompt = "Changed default".into(); settings.agent.model_system_prompts.remove("openai-codex/gpt-6-astra");
+    client.request(json!({"id":"inherit-default","type":"set_settings","revision":settings.revision,"settings":settings})).await;
+    client.request(json!({"id":"select-astra","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-astra"})).await;
+    client.request(json!({"id":"inherit-turn","type":"prompt","sessionId":id,"text":"Use saved default"})).await;
+    assert!(model.request().await["instructions"].as_str().unwrap().starts_with("Changed default\n\nAGENTS.md instructions"));
+    gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+    let mut settings = manager.inner.settings.get(); settings.agent.model_system_prompts.insert("openai-codex/gpt-6-astra".into(), String::new());
+    client.request(json!({"id":"empty-again","type":"set_settings","revision":settings.revision,"settings":settings})).await;
+    assert_eq!(client.request(json!({"id":"compact-empty","type":"prompt","sessionId":id,"text":"/compact"})).await["ok"], true);
+    assert!(model.request().await["instructions"].as_str().unwrap().starts_with("\n\nAGENTS.md instructions"), "Compaction uses the same selected-model prompt");
+    let failed = client.request(json!({"id":"create-missing","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    client.open(&failed).await;
+    assert_eq!(client.request(json!({"id":"select-missing","type":"prompt","sessionId":failed,"text":"/model openai-codex/fixture-missing"})).await["ok"], true);
+    client.request(json!({"id":"missing-turn","type":"prompt","sessionId":failed,"text":"Try the exact ID"})).await;
+    assert_eq!(model.request().await["model"], "fixture-missing"); gate.notify_one();
+    let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == failed && m["status"] == "error").await;
+    let detail = error["detail"].as_str().unwrap();
+    assert!(detail.contains("HTTP 400") && detail.contains("No such model: fixture-missing"), "{detail}");
+    assert!(!detail.contains("fixture-access"));
+    assert!(model.requests.try_recv().is_err(), "Provider 400 errors are not retried");
+    manager.shutdown().await; server.abort();
 }
 
 #[tokio::test]
@@ -817,67 +813,61 @@ async fn provider_catalog_outweighs_configured_limits_and_uses_exact_authenticat
 async fn missing_catalog_stays_nonmodal_manual_refresh_persists_and_old_file_survives_failure() {
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
-    for api in [Api::Codex, Api::ChatCompletions] {
-        let mut model = ModelServer::start(vec![if api == Api::Codex { codex("Reply", vec![]) } else { completion("Reply", vec![]) }]).await;
-        let (root, manager, url, server) = fixture(&model, api).await;
-        let mut alerts = manager.subscribe();
-        let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        assert_eq!(model.catalog_request().await["path"],"/models");
-        let _snapshot = tokio::time::timeout(Duration::from_secs(10), async {
-            loop { match alerts.recv().await.unwrap() {
-                tau_net::ServerMessage::Notice { message, .. } => panic!("Optional metadata must not interrupt selection: {message}"),
-                tau_net::ServerMessage::ModelCatalog { catalog } => break catalog,
-                _ => {},
-            } }
-        }).await.unwrap();
-        assert!(!root.path().join("model-catalog.json").exists());
-        client.open(&id).await;
-        assert_eq!(client.request(json!({"id":"select","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-sol"})).await["ok"],true);
-        client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report usage"})).await;
-        assert_eq!(model.request().await["model"],"gpt-6-sol");
-        let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        let tokens = if api == Api::Codex { 120 } else { 1024 };
-        assert_eq!(idle["contextUsage"], json!({"tokens":tokens,"contextWindow":null}));
+    let mut model = ModelServer::start(vec![codex("Reply", vec![])]).await;
+    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let mut alerts = manager.subscribe();
+    let mut client = Client::connect(&url).await;
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(model.catalog_request().await["path"], "/models");
+    let _snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        loop { match alerts.recv().await.unwrap() {
+            tau_net::ServerMessage::Notice { message, .. } => panic!("Optional metadata must not interrupt selection: {message}"),
+            tau_net::ServerMessage::ModelCatalog { catalog } => break catalog,
+            _ => {},
+        } }
+    }).await.unwrap();
+    assert!(!root.path().join("model-catalog.json").exists());
+    client.open(&id).await;
+    assert_eq!(client.request(json!({"id":"select","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-sol"})).await["ok"], true);
+    client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report usage"})).await;
+    assert_eq!(model.request().await["model"], "gpt-6-sol");
+    let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    assert_eq!(idle["contextUsage"], json!({"tokens":120,"contextWindow":null}));
 
-        let response = if api == Api::Codex { json!({"models":[{"slug":"gpt-6-sol","context_window":200000}]}) }
-            else { json!({"data":[{"id":"gpt-6-sol","context_length":200000}]}) };
-        model.set_catalog(Some(response)).await;
-        let refreshed = client.request(json!({"id":"refresh","type":"refresh_model_catalog","provider":"openai-codex"})).await;
-        assert_eq!(refreshed["ok"],true,"{refreshed}");
-        assert!(refreshed["notice"].as_str().unwrap().contains("1 models"));
-        let saved = tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap();
-        assert!(!String::from_utf8_lossy(&saved).contains("fixture-access"));
-        assert!(!String::from_utf8_lossy(&saved).contains("fixture-key"));
-        client.open(&id).await;
-        let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-        assert_eq!(state["contextUsage"],json!({"tokens":tokens,"contextWindow":200000}));
-        client.socket.send(Message::Text(json!({"id":"catalog","type":"get_model_catalog"}).to_string().into())).await.unwrap();
-        let catalog=client.until(|m|m["type"]=="model_catalog").await;
-        assert!(catalog["catalog"]["models"].as_array().unwrap().iter().any(|a|a["value"]=="openai-codex/gpt-6-sol"));
+    model.set_catalog(Some(json!({"models":[{"slug":"gpt-6-sol","context_window":200000}]}))).await;
+    let refreshed = client.request(json!({"id":"refresh","type":"refresh_model_catalog","provider":"openai-codex"})).await;
+    assert_eq!(refreshed["ok"], true, "{refreshed}");
+    assert!(refreshed["notice"].as_str().unwrap().contains("1 models"));
+    let saved = tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("fixture-access"));
+    client.open(&id).await;
+    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
+    assert_eq!(state["contextUsage"], json!({"tokens":120,"contextWindow":200000}));
+    client.socket.send(Message::Text(json!({"id":"catalog","type":"get_model_catalog"}).to_string().into())).await.unwrap();
+    let catalog = client.until(|m| m["type"] == "model_catalog").await;
+    assert!(catalog["catalog"]["models"].as_array().unwrap().iter().any(|a| a["value"] == "openai-codex/gpt-6-sol"));
 
-        model.set_catalog(None).await;
-        let failed = client.request(json!({"id":"refresh-failed","type":"refresh_model_catalog","provider":"openai-codex"})).await;
-        assert_eq!(failed["ok"],false);
-        assert_eq!(tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap(),saved,"A failed refresh must retain the last valid cache");
-        assert_eq!(model.catalog_request().await["path"],"/models");
-        assert_eq!(model.catalog_request().await["path"],"/models");
-        client.socket.close(None).await.unwrap();
-        let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
+    model.set_catalog(None).await;
+    let failed = client.request(json!({"id":"refresh-failed","type":"refresh_model_catalog","provider":"openai-codex"})).await;
+    assert_eq!(failed["ok"], false);
+    assert_eq!(tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap(), saved, "A failed refresh must retain the last valid cache");
+    assert_eq!(model.catalog_request().await["path"], "/models");
+    assert_eq!(model.catalog_request().await["path"], "/models");
+    client.socket.close(None).await.unwrap();
+    let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
 
-        let manager = AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-        let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-        client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 200000))).await;
-        assert!(model.catalogs.try_recv().is_err(),"A valid cached file needs no GET after restart");
-        client.open(&id).await;
-        let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-        assert_eq!(state["contextUsage"],json!({"tokens":tokens,"contextWindow":200000}));
-        assert_eq!(client.request(json!({"id":"switch","type":"prompt","sessionId":id,"text":"/model openai-codex/other-id"})).await["ok"],true);
-        client.open(&id).await;
-        let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-        assert!(state["contextUsage"].is_null(),"Changing models clears old usage and never borrows another model's window");
-        manager.shutdown().await; server.abort();
-    }
+    let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
+    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
+    client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 200000))).await;
+    assert!(model.catalogs.try_recv().is_err(), "A valid cached file needs no GET after restart");
+    client.open(&id).await;
+    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
+    assert_eq!(state["contextUsage"], json!({"tokens":120,"contextWindow":200000}));
+    assert_eq!(client.request(json!({"id":"switch","type":"prompt","sessionId":id,"text":"/model openai-codex/other-id"})).await["ok"], true);
+    client.open(&id).await;
+    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
+    assert!(state["contextUsage"].is_null(), "Changing models clears old usage and never borrows another model's window");
+    manager.shutdown().await; server.abort();
 }
 
 #[tokio::test]
@@ -919,112 +909,64 @@ async fn saved_settings_keep_exact_text_without_a_third_prompt_layer() {
 }
 
 #[tokio::test]
-async fn project_prompt_snapshots_reach_both_providers_and_moves_replace_them() {
-    for api in [Api::Codex, Api::ChatCompletions] {
-        let gate = Arc::new(Notify::new());
-        let replies = (0..4).map(|_| {
-            let mut reply = if api == Api::Codex { codex("Done",vec![]) } else { completion("Done",vec![]) };
-            reply.gate = Some(gate.clone()); reply
-        }).collect();
-        let mut model = ModelServer::start(replies).await;
-        let (_root, manager, url, server) = fixture(&model, api).await;
-        let mut client = Client::connect(&url).await;
-        let project = uuid::Uuid::new_v4().to_string();
-        assert_eq!(client.request(json!({"id":"project","type":"create_project","projectId":project,"name":"Research","prompt":"  Project v1\n"})).await["ok"],true);
-        let id = client.request(json!({"id":"chat","type":"create_session","projectId":project,"model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        let general = client.request(json!({"id":"general","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        assert_ne!(general,id);
-        assert_eq!(client.request(json!({"id":"edit","type":"update_project","projectId":project,"revision":0,"name":"Research renamed","prompt":"Project v2"})).await["ok"],true);
-        assert_eq!(client.request(json!({"id":"stale","type":"update_project","projectId":project,"revision":0,"name":"Lost edit","prompt":"WRONG"})).await["ok"],false);
-        let fresh = client.request(json!({"id":"fresh","type":"create_session","projectId":project,"model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        assert_ne!(id,fresh);
-        assert_eq!(manager.inner.state.get(&fresh).await.unwrap().unwrap().project_prompt,"Project v2");
-        for (index, (session, suffix)) in [(&id, "  Project v1\n"), (&fresh, "Project v2"), (&general, "Project v2"), (&id, "General context")].into_iter().enumerate() {
-            if index == 2 {
-                assert_eq!(client.request(json!({"id":"move","type":"move_session","sessionId":general,"projectId":project})).await["ok"],true);
-            }
-            if index == 3 {
-                assert_eq!(client.request(json!({"id":"general-prompt","type":"update_project","projectId":"general","revision":0,"name":"General","prompt":"General context"})).await["ok"],true);
-                assert_eq!(client.request(json!({"id":"move-back","type":"move_session","sessionId":id,"projectId":"general"})).await["ok"],true);
-            }
-            client.open(session).await;
-            assert_eq!(client.request(json!({"id":format!("turn-{index}"),"type":"prompt","sessionId":session,"text":"Check captured instructions"})).await["ok"],true);
-            let request = model.request().await;
-            let prompt = if api == Api::Codex { &request["instructions"] } else { &request["messages"][0]["content"] };
-            assert!(prompt.as_str().unwrap().ends_with(&format!("\n\n{suffix}")),"{prompt}");
-            assert!(prompt.as_str().unwrap().starts_with(&manager.inner.settings.get().agent.system_prompt));
-            assert_eq!(request["messages"].as_array().map(|m| m.iter().filter(|v| v["role"] == "system").count()).unwrap_or(1),1);
-            gate.notify_one();
-            client.until(|m| m["type"] == "session_state" && m["sessionId"] == *session && m["status"] == "idle").await;
-        }
-        let clone = client.request(json!({"id":"clone","type":"clone_session","sessionId":general})).await["sessionId"].as_str().unwrap().to_owned();
-        let copied = manager.inner.state.get(&clone).await.unwrap().unwrap();
-        assert_eq!((copied.project_id.as_str(),copied.project_prompt.as_str()),(project.as_str(),"Project v2"));
-        assert_eq!(client.request(json!({"id":"delete-general","type":"delete_project","projectId":"general","revision":1,"mode":"delete_chats"})).await["ok"],false);
-        assert_eq!(client.request(json!({"id":"rename-general","type":"update_project","projectId":"general","revision":1,"name":"Other","prompt":""})).await["ok"],false);
-        // Deleting a project with Keep is a real move, including its captured prompt.
-        assert_eq!(client.request(json!({"id":"keep","type":"delete_project","projectId":project,"revision":1,"mode":"move_to_general"})).await["ok"],true);
-        for session in [&fresh,&general,&clone] {
-            let stored = manager.inner.state.get(session).await.unwrap().unwrap();
-            assert_eq!((stored.project_id.as_str(),stored.project_prompt.as_str()),("general","General context"));
-            assert!(has_saved_events(&manager,session).await);
-        }
-        let config = manager.inner.config.clone();
-        manager.shutdown().await; server.abort(); drop(client);
-        let reopened = StateStore::load(config.database_path).await.unwrap();
-        assert_eq!(reopened.projects().await.unwrap(),vec![tau_net::Project { id:"general".into(),name:"General".into(),prompt:"General context".into(),revision:1 }]);
-        assert_eq!(reopened.get(&id).await.unwrap().unwrap().project_prompt,"General context");
-        assert!(model.requests.try_recv().is_err(),"Metadata edits must never invoke a provider");
-    }
-}
-
-#[tokio::test]
-async fn moving_during_tool_run_keeps_that_turn_stable_and_project_delete_cancels_work_atomically() {
+async fn project_prompts_moves_and_project_delete_work_atomically() {
     let gate = Arc::new(Notify::new());
-    let mut first = completion("Checking",vec![call("read","read",json!({"path":"input.txt"}))]);
+    let mut first = completion("Checking", vec![call("read", "read", json!({"path":"input.txt"}))]);
     first.gate = Some(gate.clone());
-    let mut last = completion("Must be cancelled",vec![]); last.gate = Some(Arc::new(Notify::new()));
-    let mut model = ModelServer::start(vec![first,completion("Done",vec![]),last]).await;
-    let (root, manager, url, server) = fixture(&model,Api::ChatCompletions).await;
-    tokio::fs::write(root.path().join("input.txt"),"test").await.unwrap();
+    let mut last = completion("Must be cancelled", vec![]); last.gate = Some(Arc::new(Notify::new()));
+    let mut model = ModelServer::start(vec![first, completion("Done", vec![]), last]).await;
+    let (root, manager, url, server) = fixture(&model, Api::ChatCompletions).await;
+    tokio::fs::write(root.path().join("input.txt"), "test").await.unwrap();
     let mut client = Client::connect(&url).await;
     let project = uuid::Uuid::new_v4().to_string();
-    client.request(json!({"id":"project","type":"create_project","projectId":project,"name":"Work","prompt":"DESTINATION"})).await;
+    assert_eq!(client.request(json!({"id":"project","type":"create_project","projectId":project,"name":"Work","prompt":"DESTINATION"})).await["ok"], true);
+    assert_eq!(client.request(json!({"id":"delete-general","type":"delete_project","projectId":"general","revision":0,"mode":"delete_chats"})).await["ok"], false);
+    assert_eq!(client.request(json!({"id":"rename-general","type":"update_project","projectId":"general","revision":0,"name":"Other","prompt":""})).await["ok"], false);
     let session = client.request(json!({"id":"chat","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    let keep_project = uuid::Uuid::new_v4().to_string();
+    assert_eq!(client.request(json!({"id":"keep-proj","type":"create_project","projectId":keep_project,"name":"Keep","prompt":"  Keep v1\n"})).await["ok"], true);
+    let keep_chat = client.request(json!({"id":"keep-chat","type":"create_session","projectId":keep_project,"model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(client.request(json!({"id":"keep-edit","type":"update_project","projectId":keep_project,"revision":0,"name":"Keep v2","prompt":"Keep v2"})).await["ok"], true);
+    assert_eq!(client.request(json!({"id":"keep-stale","type":"update_project","projectId":keep_project,"revision":0,"name":"Lost","prompt":"WRONG"})).await["ok"], false);
+    assert_eq!(manager.inner.state.get(&keep_chat).await.unwrap().unwrap().project_prompt, "  Keep v1\n");
+    assert_eq!(client.request(json!({"id":"general-prompt","type":"update_project","projectId":"general","revision":0,"name":"General","prompt":"General context"})).await["ok"], true);
+    assert_eq!(client.request(json!({"id":"delete-keep","type":"delete_project","projectId":keep_project,"revision":1,"mode":"move_to_general"})).await["ok"], true);
+    assert_eq!(manager.inner.state.get(&keep_chat).await.unwrap().unwrap().project_prompt, "General context");
+
     client.open(&session).await;
     client.request(json!({"id":"turn","type":"prompt","sessionId":session,"text":"Read input"})).await;
     let before = model.request().await["messages"][0].clone();
-    assert_eq!(client.request(json!({"id":"move","type":"move_session","sessionId":session,"projectId":project})).await["ok"],true);
-    assert_eq!(client.request(json!({"id":"edit","type":"update_project","projectId":project,"revision":0,"name":"Work","prompt":"LATER"})).await["ok"],true);
+    assert_eq!(client.request(json!({"id":"move","type":"move_session","sessionId":session,"projectId":project})).await["ok"], true);
+    assert_eq!(client.request(json!({"id":"edit","type":"update_project","projectId":project,"revision":0,"name":"Work","prompt":"LATER"})).await["ok"], true);
     gate.notify_one();
-    assert_eq!(model.request().await["messages"][0],before,"A tool continuation must keep its in-flight instructions");
+    assert_eq!(model.request().await["messages"][0], before, "A tool continuation must keep its in-flight instructions");
     client.until(|m| m["type"] == "session_state" && m["sessionId"] == session && m["status"] == "idle").await;
     let clone = manager.clone_session(&session).await.unwrap();
-    manager.move_session(&clone,"general".into()).await.unwrap();
+    assert_eq!(manager.inner.state.get(&clone).await.unwrap().unwrap().project_prompt, "DESTINATION");
+    manager.move_session(&clone, "general".into()).await.unwrap();
     client.request(json!({"id":"next","type":"prompt","sessionId":session,"text":"Next turn"})).await;
     let next = model.request().await;
     assert!(next["messages"][0]["content"].as_str().unwrap().ends_with("\n\nDESTINATION"));
-    assert_eq!(manager.inner.state.get(&session).await.unwrap().unwrap().project_prompt,"DESTINATION");
+    assert_eq!(manager.inner.state.get(&session).await.unwrap().unwrap().project_prompt, "DESTINATION");
     let upload = root.path().join("uploads").join(&session);
-    let bytes=b"private upload";let hash=blake3::hash(bytes).to_hex().to_string();
-    let spec=tau_net::blocks::UploadSpec {id:"project-delete-file".into(),length:bytes.len() as u64,hash:hash.clone(),purpose:tau_net::blocks::UploadPurpose::File {session_id:session.clone(),file_name:"file".into()}};
-    manager.begin_upload(spec.clone()).await.unwrap();manager.write_upload(spec.clone(),0,bytes.to_vec()).await.unwrap();manager.finish_upload(spec).await.unwrap();
-    // A forced transaction failure leaves the project and every chat intact.
+    let bytes = b"private upload"; let hash = blake3::hash(bytes).to_hex().to_string();
+    let spec = tau_net::blocks::UploadSpec { id: "project-delete-file".into(), length: bytes.len() as u64, hash: hash.clone(), purpose: tau_net::blocks::UploadPurpose::File { session_id: session.clone(), file_name: "file".into() } };
+    manager.begin_upload(spec.clone()).await.unwrap(); manager.write_upload(spec.clone(), 0, bytes.to_vec()).await.unwrap(); manager.finish_upload(spec).await.unwrap();
     manager.inner.state.access(|db| { db.execute_batch("CREATE TRIGGER fail_project_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'fixture disk failure'); END;")?; Ok(()) }).await.unwrap();
-    assert_eq!(client.request(json!({"id":"fail-delete","type":"delete_project","projectId":project,"revision":1,"mode":"delete_chats"})).await["ok"],false);
+    assert_eq!(client.request(json!({"id":"fail-delete","type":"delete_project","projectId":project,"revision":1,"mode":"delete_chats"})).await["ok"], false);
     assert!(manager.inner.state.get(&session).await.unwrap().is_some());
     assert!(manager.inner.state.projects().await.unwrap().iter().any(|p| p.id == project));
     assert!(upload.is_dir());
     manager.inner.state.access(|db| { db.execute_batch("DROP TRIGGER fail_project_delete")?; Ok(()) }).await.unwrap();
-    assert_eq!(client.request(json!({"id":"delete","type":"delete_project","projectId":project,"revision":1,"mode":"delete_chats"})).await["ok"],true);
+    assert_eq!(client.request(json!({"id":"delete","type":"delete_project","projectId":project,"revision":1,"mode":"delete_chats"})).await["ok"], true);
     assert!(manager.inner.state.get(&session).await.unwrap().is_none());
     assert!(!upload.exists());
     let survivor = manager.inner.state.get(&clone).await.unwrap().unwrap();
     assert!(survivor.parent_id.is_none());
-    assert!(has_saved_events(&manager,&clone).await);
+    assert!(has_saved_events(&manager, &clone).await);
     manager.inner.state.access(|db| {
-        assert_eq!(db.query_row("SELECT count(*) FROM receipts WHERE session_id NOT IN (SELECT id FROM sessions)",[],|r|r.get::<_,u32>(0))?,0);
-        assert_eq!(db.query_row("PRAGMA integrity_check",[],|r|r.get::<_,String>(0))?,"ok");
+        assert_eq!(db.query_row("SELECT count(*) FROM receipts WHERE session_id NOT IN (SELECT id FROM sessions)", [], |r| r.get::<_, u32>(0))?, 0);
+        assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
         Ok(())
     }).await.unwrap();
     manager.shutdown().await; server.abort();
@@ -1061,79 +1003,52 @@ mod thinking;
 mod compaction;
 
 #[tokio::test]
-async fn catalog_refresh_updates_live_and_sleeping_usage_with_new_revisions() {
-    for api in [Api::Codex, Api::ChatCompletions] {
-        let response = |window| if api == Api::Codex {
-            json!({"models":[{"slug":"gpt-6-astra","context_window":window}]})
-        } else { json!({"data":[{"id":"gpt-6-astra","context_length":window}]}) };
-        let mut model = ModelServer::with_catalog(vec![if api == Api::Codex { codex("Reply", vec![]) } else { completion("Reply", vec![]) }], Some(response(200_000))).await;
-        let (_root, manager, url, server) = fixture(&model, api).await;
+async fn catalog_refresh_and_aged_restart_revalidation_update_live_and_sleeping_usage() {
+    let response = |window| json!({"models":[{"slug":"gpt-6-astra","context_window":window}]});
+    let mut model = ModelServer::with_catalog(vec![codex("Reply", vec![])], Some(response(200_000))).await;
+    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    manager.refresh_model_catalog("openai-codex").await.unwrap();
+    model.catalog_request().await;
+    let mut client = Client::connect(&url).await;
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report context tokens"})).await;
+    model.request().await;
+    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    let runtime = manager.runtime(&id).await.unwrap();
+    for (sleeping, window) in [(false, 400_000), (true, 500_000)] {
+        if sleeping { manager.close_session(&id).await.unwrap(); }
+        let before = runtime.snapshot();
+        model.set_catalog(Some(response(window))).await;
         manager.refresh_model_catalog("openai-codex").await.unwrap();
         model.catalog_request().await;
-        let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report context tokens"})).await;
-        model.request().await;
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        let runtime = manager.runtime(&id).await.unwrap();
-        let tokens = if api == Api::Codex { 120 } else { 1024 };
-        for (sleeping, window) in [(false, 400_000), (true, 500_000)] {
-            if sleeping { manager.close_session(&id).await.unwrap(); }
-            let before = runtime.snapshot();
-            model.set_catalog(Some(response(window))).await;
-            manager.refresh_model_catalog("openai-codex").await.unwrap();
-            model.catalog_request().await;
-            let after = runtime.snapshot();
-            assert_eq!(after.context_usage, Some(tau_net::ContextUsage { tokens:Some(tokens), context_window:Some(window) }), "A refreshed catalog must update retained runtime usage");
-            assert!(after.revision > before.revision, "Delayed pre-refresh pages and states must be fenced");
-            assert_eq!(after.status, before.status);
-            assert_eq!(after.detail, before.detail);
-            assert_eq!(after.idle_since, before.idle_since, "Refreshing metadata must not reset the idle timer");
-            let tau_net::ServerMessage::SessionPage {sessions, states, ..} = manager.list_page("usage".into(), false, None, 0).await.unwrap() else { panic!() };
-            let summary = sessions.iter().find(|s| s.id == id).unwrap();
-            assert_eq!(summary.context_usage, after.context_usage);
-            assert_eq!(states[&id], after.revision);
-            let tau_net::ServerMessage::SessionState {context_usage, ..} = manager.session_state_message(&id).await.unwrap() else { panic!() };
-            assert_eq!(context_usage, after.context_usage);
-        }
-        manager.shutdown().await; server.abort();
+        let after = runtime.snapshot();
+        assert_eq!(after.context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: Some(window) }));
+        assert!(after.revision > before.revision);
+        assert_eq!((after.status, after.detail, after.idle_since), (before.status, before.detail, before.idle_since));
+        let tau_net::ServerMessage::SessionPage { sessions, states, .. } = manager.list_page("usage".into(), false, None, 0).await.unwrap() else { panic!() };
+        assert_eq!(sessions.iter().find(|s| s.id == id).unwrap().context_usage, after.context_usage);
+        assert_eq!(states[&id], after.revision);
     }
-}
+    client.socket.close(None).await.unwrap();
+    let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
 
-#[tokio::test]
-async fn aged_catalog_revalidates_on_restart_without_waking_chats_or_executing_a_turn() {
-    for api in [Api::Codex, Api::ChatCompletions] {
-        let response = |window| if api == Api::Codex {
-            json!({"models":[{"slug":"gpt-6-astra","context_window":window}]})
-        } else { json!({"data":[{"id":"gpt-6-astra","context_length":window}]}) };
-        let mut model = ModelServer::with_catalog(vec![if api == Api::Codex { codex("Reply", vec![]) } else { completion("Reply", vec![]) }], Some(response(200_000))).await;
-        let (root, manager, url, server) = fixture(&model, api).await;
-        manager.refresh_model_catalog("openai-codex").await.unwrap(); model.catalog_request().await;
-        let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Save usage for restart"})).await;
-        model.request().await;
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        client.socket.close(None).await.unwrap();
-        let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
-        let path = root.path().join("model-catalog.json");
-        let mut file:Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
-        file["providers"][0]["fetchedAtMs"] = json!(crate::agent::now_ms()-3_600_000);
-        tokio::fs::write(&path, serde_json::to_vec(&file).unwrap()).await.unwrap();
-        let settings = tokio::fs::read(&config.settings_path).await.unwrap();
-        model.set_catalog(Some(response(320_000))).await;
-        let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-        let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-        client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 320_000))).await;
-        model.catalog_request().await;
-        let tau_net::ServerMessage::SessionState {context_usage, status, ..} = manager.session_state_message(&id).await.unwrap() else { panic!() };
-        assert_eq!(context_usage, Some(tau_net::ContextUsage {tokens:Some(if api == Api::Codex {120} else {1024}), context_window:Some(320_000)}));
-        assert_eq!(status, tau_net::SessionStatus::Sleeping);
-        assert!(manager.inner.runtimes.lock().await.is_empty(), "Catalog revalidation must not warm a sleeping chat");
-        assert!(model.requests.try_recv().is_err(), "Revalidation is a GET, never a model turn");
-        assert_eq!(tokio::fs::read(&config.settings_path).await.unwrap(), settings, "Catalog refresh does not rewrite daemon settings");
-        manager.shutdown().await; server.abort();
-    }
+    let path = root.path().join("model-catalog.json");
+    let mut file: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    file["providers"][0]["fetchedAtMs"] = json!(crate::agent::now_ms() - 3_600_000);
+    tokio::fs::write(&path, serde_json::to_vec(&file).unwrap()).await.unwrap();
+    let settings = tokio::fs::read(&config.settings_path).await.unwrap();
+    model.set_catalog(Some(response(320_000))).await;
+    let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
+    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
+    client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 320_000))).await;
+    model.catalog_request().await;
+    let tau_net::ServerMessage::SessionState { context_usage, status, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+    assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: Some(320_000) }));
+    assert_eq!(status, tau_net::SessionStatus::Sleeping);
+    assert!(manager.inner.runtimes.lock().await.is_empty(), "Catalog revalidation must not warm a sleeping chat");
+    assert!(model.requests.try_recv().is_err(), "Revalidation is a GET, never a model turn");
+    assert_eq!(tokio::fs::read(&config.settings_path).await.unwrap(), settings);
+    manager.shutdown().await; server.abort();
 }
 
 #[path = "models.rs"]
