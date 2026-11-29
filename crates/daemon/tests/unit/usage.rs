@@ -94,3 +94,87 @@ async fn reads_only_quota_with_headers_and_bounds_errors_without_exposing_creden
     let error=fetch(&http,&format!("http://{addr}/usage"),"fixture-access","fixture-account").await.unwrap_err().to_string();
     assert_eq!(error,"Codex quota unavailable (HTTP 401)");server.abort();
 }
+
+#[tokio::test]
+async fn reads_antigravity_plan_and_quota_windows_with_expiry_and_caching() {
+    use axum::routing::post;
+    let root = tempfile::tempdir().unwrap();
+    let token_path = root.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let reader = UsageReader::default();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new()
+        .route("/v1internal:loadCodeAssist", post(move |headers: HeaderMap| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(headers["authorization"], "Bearer agy-access");
+                (StatusCode::OK, axum::Json(json!({
+                    "currentTier": {"id": "free-tier", "name": "Antigravity"},
+                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                    "cloudaicompanionProject": "aicode-consumers"
+                })))
+            }
+        }))
+        .route("/v1internal:retrieveUserQuota", post(|| async {
+            (StatusCode::OK, axum::Json(json!({
+                "buckets": [
+                    {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.725, "resetTime": "2026-11-29T10:54:10Z"},
+                    {"modelId": "claude-opus-5-5-high", "remainingFraction": 1.0, "resetTime": "2026-11-29T13:00:00Z"}
+                ]
+            })))
+        }))
+        .route("/v1internal:retrieveUserQuotaSummary", post(|| async {
+            (StatusCode::OK, axum::Json(json!({
+                "groups": [{
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.95},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}
+                    ]
+                }]
+            })))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let base = format!("http://{addr}");
+
+    let missing = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
+    assert!(missing.report.is_none());
+    assert!(missing.error.unwrap().contains("agy acp --login"));
+
+    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    crate::settings::atomic_write(&token_path, &serde_json::to_vec(&json!({
+        "token": {"access_token": "agy-access", "expiry": future}
+    })).unwrap()).await.unwrap();
+    let first = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
+    assert!(first.error.is_none(), "{:?}", first.error);
+    let report = first.report.unwrap();
+    assert_eq!(report.provider, "antigravity");
+    assert_eq!(report.plan.as_deref(), Some("Google AI Pro"));
+    assert!(!report.limit_reached);
+    assert_eq!(report.windows.len(), 3);
+    assert_eq!(report.windows[0].label, "Gemini · 5-hour");
+    assert_eq!(report.windows[0].remaining_percent, Some(72.5));
+    assert_eq!(report.windows[1].label, "Claude/GPT · 5-hour");
+    assert_eq!(report.windows[1].remaining_percent, Some(100.0));
+    assert_eq!(report.windows[2].label, "Claude/GPT · Weekly");
+    assert_eq!(report.windows[2].remaining_percent, Some(95.0));
+
+    let cached = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
+    assert!(cached.report.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "Fresh cache must not re-query");
+
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    crate::settings::atomic_write(&token_path, &serde_json::to_vec(&json!({
+        "token": {"access_token": "agy-access", "expiry": past}
+    })).unwrap()).await.unwrap();
+    let expired = reader.read_antigravity_endpoint(&http, Some(root.path()), true, &base).await;
+    assert!(expired.report.is_none());
+    assert!(expired.error.unwrap().contains("expired"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "Expired token must not call HTTP");
+    server.abort();
+}

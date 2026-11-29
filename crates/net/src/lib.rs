@@ -73,7 +73,12 @@ pub enum ClientCommand {
     GetModelCatalog,
     RefreshModelCatalog { provider: String },
     /// Read-only account quota; never a model prompt or a session operation.
-    GetCodexUsage { #[serde(default)] force: bool },
+    GetCodexUsage {
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     StartCodexLogin,
     GetCodexLogin { login_id: String },
     CancelCodexLogin { login_id: String },

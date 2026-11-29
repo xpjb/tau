@@ -15,18 +15,17 @@ impl RootWidget {
         if visible
             && self.tooltips.usage.region.width > 0.
             && (self.tooltips.usage.progress > 0. || self.tooltips.usage.pinned)
-        {
-            let quota = cx.model.codex_usage.content(cx.model.epoch.is_some());
-            if cx
+            && let Some(view) = cx
                 .model
                 .account
                 .selected
                 .as_ref()
                 .and_then(|id| cx.model.account.sessions.iter().find(|s| &s.id == id))
                 .and_then(|s| s.model.as_ref())
-                .is_some_and(|m| m.provider == "openai-codex")
-                && !self.tooltips.usage.content.text.ends_with(&quota.text)
-            {
+                .and_then(|m| cx.model.usage_for_provider(&m.provider))
+        {
+            let quota = view.content(cx.model.epoch.is_some());
+            if !self.tooltips.usage.content.text.ends_with(&quota.text) {
                 cx.ui.dirty = true;
             }
         }

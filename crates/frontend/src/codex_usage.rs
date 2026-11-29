@@ -8,22 +8,30 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 const RETRY: Duration = Duration::from_secs(30);
 const MAX_STALE: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Default)]
 pub struct UsageView {
+    pub provider: &'static str,
+    pub label: &'static str,
     pub report: Option<CodexUsage>,
     pub error: Option<String>,
     pub in_flight: Option<(String, Instant)>,
     pub attempted: Option<Instant>,
     pub received: Option<Instant>,
 }
+impl Default for UsageView {
+    fn default() -> Self { Self::new("openai-codex", "Codex") }
+}
 impl UsageView {
-    pub fn clear(&mut self) { *self=Self::default(); }
+    pub fn new(provider: &'static str, label: &'static str) -> Self {
+        Self { provider, label, report: None, error: None, in_flight: None, attempted: None, received: None }
+    }
+    pub fn antigravity() -> Self { Self::new("antigravity", "Antigravity") }
+    pub fn clear(&mut self) { self.report=None;self.error=None;self.in_flight=None;self.attempted=None;self.received=None; }
     pub fn offline(&mut self) { self.in_flight=None; }
     pub fn needs_refresh(&mut self) -> bool {
         if let Some((_,at))=&self.in_flight {
             if at.elapsed()<TIMEOUT {return false;}
             self.in_flight=None;
-            self.error=Some("Codex quota request timed out; retrying automatically.".into());
+            self.error=Some(format!("{} quota request timed out; retrying automatically.", self.label));
         }
         if self.attempted.is_some_and(|at|at.elapsed()<if self.error.is_some() {RETRY} else {FRESH}) {return false;}
         true
@@ -31,7 +39,7 @@ impl UsageView {
     pub fn complete(&mut self, id: &str, report: Option<CodexUsage>, error: Option<String>) -> bool {
         if self.in_flight.as_ref().is_none_or(|(expected,_)|expected!=id) {return false;}
         self.in_flight=None;
-        if let Some(report)=report.filter(|report|report.provider=="openai-codex") {
+        if let Some(report)=report.filter(|report|report.provider==self.provider) {
             self.received=Some(Instant::now().checked_sub(Duration::from_millis(report.age_ms)).unwrap_or_else(Instant::now));
             self.report=Some(report);
         } else {
@@ -42,7 +50,7 @@ impl UsageView {
     }
     pub fn content(&self, connected: bool) -> Content {
         let mut content = Content::default();
-        content.strong("Codex quota", INK);
+        content.strong(format!("{} quota", self.label), INK);
         let Some(report)=self.report.as_ref().filter(|_|self.received.is_some_and(|at|at.elapsed()<MAX_STALE)) else {
             content.line();
             if !connected { content.dim("Unavailable · offline"); }
@@ -64,7 +72,7 @@ impl UsageView {
                 content.line().dim("Resets in ").strong(reset, MUTED);
             }
         }
-        if report.limit_reached { content.line().strong("Codex limit reached", DANGER); }
+        if report.limit_reached { content.line().strong(format!("{} limit reached", self.label), DANGER); }
         if let Some(error)=&self.error { content.line().push(error, false, WARNING); }
         content
     }

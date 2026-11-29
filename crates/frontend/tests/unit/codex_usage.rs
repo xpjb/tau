@@ -48,4 +48,16 @@ fn quota_is_separate_from_context_and_reports_missing_stale_and_reset_windows() 
     view.in_flight=Some(("third".into(),Instant::now()));
     assert!(view.complete("third",None,Some("Codex quota unavailable (HTTP 401)".into())));
     assert_eq!(view.content(true).text,"Codex quota\nCodex quota unavailable (HTTP 401)");
+
+    let mut agy = UsageView::antigravity();
+    agy.in_flight = Some(("agy-1".into(), Instant::now()));
+    let agy_report = CodexUsage { provider: "antigravity".into(), plan: Some("Google AI Pro".into()),
+        fetched_at_ms: 1_800_000_000_000, age_ms: 0, limit_reached: false, windows: vec![
+            CodexUsageWindow { id: "gemini-5h".into(), label: "Gemini · 5-hour".into(), duration_seconds: Some(18000),
+                remaining_percent: Some(71.2), resets_at_ms: Some(1_800_007_200_000) }
+        ] };
+    assert!(agy.complete("agy-1", Some(agy_report), None));
+    assert_eq!(agy.content(true).text, "Antigravity quota · Google AI Pro\nGemini · 5-hour · 71.2% remaining\nResets in 2h 0m");
+    agy.clear();
+    assert_eq!(agy.provider, "antigravity");
 }

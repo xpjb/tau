@@ -222,12 +222,23 @@ impl AgentManager {
         self.broadcast_sessions().await;
         Ok(format!("Refreshed {provider} model catalog: {count} models"))
     }
-    pub async fn codex_usage(&self, force: bool) -> UsageResult {
-        let settings=self.inner.settings.get();
-        let Some(provider)=settings.providers.get("openai-codex").filter(|provider|provider.api==crate::settings::Api::Codex) else {
-            return UsageResult {report:None,error:Some("Codex account quota unavailable for this provider configuration".into())};
-        };
-        self.inner.usage.read(&self.inner.auth, &self.inner.http, provider.api_key_env.as_deref(), force).await
+    pub async fn account_usage(&self, provider: Option<&str>, force: bool) -> UsageResult {
+        match provider.unwrap_or("openai-codex") {
+            "openai-codex" => {
+                let settings=self.inner.settings.get();
+                let Some(provider)=settings.providers.get("openai-codex").filter(|provider|provider.api==crate::settings::Api::Codex) else {
+                    return UsageResult {report:None,error:Some("Codex account quota unavailable for this provider configuration".into())};
+                };
+                self.inner.usage.read(&self.inner.auth, &self.inner.http, provider.api_key_env.as_deref(), force).await
+            }
+            antigravity::PROVIDER => {
+                if self.inner.config.antigravity_bin.is_none() {
+                    return UsageResult {report:None,error:Some("Antigravity is not enabled on this daemon".into())};
+                }
+                self.inner.usage.read_antigravity(&self.inner.http, self.inner.config.antigravity_home.as_deref(), force).await
+            }
+            _ => UsageResult {report:None,error:Some("Account quota unavailable for this provider".into())},
+        }
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> { self.inner.events.subscribe() }
     #[cfg(test)]

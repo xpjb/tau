@@ -601,8 +601,8 @@ async fn dispatch(manager: &AgentManager, transfers: &tau_net::native::Server,
             manager.schedule_model_catalog();
             return Ok(Some(ServerMessage::ModelCatalog { catalog: manager.model_catalog() }));
         }
-        ClientCommand::GetCodexUsage { force } => {
-            let result = manager.codex_usage(force).await;
+        ClientCommand::GetCodexUsage { force, provider } => {
+            let result = manager.account_usage(provider.as_deref(), force).await;
             return Ok(Some(ServerMessage::CodexUsage { request_id, report: result.report, error: result.error }));
         }
         ClientCommand::RefreshModelCatalog { provider } => {

@@ -89,6 +89,7 @@ pub struct Controller {
     pub sync_error: Option<String>,
     sync_error_scope: Option<String>,
     pub codex_usage: UsageView,
+    pub antigravity_usage: UsageView,
     pub codex_login_result: Option<(String, std::result::Result<CodexLogin, String>)>,
     pub codex_login_required: Option<String>,
     remote: crate::replica::Cache,
@@ -154,7 +155,7 @@ impl Controller {
             transport_error: None,
             sync_error: None,
             sync_error_scope: None,
-            codex_usage: UsageView::default(), codex_login_result: None, codex_login_required: None,
+            codex_usage: UsageView::default(), antigravity_usage: UsageView::antigravity(), codex_login_result: None, codex_login_required: None,
             remote,
             block_plan: vec![],background_dirty:Default::default(),plan_dirty:std::cell::Cell::new(true),
             viewport:None,
@@ -196,6 +197,7 @@ impl Controller {
         self.requests.clear();
         self.project_deletions.clear();
         self.codex_usage.offline();
+        self.antigravity_usage.offline();
         self.network = Some(Network::start_cached(self.settings.clone(), self.wake.clone(),self.remote.clone(),self.store.root.clone()));
     }
     pub fn configure(&mut self, settings: Settings) -> Result<()> {
@@ -230,6 +232,7 @@ impl Controller {
         self.project_result = None;
         self.notice = None;
         self.codex_usage.clear();
+        self.antigravity_usage.clear();
         self.codex_login_result = None; self.codex_login_required = None;
         if let Some(id) = self.account.selected.clone() {
             self.ensure_chat(&id)?;
@@ -617,16 +620,39 @@ impl Controller {
         self.network.as_ref().unwrap().send(Command::Request {epoch,request:request.clone()})?;
         Ok(request.id)
     }
+    pub fn usage_for_provider(&self, provider: &str) -> Option<&UsageView> {
+        match provider {
+            "openai-codex" => Some(&self.codex_usage),
+            "antigravity" => Some(&self.antigravity_usage),
+            _ => None,
+        }
+    }
     /// A short-lived account read. Never enters the prompt outbox or transcript.
     pub fn refresh_codex_usage(&mut self) -> Result<bool> {
-        if self.epoch.is_none() || !self.account.selected.as_ref().and_then(|id|self.account.sessions.iter().find(|s|&s.id==id))
-            .and_then(|s|s.model.as_ref()).is_some_and(|model|model.provider=="openai-codex") {return Ok(false);}
-        if !self.codex_usage.needs_refresh() {return Ok(false);}
-        let now=std::time::Instant::now();
-        self.codex_usage.attempted=Some(now);
-        match self.request(ClientCommand::GetCodexUsage {force: false}) {
-            Ok(id) => {self.codex_usage.in_flight=Some((id,now));Ok(true)}
-            Err(_) => {self.codex_usage.error=Some("Codex quota request could not be sent; retrying automatically.".into());Ok(false)}
+        if self.epoch.is_none() { return Ok(false); }
+        let is_antigravity = match self.account.selected.as_ref().and_then(|id| self.account.sessions.iter().find(|s| &s.id == id))
+            .and_then(|s| s.model.as_ref()).map(|model| model.provider.as_str()) {
+            Some("openai-codex") => false,
+            Some("antigravity") => true,
+            _ => return Ok(false),
+        };
+        let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
+        if !view.needs_refresh() { return Ok(false); }
+        let now = std::time::Instant::now();
+        let label = view.label;
+        view.attempted = Some(now);
+        let wire_provider = is_antigravity.then(|| "antigravity".to_owned());
+        match self.request(ClientCommand::GetCodexUsage { force: false, provider: wire_provider }) {
+            Ok(id) => {
+                let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
+                view.in_flight = Some((id, now));
+                Ok(true)
+            }
+            Err(_) => {
+                let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
+                view.error = Some(format!("{label} quota request could not be sent; retrying automatically."));
+                Ok(false)
+            }
         }
     }
     pub fn report_error(&mut self, error: anyhow::Error) {
@@ -1144,7 +1170,8 @@ impl Controller {
             .send(Command::CancelDownload(key.into()))
     }
     fn not_sent(&mut self, id: &str, detail: &str, retryable: bool) -> Result<()> {
-        if self.codex_usage.complete(id,None,Some(format!("Codex quota request could not be sent: {detail}"))) {return Ok(());}
+        if self.codex_usage.complete(id,None,Some(format!("Codex quota request could not be sent: {detail}")))
+            || self.antigravity_usage.complete(id,None,Some(format!("Antigravity quota request could not be sent: {detail}"))) {return Ok(());}
         self.project_deletions.remove(id);
         let mut retrying = false;
         if self.receipt_inflight.as_ref().is_some_and(|(request,_,_,_)|request==id) {let (_,session,ids,_)=self.receipt_inflight.take().unwrap();self.receipt_queue.push_back((session,ids));}
@@ -1456,6 +1483,7 @@ impl Controller {
             net::Event::Disconnected(detail) | net::Event::Fatal(detail) => {
                 self.epoch = None;
                 self.codex_usage.offline();
+                self.antigravity_usage.offline();
                 self.connection = detail;
                 self.health.disconnected(fatal);
                 self.requests.clear();
@@ -1761,7 +1789,9 @@ impl Controller {
                 }
             }
             ServerMessage::CodexUsage {request_id,report,error} => {
-                self.codex_usage.complete(&request_id,report,error);
+                if !self.codex_usage.complete(&request_id, report.clone(), error.clone()) {
+                    self.antigravity_usage.complete(&request_id, report, error);
+                }
             }
             ServerMessage::Settings {
                 settings,
@@ -1798,7 +1828,8 @@ impl Controller {
                     self.codex_login_result = Some((request_id, Err(error.unwrap_or_else(|| "Codex sign-in unavailable".into()))));
                     return Ok(());
                 }
-                if self.codex_usage.complete(&request_id,None,Some(error.clone().unwrap_or_else(||"Codex quota unavailable".into()))) {return Ok(());}
+                if self.codex_usage.complete(&request_id,None,Some(error.clone().unwrap_or_else(||"Codex quota unavailable".into())))
+                    || self.antigravity_usage.complete(&request_id,None,Some(error.clone().unwrap_or_else(||"Antigravity quota unavailable".into()))) {return Ok(());}
                 if let Some(notice) = notice {
                     self.notice = Some(notice.into());
                 }

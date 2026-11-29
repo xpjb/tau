@@ -334,13 +334,15 @@ impl Widget for Composer {
             self.usage.line().dim("Last known value");
         }
         match summary.as_ref().and_then(|s| s.model.as_ref()).map(|m| m.provider.as_str()) {
-            Some("openai-codex") => {
-                self.usage.line().line();
-                self.usage.append(cx.model.codex_usage.content(connected));
-            }
-            Some(_) => {
-                self.usage.line().line().dim("Account quota unavailable for this provider");
-            }
+            Some(provider) => match cx.model.usage_for_provider(provider) {
+                Some(view) => {
+                    self.usage.line().line();
+                    self.usage.append(view.content(connected));
+                }
+                None => {
+                    self.usage.line().line().dim("Account quota unavailable for this provider");
+                }
+            },
             None => {
                 self.usage.line().line().dim("Account quota unavailable (model unknown)");
             }

@@ -113,10 +113,15 @@ async fn quota_refreshes_without_opening_a_tooltip_and_stops_when_hidden_or_non_
                     Message::Ping(payload) => { if socket.send(Message::Pong(payload)).await.is_err() { break; } }
                     Message::Text(value) => {
                         let request: ClientRequest = serde_json::from_str(&value).unwrap();
-                        if let ClientCommand::GetCodexUsage { force } = request.command {
+                        if let ClientCommand::GetCodexUsage { force, provider } = request.command {
                             assert!(!force, "Periodic reads respect the daemon's shared cache");
                             count.fetch_add(1,Ordering::SeqCst);
-                            let response = ServerMessage::CodexUsage { request_id: request.id, report: Some(report()), error: None };
+                            let mut payload = report();
+                            if let Some(p) = provider {
+                                payload.provider = p;
+                                payload.plan = Some("Google AI Pro".into());
+                            }
+                            let response = ServerMessage::CodexUsage { request_id: request.id, report: Some(payload), error: None };
                             if socket.send(Message::Text(serde_json::to_string(&response).unwrap().into())).await.is_err() { break; }
                         }
                     }
@@ -160,10 +165,18 @@ async fn quota_refreshes_without_opening_a_tooltip_and_stops_when_hidden_or_non_
     app.set_connection_visible(false); app.tick(0.);
     assert_eq!(app.controller.codex_usage.attempted,attempted);
     app.set_connection_visible(true);
+    app.controller.account.sessions.iter_mut().find(|s|s.id=="demo").unwrap().model.as_mut().unwrap().provider="antigravity".into();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline);
+        app.tick(0.); tokio::time::sleep(Duration::from_millis(10)).await;
+        if calls.load(Ordering::SeqCst) == 3 && app.controller.antigravity_usage.in_flight.is_none() { break; }
+    }
+    assert_eq!(app.controller.antigravity_usage.report.as_ref().and_then(|r| r.plan.as_deref()), Some("Google AI Pro"));
     app.controller.account.sessions.iter_mut().find(|s|s.id=="demo").unwrap().model.as_mut().unwrap().provider="anthropic".into();
     app.tick(0.);
     assert_eq!(app.controller.codex_usage.attempted,attempted);
-    assert_eq!(calls.load(Ordering::SeqCst),2);
+    assert_eq!(calls.load(Ordering::SeqCst),3);
     assert!(app.controller.selected().unwrap().local.pending.is_empty(),"Quota reads never send prompts");
     drop(app); server.abort();
 }
