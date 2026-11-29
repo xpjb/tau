@@ -376,7 +376,9 @@ impl App {
     }
     pub fn resize(&mut self, size: (u32, u32), scale: f32, origin: Vec2) {
         if self.ui.size != size || self.ui.scale != scale || self.ui.origin != origin {
-            self.cancel_pointer();
+            if self.ui.size.0 != size.0 || self.ui.scale != scale || !self.ui.mobile {
+                self.cancel_pointer();
+            }
             if self.root.workspace.attachments.show && (self.ui.mobile || size.0 as f32 / scale < 1000.) {
                 self.cancel_preedit();
                 self.ui.focus = None;

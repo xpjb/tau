@@ -1,35 +1,34 @@
 package app.tau.rust;
 
-import io.github.xpjb.chad.ChadActivity;
+import org.rustwindowing.winit.WinitActivity;
 import android.content.*;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
 import android.provider.MediaStore;
-import android.view.*;
 import android.webkit.MimeTypeMap;
 import java.io.*;
 import org.json.JSONObject;
 
-/** Tau-specific clipboard, document, haptic, URL and task bridges. Chad owns
- * the NativeActivity text input, UTF conversion, generation fences and insets. */
-public final class MainActivity extends ChadActivity {
-    private static native boolean nativeBack();
+/** Tau-specific clipboard, document, URL and download bridges. Chad's WinitActivity
+ * owns the UI Looper, Vulkan surface, IME viewport animation, Back, haptics and InputConnection. */
+public final class MainActivity extends WinitActivity {
+    private static native void nativeBindActivity(MainActivity activity);
+    private static native void nativeUnbindActivity();
     private static native void nativeResult(int kind, String first, String second);
 
-    @Override public void onCreate(Bundle state) {
+    @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(Color.rgb(9,13,18));
         getWindow().setNavigationBarColor(Color.rgb(9,13,18));
         getWindow().setNavigationBarContrastEnforced(false);
+        nativeBindActivity(this);
     }
-    public void selectionHaptic() { runOnUiThread(() ->
-        getWindow().getDecorView().performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)); }
-    public void background() { runOnUiThread(() -> moveTaskToBack(true)); }
-    public void back() { runOnUiThread(() -> {
-        if (!chadHideKeyboardIfVisible()) nativeBack();
-    }); }
+    @Override protected void onDestroy() {
+        nativeUnbindActivity();
+        super.onDestroy();
+    }
     public void copy(String text) { runOnUiThread(() -> ((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Tau",text))); }
     public void paste(long token) { runOnUiThread(() -> {
         ClipData data = ((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).getPrimaryClip();
@@ -125,12 +124,4 @@ public final class MainActivity extends ChadActivity {
         byte[] buffer = new byte[65536]; long total = 0; int n;
         while ((n = in.read(buffer)) != -1) { total += n; if (total > limit) throw new IOException("File exceeds 50 MB"); out.write(buffer,0,n); }
     }
-    @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) back();
-            return true;
-        }
-        return super.dispatchKeyEvent(event);
-    }
-    @Override @SuppressWarnings("deprecation") public void onBackPressed() { back(); }
 }

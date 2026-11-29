@@ -151,7 +151,8 @@ fn code_search_inline_session_survives_insets_but_not_detachment() {
     h.frame();
     let input = {
         let (state, _) = h.app.native_input().unwrap();
-        (state.id, state.generation, state.text.len())
+        let len = h.app.root.workspace.chat.code.view.as_ref().unwrap().search.as_ref().unwrap().editor.value.len();
+        (state.id, state.revision, len)
     };
     h.app.resize((360, 360), 1., Vec2::new(0., 0.));
     h.frame();

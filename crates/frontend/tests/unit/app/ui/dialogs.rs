@@ -90,7 +90,7 @@ fn native_editor_and_clipboard_callbacks_cannot_write_a_new_field_or_source() {
     h.click(center(h.dialog().fields()[0].control.rect.unwrap()));
     let token = {
         let (state, _) = h.app.native_input().unwrap();
-        (state.id, state.generation, state.text.len())
+        (state.id, state.revision, h.dialog().fields()[0].editor.value.len())
     };
     // IME insets and backgrounding cancel gestures, not the inline field binding.
     h.app.ui.window_focused = false; h.app.cancel_pointer(); h.app.resize((360, 740), 1., Vec2::new(0., 1.));
@@ -108,7 +108,7 @@ fn native_editor_and_clipboard_callbacks_cannot_write_a_new_field_or_source() {
     h.frame(); h.click(center(h.dialog().fields()[0].control.rect.unwrap()));
     let token = {
         let (state, _) = h.app.native_input().unwrap();
-        (state.id, state.generation, state.text.len())
+        (state.id, state.revision, h.dialog().fields()[0].editor.value.len())
     };
     let draft = h.app.controller.selected().unwrap().local.draft.clone();
     h.app.controller.identity = "replacement-account".into();
@@ -212,8 +212,10 @@ fn retained_forms_settle_idle_and_reuse_real_editor_geometry_on_desktop_and_phon
             let point = center(h.dialog().fields()[1].control.rect.unwrap());
             h.click(point);
             let (input, _) = h.app.native_input().unwrap();
-            assert_eq!(input.text, "Kept prompt");
-            assert!(input.field_rect.y + input.field_rect.height <= 250., "The actual editor stays above the IME");
+            assert_eq!(h.dialog().fields()[1].editor.value, "Kept prompt");
+            let rect = h.dialog().fields()[1].control.rect.unwrap();
+            assert!(rect.y + rect.height <= 250., "The actual editor stays above the IME");
+            assert!(input.caret_rect.y + input.caret_rect.height <= 250.);
             h.click(h.button("Save"));
             assert!(h.app.controller.notice.is_some(), "An explicit offline submission must show its error");
             h.frame();
@@ -255,7 +257,7 @@ fn native_composer_session_survives_blur_but_not_a_navigation_round_trip() {
     h.frame(); h.click(center(h.app.root.workspace.chat.composer.field.control.rect.unwrap()));
     let token = {
         let (state, _) = h.app.native_input().unwrap();
-        (state.id, state.generation, state.text.len())
+        (state.id, state.revision, h.app.root.workspace.chat.composer.field.editor.value.len())
     };
     h.app.cancel_pointer(); h.app.native_edit(snapshot(token, "Owned native draft"));
     assert_eq!(h.app.controller.selected().unwrap().local.draft, "Owned native draft");

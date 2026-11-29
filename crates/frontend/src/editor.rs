@@ -5,7 +5,7 @@ use sanscale::{Align, WordBoundaries, Caret, Draw, FontChainHandle, Layout, Moti
 use std::{borrow::Cow, ops::Range, time::Instant};
 use crate::scroll::ScrollMotion;
 use unicode_segmentation::UnicodeSegmentation;
-mod mobile;
+pub(crate) mod mobile;
 mod touch;
 
 #[derive(Clone)]

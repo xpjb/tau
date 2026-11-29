@@ -47,16 +47,17 @@ impl Harness {
     }
     fn input(&self) -> Option<Input> {
         let (state, request) = self.app.native_input()?;
+        let editor = self.app.native_editor()?;
+        let rect = self.app.root.editor_ref(Some(self.app.ui.native.as_ref()?.target))?.control.rect?;
         Some(Input {
             id: state.id,
-            generation: state.generation,
+            generation: state.revision,
             request,
-            text: state.text.into(),
-            document_len: self.app.native_editor()?.value.len(),
+            text: editor.value.clone(),
+            document_len: editor.value.len(),
             secret: state.options.secure,
             single_line: !state.options.multiline,
-            rect: [state.field_rect.x, state.field_rect.y,
-                state.field_rect.width, state.field_rect.height],
+            rect: [rect.x, rect.y, rect.width, rect.height],
         })
     }
     fn edit(&mut self, state: &Input, text: &str) {
