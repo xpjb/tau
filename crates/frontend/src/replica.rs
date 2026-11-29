@@ -156,7 +156,7 @@ impl Cache {
             std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o600))?;
         }
         db.busy_timeout(DB_BUSY_TIMEOUT)?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL")?;
         let version:u32=db.query_row("PRAGMA user_version",[],|r|r.get(0))?;
         ensure!(version<=2,"Replica cache requires a newer client");
         // Echo reuse was added without changing user_version. Older version-2

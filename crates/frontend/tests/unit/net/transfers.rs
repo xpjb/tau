@@ -76,7 +76,6 @@ async fn file_reconnect_does_not_retry_missing_or_corrupt_content() {
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
-#[ignore = "real-time network timer soak"]
 async fn download_rebinds_after_node_restart_but_never_crosses_a_source_lineage() {
     use std::sync::atomic::{AtomicBool,Ordering};
     use tau_net::native::{Backend,Client,Server};

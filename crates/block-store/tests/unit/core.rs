@@ -92,7 +92,7 @@ fn sealed_file_ranges_batch_storage_chunks_while_text_stays_fine_grained() {
 #[test]
 fn unchanged_reconnect_and_process_restart_need_zero_content_bytes() {
     let dir = tempfile::tempdir().unwrap(); let path = dir.path().join("source.sqlite3");
-    let mut source = Connection::open(&path).unwrap(); source.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL").unwrap(); initialize(&source).unwrap();
+    let mut source = Connection::open(&path).unwrap(); source.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL").unwrap(); initialize(&source).unwrap();
     let mut cache = db();
     save(&mut source,block("text",None,0,BlockKind::Text),&vec![b'x';40_001]);
     let page = feed(&source,&root()).unwrap(); apply(&mut cache,&root(),&page);

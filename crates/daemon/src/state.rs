@@ -59,7 +59,7 @@ impl StateStore {
             #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; file.set_permissions(std::fs::Permissions::from_mode(0o600))?; }
             let mut db = Connection::open(&location).context("Could not open Tau SQLite database")?;
             db.busy_timeout(std::time::Duration::from_secs(5))?;
-            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+            db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
             let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
             if version > 5 { bail!("Unsupported Tau database version {version}"); }
             let page_size:u64=db.query_row("PRAGMA page_size",[],|r|r.get(0))?;

@@ -522,7 +522,7 @@ async fn sqlite_transactions_roll_back_consumption_and_forks_while_history_pages
     }
     manager.inner.state.access(|db| {
         assert_eq!(db.pragma_query_value(None,"journal_mode",|row| row.get::<_,String>(0))?,"wal");
-        assert_eq!(db.pragma_query_value(None,"synchronous",|row| row.get::<_,u32>(0))?,2);
+        assert_eq!(db.pragma_query_value(None,"synchronous",|row| row.get::<_,u32>(0))?,1);
         db.execute_batch("CREATE TRIGGER reject_user BEFORE INSERT ON entries WHEN NEW.kind='message' BEGIN SELECT RAISE(ABORT,'fixture failed history insert'); END;")?; Ok(())
     }).await.unwrap();
     client.request(json!({"id":"resume-fails","type":"queue_control","sessionId":id,"generation":snapshot["generation"],"operation":{"type":"resume","runId":null}})).await;

@@ -235,7 +235,7 @@ impl Store {
         let root = root.canonicalize()?;
         let mut db = Connection::open(root.join("client.sqlite3"))?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(version <= 2, "Local state needs a newer Tau client");
         // Reopening current state must be a WAL read, not a schema write that

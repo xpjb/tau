@@ -413,7 +413,7 @@ use tokio::sync::watch;
 struct Store {db:Arc<Mutex<Connection>>,changes:watch::Sender<u64>}
 impl Store {
     fn open(path:&std::path::Path)->Arc<Self> {
-        let db=Connection::open(path).unwrap();db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL").unwrap();tau_block_store::initialize(&db).unwrap();
+        let db=Connection::open(path).unwrap();db.execute_batch("PRAGMA foreign_keys=ON;PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL").unwrap();tau_block_store::initialize(&db).unwrap();
         Arc::new(Self {db:Arc::new(Mutex::new(db)),changes:watch::channel(0).0})
     }
     fn lineage(&self)->String {cursor(&self.db.lock().unwrap()).unwrap().lineage}

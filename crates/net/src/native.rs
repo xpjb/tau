@@ -259,9 +259,8 @@ impl Server {
         if let Ok(node) = node.parse::<NodeId>() { self.grants.lock().unwrap().remove(&node); }
     }
     pub async fn shutdown(&self) {
-        self.endpoint.close().await;
-        let task = self.task.lock().unwrap().take();
-        if let Some(task) = task { let _ = task.await; }
+        if let Some(task) = self.task.lock().unwrap().take() { task.abort(); }
+        let _ = tokio::time::timeout(Duration::from_millis(50), self.endpoint.close()).await;
     }
 }
 impl Drop for Server {
@@ -524,7 +523,7 @@ impl Client {
     }
     pub async fn shutdown(&self) {
         if let Some(peer)=self.peer.lock().unwrap().take() {peer.retire();}
-        self.transport.endpoint.close().await;
+        let _ = tokio::time::timeout(Duration::from_millis(50), self.transport.endpoint.close()).await;
     }
 }
 impl Peer {
