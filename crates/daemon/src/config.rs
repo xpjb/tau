@@ -14,6 +14,7 @@ pub struct Config {
     pub codex_auth_source: Option<PathBuf>,
     pub antigravity_bin: Option<PathBuf>,
     pub antigravity_home: Option<PathBuf>,
+    pub antigravity_host_tools: bool,
     pub cwd: PathBuf,
     pub database_path: PathBuf,
     pub telemetry_path: PathBuf,
@@ -42,6 +43,12 @@ impl Config {
         let codex_auth_source = std::env::var_os("TAU_CODEX_AUTH_SOURCE").map(PathBuf::from);
         let antigravity_bin = std::env::var_os("TAU_ANTIGRAVITY_BIN").map(PathBuf::from);
         let antigravity_home = std::env::var_os("TAU_ANTIGRAVITY_HOME").map(PathBuf::from);
+        let antigravity_host_tools = match std::env::var("TAU_ANTIGRAVITY_HOST_TOOLS") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(value) if value == "0" => false,
+            Ok(value) if value == "1" => true,
+            _ => bail!("TAU_ANTIGRAVITY_HOST_TOOLS must be 0 or 1"),
+        };
         let cwd = std::env::var_os("TAU_CWD")
             .map(PathBuf::from)
             .unwrap_or_else(|| "/root".into());
@@ -81,6 +88,7 @@ impl Config {
             codex_auth_source,
             antigravity_bin,
             antigravity_home,
+            antigravity_host_tools,
             cwd,
             database_path,
             telemetry_path,

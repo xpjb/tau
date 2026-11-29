@@ -51,7 +51,8 @@ impl Client {
         ensure!(!cancel.is_cancelled(), "Antigravity run stopped");
         let bin = config.antigravity_bin.as_ref().context("Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon")?;
         let mut command = Command::new(bin);
-        command.args(["acp", "--sandbox", "--disable-telemetry"])
+        let tools = if config.antigravity_host_tools { "--dangerously-skip-permissions" } else { "--sandbox" };
+        command.args(["acp", tools, "--disable-telemetry"])
             .current_dir(&config.cwd).env_clear().env("HOME", home(config))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         // Do not pass Tau's provider keys or other service credentials to the agent.
@@ -180,15 +181,57 @@ impl Client {
                         turn.dirty = true;
                     } else if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
                         && let Some(call) = update["toolCallId"].as_str().filter(|call| !call.is_empty() && call.len() <= 240) {
-                        let index = if let Some(index) = turn.tools.get(call) { *index } else {
-                            ensure!(turn.blocks.len() < 512, "Antigravity sent too many reply blocks");
-                            let index = turn.blocks.len(); turn.tools.insert(call.to_owned(), index);
-                            turn.blocks.push(json!({"type":"externalTool","id":format!("{}:{call}", turn.stream),"name":"Antigravity","timestamp":now_ms(),"arguments":""}));
-                            index
+                        use std::collections::hash_map::Entry;
+                        let tool = match turn.tools.entry(call.to_owned()) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                ensure!(turn.blocks.len() < 512, "Antigravity sent too many reply blocks");
+                                let index = turn.blocks.len();
+                                turn.blocks.push(json!({"type":"externalTool","id":format!("{}:{call}", turn.stream),"name":"Antigravity","timestamp":now_ms(),"arguments":""}));
+                                entry.insert(Tool { index, output:None, shell:false })
+                            }
                         };
-                        let block = &mut turn.blocks[index];
+                        let block = &mut turn.blocks[tool.index];
                         if let Some(title) = update["title"].as_str() { block["arguments"] = json!(bounded(title, 512)); }
-                        if let Some(status) = update["status"].as_str().filter(|s| matches!(*s,"pending"|"in_progress"|"completed"|"failed")) { block["name"] = json!(format!("Antigravity · {}", status.replace('_', " "))); }
+                        let status = update["status"].as_str();
+                        if let Some(status) = status.filter(|s| matches!(*s,"pending"|"in_progress"|"completed"|"failed")) {
+                            block["name"] = json!(format!("Antigravity · {}", status.replace('_', " ")));
+                        }
+                        tool.shell |= update["name"] == "run_command" || update["kind"] == "execute";
+                        if tool.shell && matches!(status, Some("completed" | "failed")) {
+                            let raw = &update["rawOutput"];
+                            let exit_code = raw["exit_code"].as_i64();
+                            let text = raw["output"].as_str().or_else(|| raw["error"].as_str()).or_else(|| {
+                                update["content"].as_array()?.iter().find_map(|item| {
+                                    (item["type"] == "content" && item["content"]["type"] == "text").then(|| item["content"]["text"].as_str()).flatten()
+                                })
+                            });
+                            if text.is_some() || exit_code.is_some() {
+                                let id = block["id"].clone();
+                                let failed = status == Some("failed") || exit_code.is_some_and(|code| code != 0);
+                                let old_bytes = tool.output.and_then(|index| turn.blocks[index]["text"].as_str()).map_or(0, str::len);
+                                let remaining = TEXT_LIMIT - (turn.tool_bytes - old_bytes);
+                                let limit = remaining.min(turn.tool_output_limit);
+                                let mut text = text.map(std::borrow::Cow::Borrowed)
+                                    .unwrap_or_else(|| std::borrow::Cow::Owned(format!("Exit code: {}", exit_code.unwrap())));
+                                if text.len() > limit {
+                                    let marker = exit_code.map_or_else(|| "[Output truncated]\n".to_owned(), |code| format!("[Output truncated; exit code {code}]\n"));
+                                    let mut start = text.len() - limit.saturating_sub(marker.len());
+                                    while !text.is_char_boundary(start) { start += 1; }
+                                    text = if limit >= marker.len() { format!("{marker}{}", &text[start..]).into() } else { "".into() };
+                                }
+                                if !text.is_empty() {
+                                    if failed { turn.blocks[tool.index]["name"] = json!("Antigravity · failed"); }
+                                    let timestamp = tool.output.and_then(|index| turn.blocks[index]["timestamp"].as_u64()).unwrap_or_else(now_ms);
+                                    let output = json!({"type":"externalToolResult","toolCallId":id,"text":text,"isError":failed,"timestamp":timestamp});
+                                    turn.tool_bytes = turn.tool_bytes - old_bytes + text.len();
+                                    if let Some(index) = tool.output { turn.blocks[index] = output; } else {
+                                        ensure!(turn.blocks.len() < 512, "Antigravity sent too many reply blocks");
+                                        tool.output = Some(turn.blocks.len()); turn.blocks.push(output);
+                                    }
+                                }
+                            }
+                        }
                         turn.dirty = true;
                     } else if update["sessionUpdate"] == "usage_update" {
                         turn.tokens = update["used"].as_u64();
@@ -219,14 +262,18 @@ fn valid_session(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
 }
 
+struct Tool { index: usize, output: Option<usize>, shell: bool }
+
 struct Turn<'a> {
     id: &'a str,
     runtime: &'a Arc<SessionRuntime>,
     model: &'a SessionModel,
     stream: String,
     blocks: Vec<Value>,
-    tools: HashMap<String, usize>,
+    tools: HashMap<String, Tool>,
     bytes: usize,
+    tool_bytes: usize,
+    tool_output_limit: usize,
     dirty: bool,
     tokens: Option<u64>,
 }
@@ -242,7 +289,8 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
     settings: &Settings, selected: &SessionModel, thinking: &str, project: &str, start: Start, cancel: &CancellationToken) -> Result<()> {
     let config = &manager.inner.config;
     let mut turn = Turn {id, runtime, model:selected, stream:uuid::Uuid::new_v4().to_string(), blocks:Vec::new(),
-        tools:HashMap::new(), bytes:0, dirty:false, tokens:None};
+        tools:HashMap::new(), bytes:0, tool_bytes:0, tool_output_limit:settings.agent.max_tool_output_bytes,
+        dirty:false, tokens:None};
     let mut sent = false;
     let result: Result<(&str, Option<Value>)> = async {
         let system = settings.agent.model_system_prompts.get(&format!("{PROVIDER}/{}", selected.model_id)).map(String::as_str)

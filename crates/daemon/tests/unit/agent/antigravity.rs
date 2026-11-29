@@ -2,7 +2,7 @@ use super::{AgentManager, Client, Config, Settings, StateStore, Value, json, ser
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tau_net::SessionStatus;
 
-async fn fixture() -> (tempfile::TempDir, Config, AgentManager) {
+async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     let cwd = path.join("workspace");
@@ -15,7 +15,7 @@ async fn fixture() -> (tempfile::TempDir, Config, AgentManager) {
     let config = Config {
         bind: "127.0.0.1:0".parse().unwrap(), transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6: None,
         settings_path: path.join("settings.json"), import_pi_dir: None, codex_auth_source: None,
-        antigravity_bin: Some(bin), antigravity_home: Some(home), cwd,
+        antigravity_bin: Some(bin), antigravity_home: Some(home), antigravity_host_tools: host_tools, cwd,
         database_path: path.join("tau.sqlite3"), telemetry_path: path.join("crashes.jsonl"),
         attachment_root: path.join("outbox"), upload_root: path.join("uploads"),
     };
@@ -45,7 +45,7 @@ fn wire(cwd: &Path, method: &str) -> Vec<Value> {
 
 #[tokio::test]
 async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
-    let (_root, config, manager) = fixture().await;
+    let (_root, config, manager) = fixture(true).await;
     let (url, server) = serve(&manager).await;
     let mut client = Client::connect(&url).await;
     assert!(manager.model_catalog().models.iter().any(|model| model.value == "antigravity/default"));
@@ -72,7 +72,9 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     let events = page["events"].as_array().unwrap();
     assert!(events.iter().any(|e| e["phase"] == "saved" && e["text"] == "Streamed queued second with gemini-fixture — done"));
     assert!(events.iter().any(|e| e["kind"] == "thinking" && e["text"] == "Thinking π"));
-    assert!(events.iter().any(|e| e["kind"] == "tool" && e["toolName"] == "Antigravity · failed" && e["text"] == "Run fixture"));
+    let call = events.iter().find(|e| e["kind"] == "tool" && e["toolName"] == "Antigravity · completed" && e["text"] == "Run fixture").unwrap();
+    assert!(events.iter().any(|e| e["role"] == "tool" && e["toolCallId"] == call["toolCallId"]
+        && e["text"] == "Fixture shell output\nExit code: 0" && e["isError"] == false));
     let transcript = manager.inner.state.get(&id).await.unwrap().unwrap();
     assert!(!transcript.needs_turn, "external tool activity is not a new Tau tool request");
     assert_eq!(transcript.tokens, Some(24));
@@ -111,7 +113,7 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
 
 #[tokio::test]
 async fn login_and_unconfirmed_stop_pause_without_retrying_or_reusing_an_uncommitted_session() {
-    let (_root, config, manager) = fixture().await;
+    let (_root, config, manager) = fixture(false).await;
     let id = manager.create_session(None, "general").await.unwrap();
     let runtime = manager.runtime(&id).await.unwrap();
     let model = "antigravity/default".parse().unwrap();

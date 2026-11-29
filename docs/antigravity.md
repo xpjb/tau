@@ -4,8 +4,8 @@ Antigravity is an opt-in backend on the Tau daemon. It runs `agy acp` over
 stdio; the existing Tau clients do not need an update.
 
 1. Install [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli)
-   on the daemon host. Verify that `agy acp --help` lists `--sandbox` and
-   `--disable-telemetry`. The backend has been exercised with `agy` 1.5.15.
+   on the daemon host. Use a release with `agy acp`; the backend has been
+   exercised with `agy` 1.5.15 and 1.5.18.
 2. Sign in on that host with `/absolute/path/to/agy acp --login`. Use the
    daemon's OS user and `HOME`. To use a separate CLI profile, create a private
    directory owned by that user, pass it as `HOME` for sign-in, and set
@@ -18,13 +18,16 @@ stdio; the existing Tau clients do not need an update.
    To see exact models for the signed-in account, refresh the `antigravity`
    model catalog in Tau. A successful session open also updates the catalog.
 
-Antigravity runs its own tools in `TAU_CWD`. Tau requests the terminal sandbox,
-never grants an ACP permission request, and does not offer a permission dialog.
-Configure any unattended actions with scoped rules in the CLI profile. Use a
-trusted profile and workspace: CLI rules and sandbox availability determine what
-its tools can do under the daemon user. Do not put an untrusted executable at
-`TAU_ANTIGRAVITY_BIN` or share Tau's CLI profile with another client that can
-advance the same Antigravity conversations.
+Antigravity runs its own tools in `TAU_CWD`. By default Tau requests the
+terminal sandbox and declines interactive ACP permission requests. Set
+`TAU_ANTIGRAVITY_HOST_TOOLS=1` in the daemon environment to use host execution
+like Tau's native Bash tool: no terminal sandbox and no Antigravity approval
+prompts. This mode runs commands with the daemon user's permissions. Use it
+only on a daemon you trust to execute host commands. Both modes show bounded
+shell output under the tool card in existing clients.
+
+Use a trusted executable and profile. Do not share Tau's CLI profile with
+another client that can advance the same Antigravity conversations.
 
 Tau saves the transcript and reopens the CLI conversation after a completed turn,
 even across daemon restarts. Forks, interrupted turns, and missing CLI caches

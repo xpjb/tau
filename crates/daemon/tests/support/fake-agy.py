@@ -5,7 +5,9 @@ import sys
 import time
 import uuid
 
-assert sys.argv[1:] == ["acp", "--sandbox", "--disable-telemetry"]
+assert sys.argv[1] == "acp" and sys.argv[3:] == ["--disable-telemetry"]
+assert sys.argv[2] in ("--sandbox", "--dangerously-skip-permissions")
+host_tools = sys.argv[2] == "--dangerously-skip-permissions"
 
 
 def send(**frame):
@@ -36,8 +38,8 @@ def options():
     }
 
 
-def update(kind, **data):
-    send(method="session/update", params={"sessionId": session, "update": {"sessionUpdate": kind, **data}})
+def update(update_type, **data):
+    send(method="session/update", params={"sessionId": session, "update": {"sessionUpdate": update_type, **data}})
 
 
 for line in sys.stdin:
@@ -68,13 +70,26 @@ for line in sys.stdin:
         prompt_id = call
         text = params["prompt"][-1]["text"]
         update("agent_thought_chunk", content={"type": "text", "text": "Thinking π"})
-        update("tool_call", toolCallId="fixture", title="Run fixture", status="pending")
-        send(id="permission", method="session/request_permission", params={"sessionId": session, "options": [
-            {"optionId": "allow", "kind": "allow_always"}, {"optionId": "deny", "kind": "reject_once"},
-        ]})
+        update("tool_call", toolCallId="fixture", title="Run fixture", status="pending", kind="execute")
+        if not host_tools:
+            send(id="permission", method="session/request_permission", params={"sessionId": session, "options": [
+                {"optionId": "allow", "kind": "allow_always"}, {"optionId": "deny", "kind": "reject_once"},
+            ]})
     elif call == "permission":
-        assert request["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
-        update("tool_call_update", toolCallId="fixture", status="failed")
+        assert not host_tools and request["result"]["outcome"] == {"outcome": "selected", "optionId": "deny"}
+    elif method == "session/close":
+        assert params["sessionId"] == session
+        send(id=call, result={})
+    elif method == "session/cancel":
+        assert params["sessionId"] == session
+        # Deliberately do not reply. Tau still has to stop and settle the chat.
+    else:
+        raise AssertionError(request)
+    if (method == "session/prompt" and host_tools) or call == "permission":
+        if host_tools:
+            update("tool_call_update", toolCallId="fixture", status="completed", rawOutput={"exit_code": 0, "output": "Fixture shell output\nExit code: 0"})
+        else:
+            update("tool_call_update", toolCallId="fixture", status="failed")
         update("agent_message_chunk", content={"type": "text", "text": f"Streamed {text} with {model}"})
         if text == "hold first":
             deadline = time.monotonic() + 10
@@ -85,11 +100,3 @@ for line in sys.stdin:
             update("agent_message_chunk", content={"type": "text", "text": " — done"})
             update("usage_update", used=24, size=1000)
             send(id=prompt_id, result={"stopReason": "end_turn"})
-    elif method == "session/close":
-        assert params["sessionId"] == session
-        send(id=call, result={})
-    elif method == "session/cancel":
-        assert params["sessionId"] == session
-        # Deliberately do not reply. Tau still has to stop and settle the chat.
-    else:
-        raise AssertionError(request)

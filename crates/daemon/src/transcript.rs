@@ -176,6 +176,13 @@ impl EventProjection for Event {
                 self.tool_name = block.get("name").and_then(Value::as_str).map(str::to_owned);
                 EventKind::Tool
             }
+            Some("externalToolResult") => {
+                self.role = EventRole::Tool;
+                self.tool_call_id = block["toolCallId"].as_str().map(str::to_owned);
+                self.is_error = block["isError"].as_bool().unwrap_or(false);
+                self.text = block["text"].as_str().unwrap_or_default().to_owned();
+                EventKind::Text
+            }
             Some("image") => { self.text = block.get("mimeType").and_then(Value::as_str).unwrap_or_default().to_owned(); EventKind::Image }
             _ => EventKind::Hidden,
         };
