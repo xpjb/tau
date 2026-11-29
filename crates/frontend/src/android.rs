@@ -4,7 +4,7 @@ use crate::{
 };
 use chad::android::{Config, Ctx};
 use chad::{
-    MobileEvent, wgpu,
+    MobileEvent, PhysicalRect, TextInputOptions, wgpu,
     winit::{
         event::{ButtonSource, PointerKind, PointerSource, WindowEvent},
         keyboard::{Key, ModifiersState, NamedKey},
@@ -20,6 +20,7 @@ use jni::{
 };
 use sanscale::Vec2;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
     time::Instant,
@@ -73,20 +74,36 @@ struct Android {
     startup: Option<Instant>,
     import_scope: Option<(String, String)>,
     modifiers: ModifiersState,
+    touches: HashSet<u64>,
     input: Option<(u64, u64)>,
+    last_input_key: Option<(u64, u64, TextInputOptions)>,
+    last_caret: Option<PhysicalRect>,
     input_menu: bool,
 }
 impl Android {
     fn sync_input(&mut self, ctx: &mut Ctx) {
         let (next, result) = match self.app.native_input() {
-            Some((input, request)) => {
+            Some((mut input, request)) => {
                 let next = Some((input.id, request));
                 let show = self.input != next;
+                let key = (input.id, input.revision, input.options);
+                let caret_needed = show || self.input_menu || self.last_input_key != Some(key)
+                    || self.app.has_native_selection();
+                if !caret_needed && let Some(prev) = self.last_caret {
+                    input.caret_rect = prev;
+                } else {
+                    self.last_caret = Some(input.caret_rect);
+                    self.last_input_key = Some(key);
+                }
                 let result = ctx.set_text_input(input)
                     .and_then(|_| if show { ctx.show_keyboard() } else { Ok(()) });
                 (next, result)
             }
-            None if self.input.is_some() => (None, ctx.clear_text_input()),
+            None if self.input.is_some() => {
+                self.last_input_key = None;
+                self.last_caret = None;
+                (None, ctx.clear_text_input())
+            }
             None => (None, Ok(())),
         };
         match result {
@@ -245,7 +262,10 @@ impl chad::android::App for Android {
             startup: Some(startup),
             import_scope: None,
             modifiers: ModifiersState::empty(),
+            touches: HashSet::new(),
             input: None,
+            last_input_key: None,
+            last_caret: None,
             input_menu: false,
         };
         android.layout(ctx);
@@ -263,8 +283,10 @@ impl chad::android::App for Android {
                 let id = finger_id.into_raw() as u64;
                 let point = Vec2::new(position.x as f32, position.y as f32);
                 if state.is_pressed() {
+                    self.touches.insert(id);
                     self.app.press(id, point, true);
                 } else {
+                    self.touches.remove(&id);
                     self.app.release(id, point);
                 }
             }
@@ -277,12 +299,18 @@ impl chad::android::App for Android {
                 let point = Vec2::new(position.x as f32, position.y as f32);
                 self.app.motion(id, point);
             }
-            WindowEvent::PointerLeft { kind: PointerKind::Touch(_), .. } => {
-                self.app.cancel_pointer();
+            WindowEvent::PointerLeft { kind: PointerKind::Touch(finger_id), .. } => {
+                let id = finger_id.into_raw() as u64;
+                // Normal ACTION_UP emits PointerButton(Released) followed by PointerLeft.
+                // Only treat PointerLeft as a gesture cancel when the finger was still active (ACTION_CANCEL).
+                if self.touches.remove(&id) {
+                    self.app.cancel_pointer();
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.app.ui.window_focused = *focused;
                 if !focused {
+                    self.touches.clear();
                     self.app.cancel_pointer();
                     let result = self.app.save();
                     self.app.report(result);
@@ -346,6 +374,7 @@ impl chad::android::App for Android {
     }
     fn suspended(&mut self, _: &mut Ctx) {
         self.native_events();
+        self.touches.clear();
         self.app.set_connection_visible(false);
         self.app.cancel_pointer();
         let result = self.app.save();

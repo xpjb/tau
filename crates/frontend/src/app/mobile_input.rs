@@ -54,6 +54,10 @@ impl App {
         self.ui.dirty = true;
     }
     #[cfg(target_os = "android")]
+    pub fn has_native_selection(&self) -> bool {
+        self.native_editor().is_some_and(|editor| !editor.selected().is_empty())
+    }
+    #[cfg(target_os = "android")]
     pub fn text_input_request(
         &mut self,
         session_id: TextInputSessionId,
