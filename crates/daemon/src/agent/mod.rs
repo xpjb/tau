@@ -500,24 +500,18 @@ impl AgentManager {
         let enabled = self.inner.config.antigravity_bin.is_some();
         let mut models = settings.models.iter().filter(|m| enabled || m.provider != antigravity::PROVIDER)
             .map(|m| (format!("{}/{}",m.provider,m.id), Some(m.name.clone()))).collect::<BTreeMap<_,_>>();
-        let mut unresolved_providers = Vec::new();
         if enabled {
             models.insert(format!("{}/default", antigravity::PROVIDER), Some("Antigravity CLI default".into()));
             let catalog = self.inner.antigravity_catalog.read().unwrap_or_else(|error| error.into_inner());
             if let Some(available) = catalog.models.as_ref() { models.extend(available.iter().cloned()); }
-            else { unresolved_providers.push(antigravity::PROVIDER.into()); }
         }
         for provider in settings.providers.keys() {
-            let Some(available) = self.inner.catalog.available_models(&settings, provider) else {
-                unresolved_providers.push(provider.clone()); continue;
-            };
-            for (id, window) in available {
+            for (id, window) in self.inner.catalog.models(&settings, provider) {
                 models.insert(format!("{provider}/{id}"), Some(format!("{} token context", window)));
             }
         }
         tau_net::ModelCatalog {
-            revision, unresolved_providers,
-            default_model: Some(settings.agent.model.clone()),
+            revision,
             models: models.into_iter().take(20_000).map(|(value, description)| ModelSuggestion { value, description }).collect(),
         }
     }
@@ -529,17 +523,15 @@ impl AgentManager {
             "model" => {
                 let model: SessionModel = arguments.parse().map_err(anyhow::Error::msg)?;
                 anyhow::ensure!(model.provider != antigravity::PROVIDER || self.inner.config.antigravity_bin.is_some(), "Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon");
-                let mut settings = self.inner.settings.get(); settings.model(&model)?;
-                settings.agent.model = model.clone();
-                self.set_settings(settings.revision, settings).await?;
                 let settings = self.inner.settings.get();
+                settings.model(&model)?;
                 let level = settings.agent.model_thinking_levels.get(arguments).unwrap_or(&settings.agent.thinking_level).clone();
                 close_antigravity = content.agent.as_mut().and_then(|agent| agent.antigravity.take());
                 content.append(id,json!({"type":"model_change","provider":model.provider,"modelId":model.model_id,"thinkingLevel":level})).await?;
                 self.schedule_catalog(&model);
                 let usage = self.context_usage(&settings, &model, None, None);
                 self.set_runtime_state(id, runtime, SessionStatus::Idle, None, Some(usage));
-                format!("Model set to {arguments}. New chats will use it too.")
+                format!("Model set to {arguments}.")
             }
             "thinking" => {
                 if !crate::settings::LEVELS.contains(&arguments) { bail!("Usage: /thinking <off|minimal|low|medium|high|xhigh|max>"); }

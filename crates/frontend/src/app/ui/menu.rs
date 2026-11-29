@@ -124,7 +124,11 @@ impl Menu {
             }
             Choice::Noop => return Ok(()),
             Choice::MoveChat(session_id, project_id) => {
-                cx.model.request(ClientCommand::MoveSession { session_id, project_id })?;
+                if cx.model.is_draft(&session_id) {
+                    cx.model.move_draft(&session_id, project_id)?;
+                } else {
+                    cx.model.request(ClientCommand::MoveSession { session_id, project_id })?;
+                }
                 None
             }
             Choice::Clone(session_id) => {
@@ -416,6 +420,12 @@ impl Context<'_> {
             vec![
                 ("Copy draft to a new chat (not sent)".into(), Choice::CopyRecoveredDraft(id.clone())),
                 ("Forget this local recovery…".into(), Choice::ForgetRecovered(id.clone())),
+            ]
+        } else if self.model.is_draft(&id) {
+            vec![
+                ("Model…".into(), Choice::AgentSetting(id.clone(), "model".into())),
+                ("Move to topic  ›".into(), Choice::MoveMenu(id.clone())),
+                ("Discard draft…".into(), Choice::Delete(id.clone())),
             ]
         } else {
             vec![

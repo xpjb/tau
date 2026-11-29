@@ -45,7 +45,11 @@ impl OperationDialog {
         let id = Id::new();
         let (title, field, submit) = match &operation {
             Operation::Rename(session) => ("Rename chat".into(), Some(("Title", Editor::line(cx.model.account.sessions.iter().find(|s| &s.id == session).map(|s| s.title.clone()).unwrap_or_default()))), "Save"),
-            Operation::Delete(_) => ("Permanently delete this chat and its files?".into(), None, "Delete permanently"),
+            Operation::Delete(id) => if cx.model.is_draft(id) {
+                ("Discard this draft chat and its files?".into(), None, "Discard")
+            } else {
+                ("Permanently delete this chat and its files?".into(), None, "Delete permanently")
+            },
             Operation::Refresh => {
                 let provider = cx.model.daemon_settings.as_ref().map(|s| s.agent.model.provider.clone())
                     .or_else(|| cx.model.account.sessions.iter().find(|s| Some(&s.id) == cx.model.account.selected.as_ref()).and_then(|s| s.model.as_ref().map(|m| m.provider.clone())))
@@ -55,7 +59,7 @@ impl OperationDialog {
             Operation::Agent(session, command) => {
                 let chat = cx.model.account.sessions.iter().find(|s| &s.id == session);
                 let (label, value) = match command.as_str() {
-                    "model" => ("provider/model", cx.model.selected_model(session).map(|m| format!("{}/{}", m.provider, m.model_id)).unwrap_or_default()),
+                    "model" => ("provider/model", chat.and_then(|s| s.model.as_ref()).map(|m| format!("{}/{}", m.provider, m.model_id)).unwrap_or_default()),
                     "thinking" => ("off / minimal / low / medium / high / xhigh / max", chat.and_then(|s| s.thinking_level.clone()).unwrap_or_default()),
                     "fast" => ("on / off / status", String::new()),
                     _ => ("Optional compaction instructions", String::new()),
@@ -145,7 +149,11 @@ impl OperationDialog {
                 cx.model.request(ClientCommand::RenameSession { session_id: id.clone(), title: value })?;
             }
             Operation::Delete(id) => {
-                cx.model.request(ClientCommand::DeleteSession { session_id: id.clone() })?;
+                if cx.model.is_draft(id) {
+                    cx.model.delete_draft(id)?;
+                } else {
+                    cx.model.request(ClientCommand::DeleteSession { session_id: id.clone() })?;
+                }
             }
             Operation::Refresh => {
                 let provider = value.trim();
@@ -158,11 +166,11 @@ impl OperationDialog {
             }
             Operation::Agent(session, command) => {
                 cx.model.ensure_chat(session)?;
-                if command == "model" && cx.model.can_choose_model(session) {
+                if command == "model" && cx.model.quick_start(session) {
                     cx.model.choose_model(session, value.trim())?;
                 } else {
                     cx.model.control(ClientCommand::Prompt {
-                        session_id: session.clone(), text: format!("/{command} {value}"), model: None, create: None,
+                        session_id: session.clone(), text: format!("/{command} {value}"), create: None,
                     })?;
                 }
             }

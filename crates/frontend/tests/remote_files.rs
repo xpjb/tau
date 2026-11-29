@@ -38,8 +38,14 @@ async fn remote_files_stream_live_updates_search_parent_traversal_and_cancel_wit
         result=&mut daemon=>panic!("Fixture daemon stopped during startup: {result:?}"),
         _=until(&mut c,|c|c.epoch.is_some())=>{},
     }
-    c.new_chat().unwrap();until(&mut c,|c|c.selected().is_some_and(|chat|chat.feed.synchronized)).await;
-    let session=c.account.selected.clone().unwrap();c.draft("untouched comment draft".into()).unwrap();
+    let session = c.request(tau_net::ClientCommand::CreateSession {
+        project_id: tau_net::general_project_id(),
+        model: "openai-codex/gpt-6-astra".parse().unwrap(),
+    }).unwrap();
+    until(&mut c,|c|c.account.sessions.iter().any(|s|s.id==session)).await;
+    c.select(&session).unwrap();
+    until(&mut c,|c|c.selected().is_some_and(|chat|chat.feed.synchronized)).await;
+    c.draft("untouched comment draft".into()).unwrap();
     let update=query(&mut c,None,FileOperation::List {after:None}).await;
     assert!(matches!(&update.response,Ok(FileReply::Directory {path,entries,..}) if path==cwd.to_str().unwrap() && entries.iter().any(|e|e.name=="src" && e.directory)));
     let update=query(&mut c,Some(path.to_str().unwrap().into()),FileOperation::Open {revision:None}).await;

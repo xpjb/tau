@@ -110,7 +110,7 @@ async fn restored_execution_requires_review_and_review_does_not_run_or_replay() 
 #[tokio::test]
 async fn schema_four_migration_adopts_transitive_fork_owners_and_streaming_export_keeps_source_safe() {
     let root=tempfile::tempdir().unwrap();let path=root.path().join("source.sqlite3");let state=StateStore::load(path.clone()).await.unwrap();
-    let parent=state.create(Settings::default().agent.model,"medium".into(),None,"general".into()).await.unwrap();let (child,_)=state.branch(&parent,None).await.unwrap();let (grandchild,_)=state.branch(&child,None).await.unwrap();
+    let parent=state.create(Settings::default().agent.model,"medium".into(),"general".into()).await.unwrap();let (child,_)=state.branch(&parent,None).await.unwrap();let (grandchild,_)=state.branch(&child,None).await.unwrap();
     let spec=file_spec("legacy-file",&parent,b"old");
     state.access(move |db| {
         let tx=db.transaction()?;tau_block_store::begin_upload(&tx,&spec)?;tau_block_store::write_upload(&tx,&spec,0,b"old")?;

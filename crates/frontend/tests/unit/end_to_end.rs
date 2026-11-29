@@ -146,14 +146,15 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     until(&mut c, |c| c.epoch.is_some()).await;
     c.new_chat().unwrap();
     let session = c.account.selected.clone().unwrap();
-    assert_eq!(c.account.pending_create.as_ref().unwrap().id, session);
+    assert_eq!(c.account.draft_chat.as_deref(), Some(session.as_str()));
     assert!(!c.selected().unwrap().feed.synchronized, "The new chat must appear before a server round-trip");
+    c.choose_model(&session, "openai-codex/gpt-6-astra").unwrap();
     c.draft("hold".into()).unwrap();
     c.send_prompt().unwrap();
-    assert_eq!(c.selected().unwrap().local.pending[0].status, crate::store::Delivery::Sending, "The first send is not gated on the creation response");
+    assert_eq!(c.selected().unwrap().local.pending[0].status, crate::store::Delivery::Sending, "The first send is not gated on a standalone creation response");
     // A provider response is deliberately gated below. Confirmation, the user
     // entry, and release of the local pending send must not await that response.
-    until(&mut c, |c| c.account.pending_create.is_none()
+    until(&mut c, |c| c.account.draft_chat.is_none()
         && c.selected().is_some_and(|chat| chat.feed.synchronized)
         && c.account.sessions.iter().any(|s| s.id == session && s.model.is_some())).await;
     until(&mut c, |c| {
@@ -213,9 +214,8 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     .await;
     c.new_chat().unwrap();
     let other = c.account.selected.clone().unwrap();
-    assert_eq!(c.account.sessions[0].id, other, "new chats bump before acknowledgement");
-    until(&mut c, |c| c.account.pending_create.is_none()
-        && c.account.sessions.iter().any(|s| s.id == other && s.model.is_some())).await;
+    assert_eq!(c.account.sessions[0].id, other, "new chats bump locally");
+    assert_eq!(c.account.draft_chat.as_deref(), Some(other.as_str()), "no server create before first send");
     c.select(&session).unwrap();
     assert_eq!(c.account.sessions[0].id, other, "opening the running chat does not bump it");
     c.control(ClientCommand::Abort {
@@ -382,17 +382,17 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     })
     .await;
     c.new_chat().unwrap();
-    until(&mut c, |c| c.selected().is_some_and(|chat| chat.feed.synchronized)).await;
     let starter = c.account.selected.clone().unwrap();
     c.draft("Keep my draft".into()).unwrap();
     c.choose_model(&starter, "openai-codex/unlisted-exact-id").unwrap();
     c.send_prompt().unwrap();
     let waiting = c.chats[&starter].local.pending.iter().find(|p|p.text=="Keep my draft").unwrap();
     assert!(c.chats[&starter].local.pending.iter().all(|p| !p.text.starts_with("/model ")));
-    assert!(matches!(&waiting.request.command, ClientCommand::Prompt { model: Some(model), .. } if model.model_id == "unlisted-exact-id"));
+    assert!(matches!(&waiting.request.command, ClientCommand::Prompt { create: Some(create), .. } if create.model.model_id == "unlisted-exact-id"));
     assert_eq!(waiting.status,crate::store::Delivery::Sending);
     assert_eq!(waiting.text,"Keep my draft");
-    until(&mut c, |c| c.account.sessions.iter().any(|s| s.id == starter && s.model.as_ref().is_some_and(|m| m.model_id == "unlisted-exact-id"))).await;
+    until(&mut c, |c| c.account.draft_chat.is_none()
+        && c.account.sessions.iter().any(|s| s.id == starter && s.model.as_ref().is_some_and(|m| m.model_id == "unlisted-exact-id"))).await;
     let previous = tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
     assert_eq!(previous["model"],"gpt-6-astra");
     let payload = tokio::time::timeout(Duration::from_secs(5), received.recv()).await.unwrap().unwrap();
@@ -507,18 +507,22 @@ async fn projects_sync_between_real_clients_preserve_drafts_and_recover_selectio
     };
     let mut a = connect(a_root.path()); let mut b = connect(b_root.path());
     until(&mut a, |c| c.epoch.is_some()).await; until(&mut b, |c| c.epoch.is_some()).await;
-    a.new_chat().unwrap();
+    let model: SessionModel = "openai-codex/gpt-6-astra".parse().unwrap();
+    let general = a.request(ClientCommand::CreateSession { project_id: general_project_id(), model: model.clone() }).unwrap();
+    until(&mut a, |c| c.account.sessions.iter().any(|s| s.id == general)).await;
+    a.select(&general).unwrap();
     until(&mut a, |c| c.selected().is_some_and(|chat| chat.feed.synchronized) && c.account.sessions.len() == 1).await;
-    let general = a.account.selected.clone().unwrap();
     a.draft("Do not lose this unsent draft".into()).unwrap();
     let file = root.join("draft.txt"); std::fs::write(&file,"attachment").unwrap(); a.attach(&file,None).unwrap();
     let project = uuid::Uuid::new_v4().to_string();
     a.request(ClientCommand::CreateProject { project_id:project.clone(),name:"Build".into(),prompt:"Exact\n  project text\n".into() }).unwrap();
     until(&mut a, |c| c.account.selected_project == project && c.account.projects.iter().any(|p| p.id == project)).await;
     until(&mut b, |c| c.account.projects.iter().any(|p| p.id == project)).await;
-    a.new_chat().unwrap();
+    let work = a.request(ClientCommand::CreateSession { project_id: project.clone(), model }).unwrap();
+    until(&mut a, |c| c.account.sessions.iter().any(|s| s.id == work)).await;
+    a.select(&work).unwrap();
     until(&mut a, |c| c.selected().is_some_and(|chat| chat.feed.synchronized) && c.account.sessions.len() == 2).await;
-    let work = a.account.selected.clone().unwrap(); assert_ne!(general,work);
+    assert_ne!(general,work);
     assert_eq!(a.account.sessions.iter().find(|s| s.id == work).unwrap().project_id,project);
     a.request(ClientCommand::MoveSession { session_id:general.clone(),project_id:project.clone() }).unwrap();
     until(&mut a, |c| c.account.sessions.iter().filter(|s| s.project_id == project).count() == 2).await;

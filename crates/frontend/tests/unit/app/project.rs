@@ -164,10 +164,12 @@ fn new_chat_tiles_select_on_the_first_offline_frame_and_ignore_late_defaults() {
             if let ModelChoice::Select(_, slug) = choice { Some((rect, slug.clone())) } else { None }
         }).collect::<Vec<_>>();
         assert!(choices.len() >= 2, "The very first offline frame is interactive");
+        let chat_model = |h: &Harness, id: &str| h.app.controller.account.sessions.iter()
+            .find(|s| s.id == id).and_then(|s| s.model.clone());
         h.app.controller.draft("Keep this draft".into()).unwrap();
         for (rect, slug) in &choices[..2] {
             h.click(*rect);
-            assert_eq!(h.app.controller.selected_model(&id), Some(&slug.parse().unwrap()));
+            assert_eq!(chat_model(&h, &id), Some(slug.parse().unwrap()));
             assert_eq!(h.app.controller.selected().unwrap().local.draft, "Keep this draft");
             assert!(h.app.controller.selected().unwrap().local.pending.is_empty());
         }
@@ -178,17 +180,12 @@ fn new_chat_tiles_select_on_the_first_offline_frame_and_ignore_late_defaults() {
         h.frame();
         let before = h.ctx.read_rgba8().unwrap();
         let chosen: SessionModel = choices[1].1.parse().unwrap();
-        h.app.controller.install_sessions(vec![SessionSummary {
-            id: id.clone(), project_id: general_project_id(), title: "New chat".into(), starter: true,
-            status: SessionStatus::Sleeping, detail: None, context_usage: None,
-            model: Some("fixture/stale-default".parse().unwrap()), thinking_level: None,
-            parent_id: None, created_at_ms: 1, updated_at_ms: 1,
-        }]).unwrap();
+        h.app.controller.install_sessions(vec![]).unwrap();
         h.app.controller.message(ServerMessage::ModelCatalog { catalog: ModelCatalog {
-            revision: 9, default_model: Some("fixture/new-default".parse().unwrap()), models: vec![], unresolved_providers: vec![],
+            revision: 9, models: vec![],
         }}).unwrap();
         h.frame();
-        assert_eq!(h.app.controller.selected_model(&id), Some(&chosen));
+        assert_eq!(chat_model(&h, &id), Some(chosen));
         assert!(chooser(&h));
         let after = h.ctx.read_rgba8().unwrap();
         let crop = |pixels: &[u8], rect: Rect| {
@@ -205,12 +202,12 @@ fn new_chat_tiles_select_on_the_first_offline_frame_and_ignore_late_defaults() {
         h.frame();
         h.app.key("a", true, false); h.app.input("fixture/from-menu"); h.frame();
         h.click_dialog("Apply");
-        assert_eq!(h.app.controller.selected_model(&id), Some(&"fixture/from-menu".parse().unwrap()));
+        assert_eq!(chat_model(&h, &id), Some("fixture/from-menu".parse().unwrap()));
         h.app.controller.send_prompt().unwrap();
         h.frame();
         assert!(!chooser(&h), "The saved first prompt ends the chooser, without a server response");
         let pending = &h.app.controller.selected().unwrap().local.pending[0];
-        assert!(matches!(&pending.request.command, ClientCommand::Prompt { model: Some(m), .. } if m.model_id == "from-menu"));
+        assert!(matches!(&pending.request.command, ClientCommand::Prompt { create: Some(c), .. } if c.model.model_id == "from-menu"));
     }
 }
 

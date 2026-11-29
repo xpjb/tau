@@ -301,7 +301,7 @@ impl ChadApp for Desktop {
             self.seen_finished.clear();
         }
         let finished = self.app.controller.account.sessions.iter()
-            .filter(|s| !self.app.controller.is_creating(&s.id)
+            .filter(|s| !self.app.controller.is_draft(&s.id)
                 && s.status != SessionStatus::Running && self.app.controller.unread(s))
             .map(|s| (s.id.clone(), s.updated_at_ms))
             .collect::<HashMap<_, _>>();

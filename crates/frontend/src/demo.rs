@@ -7,7 +7,6 @@ pub(crate) fn sessions() -> Vec<SessionSummary> {
         id: "demo".into(),
         project_id: general_project_id(),
         title: "A native Tau frontend".into(),
-        starter: false,
         status: SessionStatus::Running,
         detail: None,
         context_usage: Some(ContextUsage {

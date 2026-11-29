@@ -56,10 +56,9 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert_eq!(refresh["ok"], true, "{refresh}");
     assert!(manager.model_catalog().models.iter().any(|model| model.value == "antigravity/gemini-fixture"));
     assert!(wire(&config.cwd, "session/prompt").is_empty(), "Catalog refresh must not run a prompt");
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"antigravity","modelId":"gemini-fixture"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
-    let response = client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"hold first",
-        "model":{"provider":"antigravity","modelId":"gemini-fixture"}})).await;
+    let response = client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"hold first"})).await;
     assert_eq!(response["ok"], true, "{response}");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -149,11 +148,11 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
 #[tokio::test]
 async fn login_and_unconfirmed_stop_pause_without_retrying_or_reusing_an_uncommitted_session() {
     let (_root, config, manager) = fixture(false).await;
-    let id = manager.create_session(None, "general").await.unwrap();
+    let model: tau_net::SessionModel = "antigravity/default".parse().unwrap();
+    let id = manager.create_session_with_model("general", &model, None).await.unwrap();
     let runtime = manager.runtime(&id).await.unwrap();
-    let model = "antigravity/default".parse().unwrap();
     std::fs::write(config.cwd.join("needs-login"), "").unwrap();
-    manager.prompt_with_model(&id, "wait for stop", "first", Some(&model)).await.unwrap();
+    manager.prompt(&id, "wait for stop", "first").await.unwrap();
     assert!(state(&manager, &id, SessionStatus::Error).await.unwrap().contains("agy acp --login"));
     assert!(wire(&config.cwd, "session/prompt").is_empty());
     assert!(manager.inner.state.queue(&id).await.unwrap().paused);

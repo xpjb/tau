@@ -55,8 +55,8 @@ pub struct SavedDownload {
 #[serde(default)]
 pub struct Account {
     #[serde(default)] pub source_lineage:Option<String>,
-    pub create_blocked:bool,
     pub last_model: Option<SessionModel>,
+    pub draft_chat: Option<String>,
     pub projects: Vec<Project>,
     pub selected_project: String,
     /// Per-topic resume target. Kept client-local; server membership is authoritative.
@@ -68,14 +68,13 @@ pub struct Account {
     pub recent_chats: Vec<String>,
     pub prefetch_at: BTreeMap<String, u64>,
     pub read_at: BTreeMap<String, u64>,
-    pub pending_create: Option<ClientRequest>,
     pub pending_controls:BTreeMap<String,PendingControl>,
     #[serde(default)] pub missing_chats:BTreeSet<String>,
 }
 impl Default for Account {
     fn default() -> Self {
-        Self { last_model:None,missing_chats:BTreeSet::new(),source_lineage:None,create_blocked:false,projects: vec![Project::general()], selected_project: general_project_id(),
-            last_chat_by_project: BTreeMap::new(), sessions: vec![], selected: None, recent_chats: vec![], prefetch_at: BTreeMap::new(), read_at: BTreeMap::new(), pending_create: None, pending_controls:BTreeMap::new() }
+        Self { last_model:None,draft_chat:None,missing_chats:BTreeSet::new(),source_lineage:None,projects: vec![Project::general()], selected_project: general_project_id(),
+            last_chat_by_project: BTreeMap::new(), sessions: vec![], selected: None, recent_chats: vec![], prefetch_at: BTreeMap::new(), read_at: BTreeMap::new(), pending_controls:BTreeMap::new() }
     }
 }
 pub(crate) const RECENT_CHAT_MS: u64 = 24 * 60 * 60 * 1000;
@@ -116,8 +115,6 @@ pub struct LocalFile {
 pub enum Delivery {
     WaitingForChat,
     WaitingForConnection,
-    /// Read-only migration of pre-23 outboxes. Never assigned to a new send.
-    WaitingForModel,
     Preparing,
     Sending,
     Accepted,
@@ -130,7 +127,6 @@ impl Delivery {
         match self {
             Self::WaitingForChat => "Waiting for chat creation",
             Self::WaitingForConnection => "Waiting for connection",
-            Self::WaitingForModel => "Waiting for model selection",
             Self::Preparing => "Preparing attachments",
             Self::Sending => "Sending",
             Self::Accepted => "Accepted",
@@ -168,7 +164,6 @@ pub struct LocalActivity {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LocalChat {
-    pub model_choice: Option<SessionModel>,
     pub activity: LocalActivity,
     pub draft: String,
     pub files: Vec<LocalFile>,
@@ -180,7 +175,6 @@ pub struct LocalChat {
 impl Default for LocalChat {
     fn default() -> Self {
         Self {
-            model_choice: None,
             activity: LocalActivity::default(),
             draft: String::new(),
             files: vec![],
@@ -328,21 +322,12 @@ impl Store {
         migration?;
         Ok(true)
     }
-    pub fn save_model_choice(&self, identity: &str, session: &str, chat: &LocalChat, account: &Account) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        self.save_chat(identity, session, chat)?;
-        self.put(identity, "account", account)?;
-        tx.commit()?;
-        Ok(())
-    }
     pub fn bind_source(&self,account:&str,lineage:&str)->Result<bool> {
         let tx=self.db.unchecked_transaction()?;
         let mut state:Account=self.get(account,"account")?;
         if state.source_lineage.as_deref()==Some(lineage) {return Ok(false);}
         let changed=state.source_lineage.is_some();state.source_lineage=Some(lineage.into());
         if changed {
-            tx.execute("DELETE FROM local WHERE account=?1 AND key='model-catalog'", [account])?;
-            state.create_blocked=true;
             for saved in state.pending_controls.values_mut() {saved.blocked=true;}
             let ids=self.db.prepare("SELECT substr(key,6) FROM local WHERE account=?1 AND key LIKE 'chat:%'")?.query_map([account],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
@@ -391,9 +376,6 @@ impl Store {
                     Delivery::Checking
                 } else { Delivery::Unconfirmed };
                 p.detail = Some("The app stopped before confirmation; checking the original receipt".into());
-            } else if p.status == Delivery::WaitingForModel {
-                p.status = Delivery::Rejected;
-                p.detail = Some("Model selection was not confirmed; check the current model, then restore this draft".into());
             }
         }
         Ok(chat)
@@ -473,57 +455,6 @@ impl Store {
             size,
             path,hash:Some(hash),
         })
-    }
-    /// Move an optimistic chat's local intent to the daemon-confirmed ID.
-    /// Copy attachment bytes before changing the SQLite record; a failure leaves
-    /// the original local record and files intact for recovery.
-    pub fn merge_chat(&self, account: &str, from: &str, into: &str,
-        source: &LocalChat, loaded_target: Option<&LocalChat>) -> Result<LocalChat> {
-        if self.resolve_chat(account,from)?==into {return self.load_chat(account,into);}
-        let mut source = source.clone();
-        // A live chat's Sending receipts must not be reclassified as uncertain
-        // merely because this local-only merge read them from disk.
-        let mut target = if let Some(chat) = loaded_target { chat.clone() } else { self.load_chat(account, into)? };
-        let files = self.root.join("files").join(hash(account)).join(hash(into));
-        let copy = |file: &mut LocalFile| -> Result<()> {
-            let dest = files.join(&file.id);
-            if dest != file.path {
-                std::fs::create_dir_all(&files)?;
-                let mut source=std::fs::File::open(&file.path)?;let mut temp=tempfile::NamedTempFile::new_in(&files)?;
-                let (size,hash)=copy_bytes(&mut source,temp.as_file_mut(),MAX_UPLOAD_BYTES as u64+1)?;
-                ensure!(size==file.size && file.hash.as_ref().is_none_or(|expected|expected==&hash),"Local attachment failed integrity verification");
-                temp.as_file().sync_all()?;temp.persist(&dest)?;
-                #[cfg(unix)] {std::fs::File::open(&files)?.sync_all()?;std::fs::File::open(files.parent().unwrap())?.sync_all()?;}
-                file.hash=Some(hash);
-                file.path = dest;
-            }
-            Ok(())
-        };
-        for file in &mut source.files { copy(file)?; }
-        for pending in &mut source.pending {
-            for file in &mut pending.files { copy(file)?; }
-            if let ClientCommand::Prompt { session_id, .. } = &mut pending.request.command { *session_id = into.into(); }
-        }
-        if !source.draft.is_empty() || !source.files.is_empty() {
-            if target.draft.is_empty() && target.files.is_empty() {target.draft=source.draft;target.files=source.files;}
-            else if target.draft!=source.draft || target.files.iter().map(|f|&f.id).collect::<Vec<_>>()!=source.files.iter().map(|f|&f.id).collect::<Vec<_>>() {
-                // A draft and its attachments are one authored bundle. Do not
-                // silently attach the provisional files to a different draft.
-                target.pending.push(Pending {request:ClientRequest {id:uuid::Uuid::new_v4().to_string(),command:ClientCommand::Prompt {session_id:into.into(),text:source.draft.clone(), model: None, create: None }},started_at_ms:None,text:source.draft,files:source.files,status:Delivery::Rejected,detail:Some("Another local draft was present; restore this draft and its attachments explicitly".into())});
-            }
-        }
-        target.model_choice = source.model_choice.or(target.model_choice);
-        target.activity = target.activity.max(source.activity);
-        let pending_ids: HashSet<_> = target.pending.iter().map(|p| p.request.id.clone()).collect();
-        target.pending.extend(source.pending.into_iter().filter(|p| !pending_ids.contains(&p.request.id)));
-        let tx=self.db.unchecked_transaction()?;
-        self.save_chat(account,into,&target)?;
-        tx.execute("DELETE FROM local WHERE account=?1 AND key=?2",params![account,format!("chat:{from}")])?;
-        tx.execute("INSERT INTO chat_aliases VALUES(?1,?2,?3)",params![account,from,into])?;
-        tx.commit()?;
-        let old = self.root.join("files").join(hash(account)).join(hash(from));
-        if old.exists() { let _ = std::fs::remove_dir_all(old); }
-        Ok(target)
     }
     pub fn delete_chat(&self, account: &str, session: &str) -> Result<()> {
         self.db.execute(

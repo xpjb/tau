@@ -57,7 +57,7 @@ async fn sigkill_after_ack_recovers_wal_queue_receipts_and_unfinished_turn_witho
     std::fs::write(&auth,json!({"openai-codex":{"type":"api_key","key":"crash-fixture-key"}}).to_string()).unwrap();
     std::fs::set_permissions(auth,std::fs::Permissions::from_mode(0o600)).unwrap();
     let (mut daemon,mut client) = boot(root.path()).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
     assert_eq!(client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"First task"})).await["ok"],true);
     tokio::time::timeout(Duration::from_secs(10),requests.recv()).await.unwrap().unwrap();

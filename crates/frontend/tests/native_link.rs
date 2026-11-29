@@ -56,9 +56,10 @@ async fn native_loss_delay_bandwidth_upload_cancel_resume_and_two_client_control
     let connect=|root:&std::path::Path,address:SocketAddr| {let store=Store::open(root.into()).unwrap();store.put("","settings",&Settings {server_url:format!("http://{address}"),}).unwrap();Controller::new(store,Arc::new(||{})).unwrap()};
     let mut a=connect(ar.path(),pa.address);let mut b=connect(br.path(),pb.address);
     until(&mut a,&mut b,|a,b|a.epoch.is_some()&&b.epoch.is_some()).await;
-    a.new_chat().unwrap();until(&mut a,&mut b,|a,_|a.selected().is_some_and(|c|c.feed.synchronized)).await;
-    let session=a.account.selected.clone().unwrap();until(&mut a,&mut b,|_,b|b.account.sessions.iter().any(|s|s.id==session)).await;b.select(&session).unwrap();
+    a.new_chat().unwrap();
+    let session=a.account.selected.clone().unwrap();
     let attachment=ar.path().join("input.bin");std::fs::write(&attachment,&bytes[..256*1024]).unwrap();a.attach(&attachment,None).unwrap();a.draft("Inspect this owned upload and send both fixture files".into()).unwrap();a.send_prompt().unwrap();
+    until(&mut a,&mut b,|_,b|b.account.sessions.iter().any(|s|s.id==session)).await;b.select(&session).unwrap();
     until(&mut a,&mut b,|a,b|[a,b].iter().all(|c|c.selected().is_some_and(|chat|chat.feed.events.values().any(|e|e.text==code)))).await;
     {
         let chat=a.chats.get_mut(&session).unwrap();

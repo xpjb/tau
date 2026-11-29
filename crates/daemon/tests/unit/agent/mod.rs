@@ -81,40 +81,31 @@ use native_client::Client;
 async fn client_named_create_is_immediate_and_idempotent_after_a_lost_ack() {
     let model = ModelServer::start(vec![]).await;
     let (_root, manager, _, server) = fixture(&model, Api::Codex).await;
+    let default_model = manager.inner.settings.get().agent.model.clone();
+    let create = |project: &str| tau_net::ChatCreation { project_id: project.into(), model: default_model.clone() };
     let first = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(None,"general",Some(&first)).await.unwrap(),first);
-    // New client-named chats never alias an existing empty tile.
+    assert_eq!(manager.create_session_operation(&first, &create("general")).await.unwrap(), first);
     let candidate = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(None,"general",Some(&candidate)).await.unwrap(),candidate);
-    manager.rename_session(&first,"Old chat is no longer a starter").await.unwrap();
-    assert_eq!(manager.create_session_requested(None,"general",Some(&candidate)).await.unwrap(),candidate,
-        "A lost create acknowledgement must still resolve to its original chat after that starter becomes active");
-    let second = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(Some(&first),"general",Some(&second)).await.unwrap(),second);
-    manager.rename_session(&second,"Authored chat").await.unwrap();
+    assert_eq!(manager.create_session_operation(&candidate, &create("general")).await.unwrap(), candidate);
+    manager.rename_session(&candidate, "Authored chat").await.unwrap();
     let count = manager.inner.state.list().await.unwrap().len();
-    assert_eq!(manager.create_session_requested(Some(&first),"general",Some(&second)).await.unwrap(),second);
+    assert_eq!(manager.create_session_operation(&candidate, &create("general")).await.unwrap(), candidate);
     let sessions = manager.inner.state.list().await.unwrap();
-    assert_eq!(sessions.len(),count,"Retry cannot create or retire a second chat");
-    assert_eq!(sessions.iter().find(|(id,_)| id == &second).unwrap().1.title,"Authored chat");
-    // Integration with topics: keep identities and the captured prompt scoped to
-    // the requested topic, including aliases of a reused starter after an edit.
+    assert_eq!(sessions.len(), count, "Retry cannot create a second chat");
+    assert_eq!(sessions.iter().find(|(id, _)| id == &candidate).unwrap().1.title, "Authored chat");
     let topic = uuid::Uuid::new_v4().to_string();
     manager.create_project(topic.clone(), "Work".into(), "Original topic prompt".into()).await.unwrap();
     let work = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(None,&topic,Some(&work)).await.unwrap(),work);
-    let alias = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(None,&topic,Some(&alias)).await.unwrap(),alias);
-    manager.update_project(topic.clone(),0,"Work".into(),"Changed topic prompt".into()).await.unwrap();
-    assert_eq!(manager.create_session_requested(None,&topic,Some(&alias)).await.unwrap(),alias);
-    assert!(manager.create_session_requested(None,"general",Some(&alias)).await.is_err(), "A create ID cannot be reused in another topic");
-    assert!(manager.create_session_requested(Some(&first),&topic,Some(&work)).await.is_err(), "A create ID cannot change its keep-chat intent");
+    assert_eq!(manager.create_session_operation(&work, &create(&topic)).await.unwrap(), work);
+    manager.update_project(topic.clone(), 0, "Work".into(), "Changed topic prompt".into()).await.unwrap();
+    assert_eq!(manager.create_session_operation(&work, &create(&topic)).await.unwrap(), work);
+    assert!(manager.create_session_operation(&work, &create("general")).await.is_err(), "A create ID cannot be reused in another topic");
     let stored = manager.inner.state.get(&work).await.unwrap().unwrap();
-    assert_eq!(stored.project_id,topic);
-    assert_eq!(stored.project_prompt,"Original topic prompt");
+    assert_eq!(stored.project_id, topic);
+    assert_eq!(stored.project_prompt, "Original topic prompt");
     let fresh = uuid::Uuid::new_v4().to_string();
-    assert_eq!(manager.create_session_requested(None,&topic,Some(&fresh)).await.unwrap(),fresh);
-    assert_eq!(manager.inner.state.get(&fresh).await.unwrap().unwrap().project_prompt,"Changed topic prompt");
+    assert_eq!(manager.create_session_operation(&fresh, &create(&topic)).await.unwrap(), fresh);
+    assert_eq!(manager.inner.state.get(&fresh).await.unwrap().unwrap().project_prompt, "Changed topic prompt");
     manager.shutdown().await; server.abort();
 }
 
@@ -152,14 +143,12 @@ async fn websocket_acceptance_tools_queue_restart_and_settings_are_one_native_pa
     tokio::fs::OpenOptions::new().write(true).open(root.path().join("large.png")).await.unwrap().set_len(crate::transcript::IMAGE_LIMIT + 1).await.unwrap();
     tokio::fs::File::create(root.path().join("too-large.bin")).await.unwrap().set_len(crate::transcript::FILE_LIMIT + 1).await.unwrap();
     let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
-    assert_eq!(client.request(json!({"id":"create2","type":"create_session"})).await["sessionId"], id);
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
     manager.inner.state.access(|db| { db.execute_batch("CREATE TRIGGER reject_queue BEFORE INSERT ON queue BEGIN SELECT RAISE(ABORT,'fixture disk failure'); END;")?; Ok(()) }).await.unwrap();
     assert_eq!(client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"Make an artifact"})).await["ok"], false, "Failed transaction must not acknowledge or run a prompt");
     assert!(client.open(&id).await["queue"]["requests"].as_array().unwrap().is_empty());
     assert!(manager.inner.state.receipt(&id,"first").await.unwrap().is_none());
-    assert!(manager.inner.state.get(&id).await.unwrap().unwrap().starter, "Receipt, queue and retention must roll back together");
     manager.inner.state.access(|db| { db.execute_batch("DROP TRIGGER reject_queue")?; Ok(()) }).await.unwrap();
     let response = tokio::time::timeout(Duration::from_millis(700), client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"Make an artifact"}))).await.unwrap();
     assert_eq!(response["ok"], true); assert_eq!(response["uncertain"], false);
@@ -293,7 +282,7 @@ async fn codex_replays_encrypted_reasoning_and_native_compaction_without_exposin
     let mut settings = manager.inner.settings.get(); settings.providers.get_mut("openai-codex").unwrap().web_search = true;
     manager.set_settings(settings.revision,settings).await.unwrap();
     let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
     let mut thinking_started = Value::Null;
     for (request, text) in [("one","First task"),("two","Second task")] {
@@ -366,7 +355,7 @@ async fn incomplete_stream_never_executes_tools_abort_kills_shell_group_and_retr
     let mut settings = manager.inner.settings.get(); settings.agent.retry.enabled = false;
     manager.set_settings(settings.revision,settings).await.unwrap();
     let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
     client.request(json!({"id":"bad-stream","type":"prompt","sessionId":id,"text":"First attempt"})).await;
     model.request().await;
@@ -488,7 +477,7 @@ async fn native_images_are_delivered_reopened_and_replayed_as_references_without
         codex("Edited images",vec![generated("img_second"),generated("img_third"),edit]), codex("Finished",vec![]), codex("Missing reference acknowledged",vec![])]).await;
     let (root, manager, url, server) = fixture(&model, Api::Codex).await;
     let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&id).await;
     assert_eq!(client.request(json!({"id":"generate","type":"prompt","sessionId":id,"text":"Generate an image"})).await["ok"], true);
     let request = model.request().await;
@@ -573,7 +562,7 @@ async fn failed_native_images_never_publish_bytes_or_retry_a_started_generation(
     let (root, manager, url, server) = fixture(&model,Api::Codex).await;
     let mut client = Client::connect(&url).await;
     for index in 0..count {
-        let id = client.request(json!({"id":format!("create-{index}"),"type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":format!("create-{index}"),"type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         client.open(&id).await;
         client.request(json!({"id":format!("bad-{index}"),"type":"prompt","sessionId":id,"text":"Generate an image"})).await;
         model.request().await;
@@ -595,7 +584,7 @@ async fn sqlite_transactions_roll_back_consumption_and_forks_while_history_pages
     let mut model = ModelServer::start(vec![completion("Recovered transaction",vec![])]).await;
     let (_root, manager, url, server) = fixture(&model,Api::ChatCompletions).await;
     let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     let snapshot = client.open(&id).await;
     assert_eq!(client.request(json!({"id":"pause","type":"queue_control","sessionId":id,"generation":snapshot["generation"],"operation":{"type":"pause","runId":null,"boundary":"turn"}})).await["ok"],true);
     for request in ["one","two"] {
@@ -683,7 +672,7 @@ async fn cross_provider_image_tool_uses_codex_without_changing_the_chat_model_or
     manager.set_settings(settings.revision,settings).await.unwrap();
     crate::settings::atomic_write(&root.path().join("auth.json"),json!({"openrouter":{"type":"api_key","key":"local-only"},"openai-codex":{"type":"oauth","access":"fixture-access","refresh":"unused","accountId":"fixture-account","expires":u64::MAX}}).to_string().as_bytes()).await.unwrap();
     let mut client=Client::connect(&url).await;
-    let id=client.request(json!({"id":"new","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned(); client.open(&id).await;
+    let id=client.request(json!({"id":"new","type":"create_session","model":{"provider":"openrouter","modelId":"fixture-chat"}})).await["sessionId"].as_str().unwrap().to_owned(); client.open(&id).await;
     assert_eq!(client.request(json!({"id":"draw","type":"prompt","sessionId":id,"text":"Draw a square"})).await["ok"],true);
     let main=chat.request().await;
     assert!(main["tools"].as_array().unwrap().iter().any(|tool|tool["function"]["name"] == "generate_image"));
@@ -772,7 +761,7 @@ async fn model_prompt_overrides_and_unlisted_ids_reach_both_providers_and_surviv
         settings.agent.load_agents_files = true;
         settings.agent.compaction.reserve_tokens = 100_000_000;
         assert_eq!(client.request(json!({"id":"settings","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"],true);
-        let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         client.open(&id).await;
         for (index, (model_id, prefix)) in [("gpt-6-astra",""), ("gpt-6-sol","  Model exact\n"), ("unlisted/exact-id","Default exact\n")].into_iter().enumerate() {
             assert_eq!(client.request(json!({"id":format!("select-{index}"),"type":"prompt","sessionId":id,"text":format!("/model openai-codex/{model_id}")})).await["ok"],true);
@@ -823,7 +812,7 @@ async fn model_prompt_overrides_and_unlisted_ids_reach_both_providers_and_surviv
         let request = model.request().await;
         let prompt = if api == Api::Codex { &request["instructions"] } else { &request["messages"][0]["content"] };
         assert!(prompt.as_str().unwrap().starts_with("\n\nAGENTS.md instructions"),"Compaction uses the same selected-model prompt");
-        let failed = client.request(json!({"id":"create-missing","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let failed = client.request(json!({"id":"create-missing","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         client.open(&failed).await;
         assert_eq!(client.request(json!({"id":"select-missing","type":"prompt","sessionId":failed,"text":"/model openai-codex/fixture-missing"})).await["ok"],true);
         client.request(json!({"id":"missing-turn","type":"prompt","sessionId":failed,"text":"Try the exact ID"})).await;
@@ -854,7 +843,7 @@ async fn provider_catalog_outweighs_configured_limits_and_uses_exact_authenticat
         settings.providers.get_mut("openai-codex").unwrap().base_url = format!("{}/{path}",model.url);
         manager.set_settings(settings.revision, settings).await.unwrap();
         let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         let call = model.catalog_request().await;
         assert_eq!(call["path"], format!("/{path}/models"));
         assert_eq!(call["authorization"], if api == Api::Codex { "Bearer fixture-access" } else { "Bearer fixture-key" });
@@ -903,16 +892,15 @@ async fn missing_catalog_stays_nonmodal_manual_refresh_persists_and_old_file_sur
         let (root, manager, url, server) = fixture(&model, api).await;
         let mut alerts = manager.subscribe();
         let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         assert_eq!(model.catalog_request().await["path"],"/models");
-        let snapshot = tokio::time::timeout(Duration::from_secs(10), async {
+        let _snapshot = tokio::time::timeout(Duration::from_secs(10), async {
             loop { match alerts.recv().await.unwrap() {
                 tau_net::ServerMessage::Notice { message, .. } => panic!("Optional metadata must not interrupt selection: {message}"),
                 tau_net::ServerMessage::ModelCatalog { catalog } => break catalog,
                 _ => {},
             } }
         }).await.unwrap();
-        assert!(snapshot.unresolved_providers.iter().any(|p| p == "openai-codex"));
         assert!(!root.path().join("model-catalog.json").exists());
         client.open(&id).await;
         assert_eq!(client.request(json!({"id":"select","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-sol"})).await["ok"],true);
@@ -1013,14 +1001,13 @@ async fn project_prompt_snapshots_reach_both_providers_and_moves_replace_them() 
         let mut client = Client::connect(&url).await;
         let project = uuid::Uuid::new_v4().to_string();
         assert_eq!(client.request(json!({"id":"project","type":"create_project","projectId":project,"name":"Research","prompt":"  Project v1\n"})).await["ok"],true);
-        let id = client.request(json!({"id":"chat","type":"create_session","projectId":project})).await["sessionId"].as_str().unwrap().to_owned();
-        let general = client.request(json!({"id":"general","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
-        assert_ne!(general,id,"Each project has its own starter");
-        assert_eq!(client.request(json!({"id":"same","type":"create_session","projectId":project})).await["sessionId"],id);
+        let id = client.request(json!({"id":"chat","type":"create_session","projectId":project,"model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+        let general = client.request(json!({"id":"general","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+        assert_ne!(general,id);
         assert_eq!(client.request(json!({"id":"edit","type":"update_project","projectId":project,"revision":0,"name":"Research renamed","prompt":"Project v2"})).await["ok"],true);
         assert_eq!(client.request(json!({"id":"stale","type":"update_project","projectId":project,"revision":0,"name":"Lost edit","prompt":"WRONG"})).await["ok"],false);
-        let fresh = client.request(json!({"id":"fresh","type":"create_session","projectId":project})).await["sessionId"].as_str().unwrap().to_owned();
-        assert_ne!(id,fresh,"Never rewrite an existing starter's captured instructions");
+        let fresh = client.request(json!({"id":"fresh","type":"create_session","projectId":project,"model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+        assert_ne!(id,fresh);
         assert_eq!(manager.inner.state.get(&fresh).await.unwrap().unwrap().project_prompt,"Project v2");
         for (index, (session, suffix)) in [(&id, "  Project v1\n"), (&fresh, "Project v2"), (&general, "Project v2"), (&id, "General context")].into_iter().enumerate() {
             if index == 2 {
@@ -1073,7 +1060,7 @@ async fn moving_during_tool_run_keeps_that_turn_stable_and_project_delete_cancel
     let mut client = Client::connect(&url).await;
     let project = uuid::Uuid::new_v4().to_string();
     client.request(json!({"id":"project","type":"create_project","projectId":project,"name":"Work","prompt":"DESTINATION"})).await;
-    let session = client.request(json!({"id":"chat","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+    let session = client.request(json!({"id":"chat","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
     client.open(&session).await;
     client.request(json!({"id":"turn","type":"prompt","sessionId":session,"text":"Read input"})).await;
     let before = model.request().await["messages"][0].clone();
@@ -1154,7 +1141,7 @@ async fn catalog_refresh_updates_live_and_sleeping_usage_with_new_revisions() {
         manager.refresh_model_catalog("openai-codex").await.unwrap();
         model.catalog_request().await;
         let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report context tokens"})).await;
         model.request().await;
         client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
@@ -1193,7 +1180,7 @@ async fn aged_catalog_revalidates_on_restart_without_waking_chats_or_executing_a
         let (root, manager, url, server) = fixture(&model, api).await;
         manager.refresh_model_catalog("openai-codex").await.unwrap(); model.catalog_request().await;
         let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session"})).await["sessionId"].as_str().unwrap().to_owned();
+        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
         client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Save usage for restart"})).await;
         model.request().await;
         client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
@@ -1227,7 +1214,7 @@ async fn codex_signin_failure_prompts_the_client_and_keeps_the_turn_for_explicit
     let mut model = ModelServer::start(vec![]).await;
     let (root, manager, _, server) = fixture(&model, Api::Codex).await;
     tokio::fs::remove_file(root.path().join("auth.json")).await.unwrap();
-    let session = manager.create_session_requested(None,"general",None).await.unwrap();
+    let session = manager.create_session(None,"general").await.unwrap();
     let mut messages=manager.subscribe();
     manager.prompt(&session,"saved user message","signin-prompt").await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {

@@ -11,7 +11,6 @@ use sanscale::Rect;
 use tau_net::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Choice {
-    RetryCreate,
     Attach,
     Usage,
     Send,
@@ -201,7 +200,6 @@ impl Widget for Composer {
         if field { return true; }
         let (handled, choice) = self.controls.event(event, cx);
         let result = match choice {
-            Some(Choice::RetryCreate) => cx.model.retry_create_manually(),
             Some(Choice::Attach) => {
                 if let Some(session) = cx.model.account.selected.clone() {
                     cx.services
@@ -258,29 +256,11 @@ impl Widget for Composer {
             .control
             .as_ref()
             .is_some_and(|c| matches!(c.status.as_str(), "waiting" | "applying"));
-        let mut summary = cx.model.account.sessions.iter().find(|s| s.id == session).cloned();
-        if let Some(summary) = &mut summary {
-            let selected = cx.model.selected_model(session).cloned();
-            if summary.model != selected { summary.thinking_level = None; summary.context_usage = None; }
-            summary.model = selected;
-        }
+        let summary = cx.model.account.sessions.iter().find(|s| s.id == session).cloned();
         chrome.rect(Rect::new(b.x, composer_top, b.width, composer_h), color(0x0e141b));
-        let retry_create = cx.model.create_needs_retry(session);
-        let status_rect =
-            Rect::new(x, composer_top + 10. * s, (width - if retry_create { 94. * s } else { 0. }).max(1.), 20. * s);
+        let status_rect = Rect::new(x, composer_top + 10. * s, width.max(1.), 20. * s);
         if summary.as_ref().is_some_and(|s| s.model.is_some()) {
             self.model_status(cx, chrome, summary.as_ref(), status_rect);
-        }
-        if retry_create {
-            self.controls.button(
-                cx,
-                chrome,
-                Rect::new(x + width - 88. * s, composer_top + 6. * s, 88. * s, 24. * s),
-                "Retry",
-                Choice::RetryCreate,
-                ButtonStyle::Tonal,
-                frame.clip,
-            );
         }
         chrome.rect(Rect::new(b.x, composer_top, b.width, s), color(0x2a3541));
         let field = Rect::new(x, composer_top + 32. * s, width, editor_h);
@@ -436,7 +416,7 @@ impl QuickModels {
     }
     pub fn height(&self, cx: &Context<'_>, width: f32) -> f32 {
         let columns = if width / cx.ui.scale >= 520. { 2 } else { 1 };
-        (72. + cx.model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * cx.ui.scale
+        (38. + cx.model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * cx.ui.scale
     }
 }
 impl Widget for QuickModels {
@@ -466,8 +446,7 @@ impl Widget for QuickModels {
         let clip = frame.clip;
         let layer = &mut *frame.layer;
         let s = cx.ui.scale;
-        let ready = cx.model.can_choose_model(session);
-        let hint = "Optional · new chats use your last model";
+        let ready = cx.model.quick_start(session);
         cx.services.renderer.clipped_label(
             layer,
             "Choose a model",
@@ -477,23 +456,15 @@ impl Widget for QuickModels {
             true,
             clip,
         );
-        cx.services.renderer.clipped_label(
-            layer,
-            hint,
-            Rect::new(b.x, b.y + 32. * s, b.width, 34. * s),
-            12. * s,
-            color(0xb7c2ce),
-            false,
-            clip,
-        );
         let columns = if b.width / s >= 520. { 2 } else { 1 };
         let w = (b.width - (columns - 1) as f32 * 8. * s) / columns as f32;
-        let current = cx.model.selected_model(session)
+        let current = cx.model.account.sessions.iter().find(|s| s.id == session)
+            .and_then(|s| s.model.as_ref())
             .map(|m| format!("{}/{}", m.provider, m.model_id));
         for (i, selector) in cx.model.model_preferences.slugs.iter().enumerate() {
             let r = Rect::new(
                 b.x + (i % columns) as f32 * (w + 8. * s),
-                b.y + (72. + (i / columns) as f32 * 84.) * s,
+                b.y + (38. + (i / columns) as f32 * 84.) * s,
                 w,
                 76. * s,
             );

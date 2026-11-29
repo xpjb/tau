@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tau_net::{ClientCommand, ClientRequest, PromptDisposition, ServerMessage};
+use tau_net::{ClientRequest, PromptDisposition, ServerMessage};
 use std::{path::Path, time::{Duration, Instant}};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::transcript::{EventProjection, Event, QueueState};
@@ -20,7 +20,6 @@ pub struct StoredSession {
     pub project_id: String,
     #[serde(default)]
     pub project_prompt: String,
-    pub starter: bool,
     pub parent_id: Option<String>,
     pub model: SessionModel,
     pub thinking: String,
@@ -36,7 +35,6 @@ pub struct StoredSession {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Receipt {
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<SessionModel>,
     pub id: String,
     #[serde(default)] pub command: Option<String>,
     pub text: String,
@@ -166,58 +164,29 @@ impl StateStore {
         }).await
     }
     #[cfg(test)]
-    pub async fn create(&self, model: SessionModel, thinking: String, keep: Option<String>, project_id: String) -> Result<String> {
-        self.create_requested(model, thinking, keep, project_id, None).await
+    pub async fn create(&self, model: SessionModel, thinking: String, project_id: String) -> Result<String> {
+        self.create_requested(model, thinking, project_id, None).await
     }
-    pub async fn created_session(&self, request: &str, keep: Option<&str>, project: &str) -> Result<Option<String>> {
-        let request = request.to_owned();
-        let payload = json!({"keepSessionId":keep,"projectId":project}).to_string();
-        self.read(move |db| find_created_session(db, &request, &payload)).await
-    }
-    pub async fn create_requested(&self, model: SessionModel, thinking: String, keep: Option<String>, project_id: String, requested_id: Option<String>) -> Result<String> {
+    pub async fn create_requested(&self, model: SessionModel, thinking: String, project_id: String, requested_id: Option<String>) -> Result<String> {
         self.access(move |db| {
             let tx = db.transaction()?;
-            let keep_receipt = json!({"keepSessionId":keep,"projectId":project_id}).to_string();
             if let Some(id) = &requested_id {
                 uuid::Uuid::parse_str(id).context("Invalid create ID")?;
-                if let Some(session) = find_created_session(&tx, id, &keep_receipt)? {
-                    tx.commit()?; return Ok(session);
-                }
                 if tx.query_row("SELECT id FROM sessions WHERE id=?1",[id],|row|row.get::<_,String>(0)).optional()?.is_some() {
                     bail!("Create request ID is already in use");
                 }
             }
             let project_prompt: String = tx.query_row("SELECT prompt FROM projects WHERE id=?1", [&project_id], |r| r.get(0)).context("Unknown topic")?;
-            if let Some(id) = keep {
-                let data: String = tx.query_row("SELECT data FROM sessions WHERE id=?1", [&id], |row| row.get(0)).context("Unknown session")?;
-                let mut session: StoredSession = serde_json::from_str(&data)?; session.starter = false;
-                tx.execute("UPDATE sessions SET starter=0,data=?2 WHERE id=?1", params![id,serde_json::to_string(&session)?])?;
-            }
-            // Reuse only a starter in the requested topic with the same captured
-            // instructions; never replace an older chat or its local draft.
-            tx.execute("UPDATE sessions SET starter=0,data=json_set(data,'$.starter',json('false')) WHERE starter=1 AND json_extract(data,'$.project_id')=?1
-                AND coalesce(json_extract(data,'$.project_prompt'),'')!=?2", params![project_id,project_prompt])?;
-            if let Some(id) = tx.query_row("SELECT id FROM sessions WHERE starter=1 AND json_extract(data,'$.project_id')=?1", [&project_id], |row| row.get::<_,String>(0)).optional()? {
-                if requested_id.is_none() {tx.commit()?;return Ok(id);}
-                // A client-named chat keeps its exact identity. Retire the old
-                // empty tile, never alias/migrate another client's local work.
-                tx.execute("UPDATE sessions SET starter=0,data=json_set(data,'$.starter',json('false')) WHERE id=?1",[id])?;
-            }
-            let id = requested_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let id = requested_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let now = activity(&tx)?;
-            let mut session = StoredSession { title:"New chat".into(), project_id, project_prompt, starter:true, parent_id:None, model:model.clone(), thinking:thinking.clone(),
+            let mut session = StoredSession { title:"New chat".into(), project_id, project_prompt, parent_id:None, model:model.clone(), thinking:thinking.clone(),
                 created_at_ms:now, updated_at_ms:now, tokens:None, context_window:None, needs_turn:false, head:None, next_order:0, revision:0 };
             let entry = json!({"id":uuid::Uuid::new_v4().to_string(),"type":"model_change","parentId":null,
                 "timestamp":chrono::Utc::now().to_rfc3339(),"provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking});
             session.head = entry["id"].as_str().map(str::to_owned);
-            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,1,?2,?3,?4)",
+            tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,0,?2,?3,?4)",
                 params![id,now,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?])?;
             tx.execute("INSERT INTO entries(session_id,id,kind,data) VALUES(?1,?2,'model_change',?3)",params![id,entry["id"].as_str(),entry.to_string()])?;
-            if let Some(request) = requested_id {
-                let receipt = Receipt { model:None, id:request.clone(), command:Some("create_session".into()), text:keep_receipt,
-                    disposition:PromptDisposition::Handled, finished:true, notice:None, error:None };
-                tx.execute("INSERT INTO receipts(session_id,request_id,data) VALUES(?1,?2,?3)",params![id,request,serde_json::to_string(&receipt)?])?;
-            }
             crate::projection::queue(&tx,&id,&QueueState::native())?;
             tx.commit()?; Ok(id)
         }).await
@@ -250,7 +219,6 @@ impl StateStore {
             if let Some(receipt) = receipt {
                 anyhow::ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE id=?1)",[&receipt.id],|r|r.get::<_,bool>(0))?,"Operation ID belongs to another control mutation");
                 tx.execute("INSERT INTO receipts(session_id,request_id,data) VALUES(?1,?2,?3)",params![id,receipt.id,serde_json::to_string(&receipt)?])?;
-                if !matches!(receipt.disposition, PromptDisposition::Handled) { session.starter = false; }
             }
             if let Some(mut queue) = queue {
                 crate::projection::queue(&tx,&id,&queue)?;
@@ -285,7 +253,7 @@ impl StateStore {
             }
             session.revision += 1;
             if bump { session.updated_at_ms = activity(&tx)?; }
-            tx.execute("UPDATE sessions SET starter=?2,activity=?3,data=?4 WHERE id=?1",params![id,session.starter,session.updated_at_ms,serde_json::to_string(&session)?])?;
+            tx.execute("UPDATE sessions SET starter=0,activity=?2,data=?3 WHERE id=?1",params![id,session.updated_at_ms,serde_json::to_string(&session)?])?;
             tx.commit()?; Ok(session)
         }).await
     }
@@ -305,7 +273,7 @@ impl StateStore {
             let data: String = tx.query_row("SELECT data FROM sessions WHERE id=?1",[&id],|row| row.get(0)).context("Unknown session")?;
             let mut session: StoredSession = serde_json::from_str(&data)?;
             if !only_untitled || session.title == "New chat" {
-                session.title = title; session.starter = false;
+                session.title = title;
                 // Background title generation must not move an active chat.
                 if !only_untitled { session.updated_at_ms = activity(&tx)?; }
                 tx.execute("UPDATE sessions SET starter=0,activity=?2,data=?3 WHERE id=?1",params![id,session.updated_at_ms,serde_json::to_string(&session)?])?;
@@ -384,7 +352,7 @@ impl StateStore {
             } else { i64::MAX };
             let child = uuid::Uuid::new_v4().to_string();
             session.title = crate::manager::bounded(&format!("{}{}",if entry_id.is_some() {"Fork of "} else {"Copy of "},session.title),tau_net::MAX_TITLE_CHARS);
-            session.parent_id = Some(id.clone()); session.starter = false; session.revision = 0;
+            session.parent_id = Some(id.clone()); session.revision = 0;
             session.created_at_ms = activity(&tx)?; session.updated_at_ms = session.created_at_ms;
             tx.execute("INSERT INTO sessions(id,starter,activity,data,queue) VALUES(?1,0,?2,?3,?4)",params![child,session.updated_at_ms,serde_json::to_string(&session)?,serde_json::to_string(&QueueState::native())?])?;
             tx.execute("INSERT INTO entries(session_id,id,kind,data) SELECT ?1,id,kind,data FROM entries WHERE session_id=?2 AND position<=?3 ORDER BY position",params![child,id,cut])?;
@@ -441,7 +409,7 @@ impl StateStore {
                 uuid::Uuid::parse_str(id).context("Legacy session ID is invalid")?;
                 let model = old.get("model").filter(|model| !model.is_null()).map(|model| serde_json::from_value(model.clone())).transpose()?.unwrap_or_else(|| settings.agent.model.clone());
                 let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}",model.provider,model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
-                let mut session = StoredSession { title:old["title"].as_str().unwrap_or("Unnamed chat").into(),project_id:tau_net::general_project_id(),project_prompt:String::new(),starter:false,
+                let mut session = StoredSession { title:old["title"].as_str().unwrap_or("Unnamed chat").into(),project_id:tau_net::general_project_id(),project_prompt:String::new(),
                     parent_id:old["parent_id"].as_str().filter(|parent| sessions.contains_key(*parent)).map(str::to_owned),model,thinking,
                     created_at_ms:old["created_at_ms"].as_u64().unwrap_or(0),updated_at_ms:old["updated_at_ms"].as_u64().unwrap_or(0),tokens:None,context_window:None,needs_turn:false,head:None,next_order:0,revision:0 };
                 let mut records = HashMap::new(); let mut head = None;
@@ -481,7 +449,7 @@ impl StateStore {
                         tx.execute("INSERT INTO events(session_id,position,id,entry_id,data) VALUES(?1,?2,?3,?4,?5)",params![id,event.order,event.id,event.entry_id,serde_json::to_string(&event)?])?;
                     }
                     if entry["message"]["role"] == "user" && let Some(request) = entry["origin"]["requestId"].as_str() {
-                        let receipt = Receipt { model:None, id:request.into(),command:None,text:entry["message"]["content"].as_str().unwrap_or_default().into(),disposition:PromptDisposition::Submitted,finished:true,notice:None,error:None };
+                        let receipt = Receipt { id:request.into(),command:None,text:entry["message"]["content"].as_str().unwrap_or_default().into(),disposition:PromptDisposition::Submitted,finished:true,notice:None,error:None };
                         tx.execute("INSERT INTO receipts(session_id,request_id,data) VALUES(?1,?2,?3)",params![id,request,serde_json::to_string(&receipt)?])?;
                     }
                 }
@@ -524,16 +492,6 @@ impl StateStore {
         }).await
     }
 
-}
-
-fn find_created_session(db: &Connection, request: &str, payload: &str) -> Result<Option<String>> {
-    let previous: Option<(String, String)> = db.query_row(
-        "SELECT session_id,data FROM receipts WHERE request_id=?1 AND json_extract(data,'$.command')='create_session' LIMIT 1",
-        [request], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
-    let Some((session, raw)) = previous else { return Ok(None); };
-    let receipt: Receipt = serde_json::from_str(&raw)?;
-    if receipt.text != payload { bail!("Create request ID was used for another chat or topic"); }
-    Ok(Some(session))
 }
 
 fn apply_entry(session: &mut StoredSession, entry: &Value) -> Result<()> {
@@ -656,9 +614,6 @@ impl Drop for Timing {
 impl StateStore {
     pub(crate) async fn reserve_operation(&self,request:&ClientRequest)->Result<Option<ServerMessage>> {
         let id=request.id.clone();let payload=serde_json::to_string(&request.command)?;
-        let legacy_create=if let ClientCommand::CreateSession {project_id,keep_session_id}=&request.command {
-            Some(serde_json::json!({"keepSessionId":keep_session_id,"projectId":project_id}).to_string())
-        } else {None};
         self.access(move |db| {
             let tx=db.transaction()?;
             if let Some((original,response))=tx.query_row("SELECT payload,response FROM operations WHERE id=?1",[&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()? {
@@ -668,11 +623,7 @@ impl StateStore {
                     if let ServerMessage::Response {uncertain,..}=&mut response {*uncertain=true;}response
                 }));
             }
-            let legacy=tx.prepare("SELECT data FROM receipts WHERE request_id=?1")?.query_map([&id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for data in legacy {
-                let receipt:crate::state::Receipt=serde_json::from_str(&data)?;
-                ensure!(receipt.command.as_deref()==Some("create_session") && legacy_create.as_ref()==Some(&receipt.text),"Operation ID was already used for a different intent");
-            }
+            ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM receipts WHERE request_id=?1)",[&id],|r|r.get::<_,bool>(0))?,"Operation ID was already used for a different intent");
             tx.execute("INSERT INTO operations(id,payload) VALUES(?1,?2)",params![id,payload])?;tx.commit()?;Ok(None)
         }).await
     }

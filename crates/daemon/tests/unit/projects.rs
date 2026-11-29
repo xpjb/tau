@@ -18,9 +18,9 @@ async fn version_one_database_migrates_in_place_without_changing_history_or_prom
     assert_eq!(state.projects().await.unwrap(),vec![Project::general()]);
     let project = uuid::Uuid::new_v4().to_string();
     state.create_project(project.clone(),"Build".into(),"Pinned".into()).await.unwrap();
-    let chat = state.create(old.model.clone(),old.thinking.clone(),None,project.clone()).await.unwrap();
+    let chat = state.create(old.model.clone(),old.thinking.clone(),project.clone()).await.unwrap();
     assert_ne!(chat,"old");
-    assert_eq!(state.create(old.model,old.thinking,None,"general".into()).await.unwrap(),"old");
+    assert_ne!(state.create(old.model,old.thinking,"general".into()).await.unwrap(),"old");
     state.update_project(project.clone(),0,"Build".into(),"Edited".into()).await.unwrap();
     assert_eq!(state.project_prompt(&chat).await.unwrap(),"Pinned");
     state.move_session(chat.clone(),project).await.unwrap();

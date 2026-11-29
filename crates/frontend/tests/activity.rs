@@ -8,7 +8,7 @@ fn controller(root: &std::path::Path) -> Controller {
 }
 fn session(id: &str, at: u64) -> SessionSummary {
     SessionSummary {
-        id: id.into(), project_id: general_project_id(), title: id.into(), starter: false,
+        id: id.into(), project_id: general_project_id(), title: id.into(),
         status: SessionStatus::Sleeping, detail: None, context_usage: None, model: None, thinking_level: None,
         parent_id: None, created_at_ms: at, updated_at_ms: at,
     }
@@ -167,7 +167,7 @@ fn chat_activity_new_chat_is_immediate_but_refresh_does_not_pin_it() {
     let mut confirmed = sessions.clone();
     confirmed.push(session(&new, u64::MAX - 999));
     catalog(&mut c, &confirmed);
-    assert!(c.account.pending_create.is_none());
+    assert!(c.account.draft_chat.is_none());
     assert_eq!(order(&c), [new.as_str(), "old"]);
     c.draft("later activity in old".into()).unwrap();
     catalog(&mut c, &confirmed);
@@ -208,30 +208,6 @@ fn chat_activity_source_completion_wins_without_bumping_intermediate_or_replayed
     c.account.selected = None;
     c.select_project(GENERAL_PROJECT_ID, true).unwrap();
     assert_eq!(c.account.selected.as_deref(), Some("c"), "topic fallback uses the displayed activity order");
-}
-
-#[test]
-fn chat_activity_alias_merge_keeps_the_bump_and_picker_target() {
-    let root = tempfile::tempdir().unwrap();
-    let mut c = controller(root.path());
-    let sessions = vec![session("old", 10), session("confirmed", 5)];
-    catalog(&mut c, &sessions);
-    c.new_chat().unwrap();
-    let provisional = c.account.selected.clone().unwrap();
-    c.draft("draft in provisional chat".into()).unwrap();
-    c.message(ServerMessage::success(provisional.clone(), Some("confirmed".into()), None)).unwrap();
-    assert_eq!(order(&c), ["confirmed", "old"]);
-    c.select("old").unwrap();
-    c.draft("later draft".into()).unwrap();
-    let file = root.path().join("picked.txt");
-    std::fs::write(&file, "picked before the alias resolved").unwrap();
-    c.attach_to(&c.identity.clone(), &provisional, &file, None).unwrap();
-    assert_eq!(order(&c), ["confirmed", "old"]);
-    assert_eq!(c.chats["confirmed"].local.files.len(), 1);
-    drop(c);
-    let mut c = controller(root.path());
-    catalog(&mut c, &sessions);
-    assert_eq!(order(&c), ["confirmed", "old"]);
 }
 
 #[test]

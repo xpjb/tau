@@ -407,7 +407,7 @@ impl Widget for Transcript {
         let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
         let x = viewport.x + (viewport.width - width) / 2.;
         let bubble_width = width * 0.9;
-        let quick_models = cx.model.quick_start(&session) && !cx.model.model_preferences.slugs.is_empty();
+        let quick_models = cx.model.quick_start(&session);
         let quick_h = if quick_models { self.models.height(cx, width) } else { 0. };
         let quick_top = if quick_models && cx.model.chats[&session].feed.order.is_empty() {
             ((viewport.height - quick_h) / 2.).max(12. * s)

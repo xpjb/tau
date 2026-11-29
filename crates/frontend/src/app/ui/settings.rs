@@ -36,7 +36,7 @@ impl ModelsDialog {
         models.placeholder = "provider/model".into();
         models.size = 16.;
         let mut search = TextField::new(id, "Search model suggestions", Editor::line(String::new()));
-        search.placeholder = "Search optional model suggestions".into();
+        search.placeholder = "Search model suggestions".into();
         search.size = 16.;
         cx.ui.focus = Some(models.control.target);
         Ok(Self {
@@ -134,7 +134,7 @@ impl Widget for ModelsDialog {
         let help_h = if compact { 32. } else { 58. } * s;
         cx.services.renderer.label(
             frame.layer,
-            "One provider/model per line (max 12). Last chosen model is remembered. Empty disables quick-select tiles.",
+            "One provider/model per line (max 12).",
             Rect::new(x, top + 36. * s, w, help_h),
             12. * s,
             color(0xb7c2ce),
@@ -178,7 +178,7 @@ impl Widget for ModelsDialog {
         self.suggestions.finish(cx);
         frame.feedback(
             Rect::new(x, footer - 44. * s, w, 44. * s),
-            "Suggestions are optional; the provider decides availability.",
+            "Enter any provider/model ID; suggestions are advisory.",
             cx,
         );
         self.form.row(

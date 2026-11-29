@@ -242,21 +242,25 @@ impl AgentManager {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> { self.inner.events.subscribe() }
     #[cfg(test)]
-    pub async fn create_session(&self, keep_session_id: Option<&str>, project_id: &str) -> Result<String> {
-        self.create_session_requested(keep_session_id, project_id, None).await
+    pub async fn create_session(&self, _keep: Option<&str>, project_id: &str) -> Result<String> {
+        let model = self.inner.settings.get().agent.model.clone();
+        let id = self.create_session_with_model(project_id, &model, None).await?;
+        let runtime = self.runtime(&id).await?;
+        let mut content = runtime.content.lock().await;
+        self.ensure_loaded(&id, &runtime, &mut content).await?;
+        Ok(id)
     }
     #[cfg(test)]
-    pub async fn create_session_requested(&self, keep_session_id: Option<&str>, project_id: &str, requested_id: Option<&str>) -> Result<String> {
+    pub async fn create_session_with_model(&self, project_id: &str, model: &SessionModel, requested_id: Option<&str>) -> Result<String> {
         let _gate = self.inner.projects.lock().await;
-        self.create_session_inner(keep_session_id, project_id, requested_id).await
+        self.create_session_inner(project_id, model, requested_id).await
     }
     /// Both standalone and pipelined creates own the same immutable journal
-    /// entry under the topic gate. A delayed create cannot reset a used chat,
-    /// and retrying after deletion/restart cannot recreate it or repeat a turn.
+    /// entry under the topic gate.
     pub async fn create_session_operation(&self, request_id: &str, creation: &tau_net::ChatCreation) -> Result<String> {
         let _gate = self.inner.projects.lock().await;
         let request = tau_net::ClientRequest { id: request_id.into(), command: tau_net::ClientCommand::CreateSession {
-            project_id: creation.project_id.clone(), keep_session_id: creation.keep_session_id.clone(),
+            project_id: creation.project_id.clone(), model: creation.model.clone(),
         }};
         if let Some(response) = self.inner.state.reserve_operation(&request).await? {
             match response {
@@ -270,7 +274,7 @@ impl AgentManager {
                 _ => bail!("Invalid creation receipt"),
             }
         }
-        let result = self.create_session_inner(creation.keep_session_id.as_deref(), &creation.project_id,
+        let result = self.create_session_inner(&creation.project_id, &creation.model,
             uuid::Uuid::parse_str(request_id).ok().as_ref().map(|_| request_id)).await;
         let response = match &result {
             Ok(id) => ServerMessage::success(request_id.into(), Some(id.clone()), None),
@@ -280,34 +284,16 @@ impl AgentManager {
             .map_err(|error| crate::state::UncertainOutcome(format!("Creation outcome could not be saved: {error}")))?;
         result
     }
-    async fn create_session_inner(&self, keep_session_id: Option<&str>, project_id: &str, requested_id: Option<&str>) -> Result<String> {
+    async fn create_session_inner(&self, project_id: &str, model: &SessionModel, requested_id: Option<&str>) -> Result<String> {
         if self.inner.shutting_down.load(Ordering::Acquire) { bail!("Tau is shutting down"); }
-        if let Some(request) = requested_id
-            && let Some(id) = self.inner.state.created_session(request, keep_session_id, project_id).await? {
-            // Reconcile both client-named chats and reused starters without changing
-            // their model or topic after an acknowledgement was lost.
-            return Ok(id);
-        }
-        let settings = self.inner.settings.get(); let model = settings.agent.model.clone();
-        let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}",model.provider,model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
-        let mut keep=keep_session_id.map(str::to_owned);
-        loop {
-            let id = self.inner.state.create_requested(model.clone(),thinking.clone(),keep.take(),project_id.into(),requested_id.map(str::to_owned)).await?;
-            let runtime = self.runtime(&id).await?; let _guard = runtime.operation.lock().await;
-            let mut content=runtime.content.lock().await;
-            self.ensure_loaded(&id,&runtime,&mut content).await?;
-            if !self.inner.state.get(&id).await?.is_some_and(|s|s.starter) {
-                if let Some(request) = requested_id
-                    && self.inner.state.receipt(&id,request).await?.is_some_and(|r| r.command.as_deref() == Some("create_session")) {
-                    return Ok(id);
-                }
-                continue;
-            }
-            if content.agent.as_ref().is_some_and(|agent|agent.model != model || agent.thinking != thinking) {
-                content.append(&id,json!({"type":"model_change","provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking})).await?;
-            }
-            drop(content); self.broadcast_sessions().await; return Ok(id);
-        }
+        anyhow::ensure!(model.provider != antigravity::PROVIDER || self.inner.config.antigravity_bin.is_some(), "Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon");
+        let settings = self.inner.settings.get();
+        settings.model(model)?;
+        let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}", model.provider, model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
+        let id = self.inner.state.create_requested(model.clone(), thinking, project_id.into(), requested_id.map(str::to_owned)).await?;
+        self.schedule_catalog(model);
+        self.broadcast_sessions().await;
+        Ok(id)
     }
     /// Viewing persisted state never loads an agent or waits for a provider.
     pub async fn session_state_message(&self, id: &str) -> Result<ServerMessage> {
@@ -335,11 +321,7 @@ impl AgentManager {
         }
         Ok(ServerMessage::Receipts { session_id:id.into(),reports })
     }
-    #[cfg(test)]
     pub async fn prompt(&self, id: &str, text: &str, request_id: &str) -> Result<PromptOutcome> {
-        self.prompt_with_model(id, text, request_id, None).await
-    }
-    pub async fn prompt_with_model(&self, id: &str, text: &str, request_id: &str, model: Option<&SessionModel>) -> Result<PromptOutcome> {
         if text.trim().is_empty() || text.chars().count() > MAX_PROMPT_CHARS { bail!("Message must contain 1–{MAX_PROMPT_CHARS} characters"); }
         if request_id.is_empty() || request_id.len() > 128 { bail!("Invalid request ID"); }
         let runtime = self.runtime(id).await?;
@@ -348,14 +330,13 @@ impl AgentManager {
         self.ensure_loaded(id, &runtime, &mut content).await?;
         if let Some(receipt) = self.inner.state.receipt(id,request_id).await? {
             if receipt.command.as_deref().is_some_and(|kind|kind != "builtin") { bail!("Request ID was already used for another operation"); }
-            if receipt.text != text || receipt.model.as_ref() != model { bail!("Request ID was already used for different prompt intent"); }
+            if receipt.text != text { bail!("Request ID was already used for different prompt intent"); }
             if !receipt.finished { return Ok(PromptOutcome {disposition:PromptDisposition::Accepted,notice:Some("Command is already accepted; awaiting outcome".into())}); }
             if let Some(error) = receipt.error { bail!("{error}"); }
             return Ok(PromptOutcome { disposition:receipt.disposition,notice:receipt.notice });
         }
         self.inner.state.require_execution(id).await?;
         if let Some(rest) = text.strip_prefix('/') {
-            anyhow::ensure!(model.is_none(), "Slash commands cannot carry a starting model");
             let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if tau_net::BUILTIN_COMMANDS.contains(&name) {
                 if name == "compact" {
@@ -363,7 +344,7 @@ impl AgentManager {
                     if agent.running { bail!("Stop the current run before compacting"); }
                     if agent.model.provider == antigravity::PROVIDER { bail!("Antigravity manages its own context; Tau /compact does not apply"); }
                 }
-                let receipt = Receipt { model:None, id:request_id.into(),command:Some("builtin".into()),text:text.into(),disposition:PromptDisposition::Handled,finished:false,notice:None,error:None };
+                let receipt = Receipt { id:request_id.into(),command:Some("builtin".into()),text:text.into(),disposition:PromptDisposition::Handled,finished:false,notice:None,error:None };
                 content.commit(id,Vec::new(),None,Some(receipt.clone())).await?;
                 self.broadcast_sessions().await;
                 if name=="compact" {
@@ -393,26 +374,11 @@ impl AgentManager {
                 bail!("Use Tau's menu for /{name}; Pi terminal extensions are not loaded");
             }
         }
-        let mut model_change = Vec::new();
-        if let Some(model) = model {
-            anyhow::ensure!(model.provider != antigravity::PROVIDER || self.inner.config.antigravity_bin.is_some(), "Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon");
-            let settings = self.inner.settings.get();
-            settings.model(model)?;
-            let stored = self.inner.state.get(id).await?.context("Unknown session")?;
-            if stored.model != *model {
-                anyhow::ensure!(stored.starter && !content.agent.as_ref().unwrap().running
-                    && content.transcript.as_ref().unwrap().queue.requests.is_empty(), "Starting model can only be changed before the first message");
-                let slug = format!("{}/{}", model.provider, model.model_id);
-                let thinking = settings.agent.model_thinking_levels.get(&slug).unwrap_or(&settings.agent.thinking_level);
-                model_change.push(json!({"type":"model_change","provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking}));
-            }
-        }
         let disposition = if content.agent.as_ref().unwrap().running || content.transcript.as_ref().unwrap().queue.paused { PromptDisposition::Queued } else { PromptDisposition::Submitted };
         let mut queue = content.transcript.as_ref().unwrap().queue.clone();
         if queue.requests.len() >= 256 { bail!("Queue is full (256 messages)"); }
         queue.requests.push(QueuedRequest { request_id:request_id.into(), revision:0, text:text.into(), timestamp_ms:Some(crate::agent::now_ms()) });
-        content.commit(id,model_change,Some(queue),Some(Receipt { model:model.cloned(), id:request_id.into(),command:None,text:text.into(),disposition,finished:true,notice:None,error:None })).await?;
-        if let Some(model) = model { self.schedule_catalog(model); }
+        content.commit(id,Vec::new(),Some(queue),Some(Receipt { id:request_id.into(),command:None,text:text.into(),disposition,finished:true,notice:None,error:None })).await?;
         // Queue, receipt and retained session metadata commit together before acknowledgement.
         let paused = content.transcript.as_ref().unwrap().queue.paused && !content.agent.as_ref().unwrap().running;
         self.start_run(id, &runtime, &mut content);
@@ -488,7 +454,7 @@ impl AgentManager {
             && (control.requests.len() > queue.requests.len() || control.requests.iter().zip(&queue.requests).any(|(a,b)| a.request_id != b.request_id || a.revision != b.revision)) {
             bail!("Cancel the pending prefix before editing its messages");
         }
-        content.save_queue(id, queue, Some(Receipt { model:None, id:command_id.into(),command:Some("queue_control".into()),text:payload,disposition:PromptDisposition::Handled,finished:true,notice:None,error:None })).await?;
+        content.save_queue(id, queue, Some(Receipt { id:command_id.into(),command:Some("queue_control".into()),text:payload,disposition:PromptDisposition::Handled,finished:true,notice:None,error:None })).await?;
         if let Some(continuation) = continuation { content.agent.as_mut().unwrap().resume_after_stop = continuation; }
         self.start_run(id, &runtime, &mut content);
         Ok("accepted".into())
@@ -508,7 +474,7 @@ impl AgentManager {
         if let Some(agent)=&content.agent {
             if agent.running || agent.needs_turn || !queue.requests.is_empty() { queue.paused=true; }
         }
-        content.save_queue(id,queue,Some(Receipt { model:None, id:request_id.into(),command:Some("abort".into()),text:String::new(),disposition:PromptDisposition::Handled,finished:true,notice:None,error:None })).await?;
+        content.save_queue(id,queue,Some(Receipt { id:request_id.into(),command:Some("abort".into()),text:String::new(),disposition:PromptDisposition::Handled,finished:true,notice:None,error:None })).await?;
         if let Some(agent)=&mut content.agent {agent.stop();}
         Ok(())
     }

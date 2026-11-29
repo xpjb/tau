@@ -5,7 +5,6 @@ fn session(status: SessionStatus, updated_at_ms: u64) -> SessionSummary {
         id: "chat".into(),
         project_id: "general".into(),
         title: "Chat".into(),
-        starter: false,
         status,
         detail: None,
         context_usage: None,
@@ -34,15 +33,12 @@ fn working_has_no_countdown_even_without_a_reply_or_after_expiry() {
     let mut feed = Feed::default();
     feed.synchronized = true;
     for timestamp in [0, now, now - 2 * ESTIMATED_TTL_MS] {
-        let mut session = session(SessionStatus::Running, timestamp);
-        for starter in [false, true] {
-            session.starter = starter;
-            for feed in [None, Some(&feed)] {
-                let estimate = Estimate::from_session(&session, feed);
-                assert_eq!(estimate.details().text, "Working...");
-                assert_eq!(estimate.remaining_ms, None);
-                assert_eq!(estimate.meter(), (None, 0x67d4ff));
-            }
+        let session = session(SessionStatus::Running, timestamp);
+        for feed in [None, Some(&feed)] {
+            let estimate = Estimate::from_session(&session, feed);
+            assert_eq!(estimate.details().text, "Working...");
+            assert_eq!(estimate.remaining_ms, None);
+            assert_eq!(estimate.meter(), (None, 0x67d4ff));
         }
     }
 }
@@ -62,12 +58,9 @@ fn countdown_returns_when_work_stops() {
 #[test]
 fn missing_timestamps_and_empty_chats_stay_compact() {
     let mut session = session(SessionStatus::Idle, 0);
-    assert_eq!(Estimate::from_session(&session, None).details().text, "TTL unavailable");
+    assert_eq!(Estimate::from_session(&session, None).details().text, "No reply yet");
     session.updated_at_ms = clock::now_ms().unwrap() + ESTIMATED_TTL_MS;
     assert_eq!(Estimate::from_session(&session, None).details().text, "TTL unavailable");
-    session.starter = true;
-    assert_eq!(Estimate::from_session(&session, None).details().text, "No reply yet");
-    session.starter = false;
     let mut feed = Feed::default();
     feed.synchronized = true;
     assert_eq!(Estimate::from_session(&session, Some(&feed)).details().text, "No reply yet");

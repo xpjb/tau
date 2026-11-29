@@ -21,30 +21,33 @@ use tau_frontend::{
 use tau_net::*;
 
 
+fn chat_model(c: &Controller, id: &str) -> Option<SessionModel> {
+    c.account.sessions.iter().find(|s| s.id == id).and_then(|s| s.model.clone())
+}
+
 #[test]
 fn offline_new_chat_and_send_are_durable_before_any_server_ack() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     c.new_chat().unwrap();
     let id = c.account.selected.clone().unwrap();
-    let request = c.account.pending_create.as_ref().unwrap().id.clone();
-    assert_eq!(id, request);
-    assert_eq!(c.account.sessions[0].title, "Creating chat…");
+    assert_eq!(c.account.draft_chat.as_deref(), Some(id.as_str()));
+    assert_eq!(c.account.sessions[0].title, "New chat");
     c.draft("A message typed while offline".into()).unwrap();
     c.send_prompt().unwrap();
     let prompt = c.selected().unwrap().local.pending[0].request.id.clone();
     assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection);
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
-    assert_eq!(c.account.pending_create.as_ref().unwrap().id, request);
+    assert_eq!(c.account.draft_chat.as_deref(), Some(id.as_str()));
     assert_eq!(c.account.selected.as_deref(), Some(id.as_str()));
     assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
     assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection);
-    let summary = tau_net::SessionSummary { id:id.clone(), project_id:general_project_id(), title:"New chat".into(), starter:true,
+    let summary = tau_net::SessionSummary { id:id.clone(), project_id:general_project_id(), title:"New chat".into(),
         status:SessionStatus::Idle, detail:None, context_usage:None, model:None, thinking_level:None,
         parent_id:None, created_at_ms:1, updated_at_ms:1 };
     c.install_sessions(vec![summary]).unwrap();
-    assert!(c.account.pending_create.is_none());
+    assert!(c.account.draft_chat.is_none());
     assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
     assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::WaitingForConnection,
         "A saved prompt cannot be sent before the transport is ready");
@@ -56,104 +59,65 @@ fn new_chat_model_choice_is_local_durable_and_not_overwritten_by_late_metadata()
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     c.new_chat().unwrap();
     let id = c.account.selected.clone().unwrap();
-    assert!(c.can_choose_model(&id));
+    assert!(c.quick_start(&id));
     c.draft("Unsent draft".into()).unwrap();
     for slug in ["openai-codex/first", "openrouter/exact/manual-id", "openai-codex/last"] {
         c.choose_model(&id, slug).unwrap();
-        assert_eq!(c.selected_model(&id), Some(&slug.parse().unwrap()));
+        assert_eq!(chat_model(&c, &id), Some(slug.parse().unwrap()));
         assert!(c.selected().unwrap().local.pending.is_empty(), "Selection creates no RPC or outbox control");
-        assert!(c.can_choose_model(&id));
+        assert!(c.quick_start(&id));
     }
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     let chosen: SessionModel = "openai-codex/last".parse().unwrap();
-    assert_eq!(c.selected_model(&id), Some(&chosen));
+    assert_eq!(chat_model(&c, &id), Some(chosen.clone()));
     assert_eq!(c.account.last_model.as_ref(), Some(&chosen));
-    c.install_sessions(vec![SessionSummary {
-        id: id.clone(), project_id: general_project_id(), title: "New chat".into(), starter: true,
-        status: SessionStatus::Sleeping, detail: None, context_usage: None,
-        model: Some("openai-codex/old-default".parse().unwrap()), thinking_level: None,
-        parent_id: None, created_at_ms: 1, updated_at_ms: 1,
-    }]).unwrap();
-    c.message(ServerMessage::ModelCatalog { catalog: ModelCatalog {
-        revision: 1, default_model: Some("openai-codex/another-default".parse().unwrap()), models: vec![], unresolved_providers: vec![],
-    }}).unwrap();
-    assert_eq!(c.selected_model(&id), Some(&chosen));
+    c.install_sessions(vec![]).unwrap();
+    c.message(ServerMessage::ModelCatalog { catalog: ModelCatalog { revision: 1, models: vec![] } }).unwrap();
+    assert_eq!(chat_model(&c, &id), Some(chosen.clone()));
     assert_eq!(c.selected().unwrap().local.draft, "Unsent draft");
     c.send_prompt().unwrap();
     assert_eq!(c.selected().unwrap().local.pending.len(), 1);
     assert!(matches!(&c.selected().unwrap().local.pending[0].request.command,
-        ClientCommand::Prompt { model: Some(model), text, .. } if model == &chosen && text == "Unsent draft"));
+        ClientCommand::Prompt { create: Some(create), text, .. } if create.model == chosen && text == "Unsent draft"));
     assert!(!c.quick_start(&id));
+    c.install_sessions(vec![SessionSummary {
+        id: id.clone(), project_id: general_project_id(), title: "Unsent draft".into(),
+        status: SessionStatus::Idle, detail: None, context_usage: None,
+        model: Some(chosen.clone()), thinking_level: None,
+        parent_id: None, created_at_ms: 1, updated_at_ms: 1,
+    }]).unwrap();
     c.new_chat().unwrap();
-    assert_eq!(c.selected_model(c.account.selected.as_ref().unwrap()), Some(&chosen), "New chats use the last local choice immediately");
+    assert_eq!(chat_model(&c, c.account.selected.as_ref().unwrap()), Some(chosen), "New chats use the last local choice immediately");
 }
 
 #[test]
-fn offline_create_keeps_its_topic_across_reuse_and_late_ack_without_changing_selection() {
+fn offline_draft_keeps_its_topic_across_restart_without_changing_selection() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
     let topic = uuid::Uuid::new_v4().to_string();
     c.account.projects.push(Project { id:topic.clone(), name:"Work".into(), prompt:String::new(), revision:0 });
     c.select_project(&topic, true).unwrap();
     c.new_chat().unwrap();
-    let provisional = c.account.selected.clone().unwrap();
-    assert_eq!(c.account.sessions[0].project_id,topic);
-    assert!(matches!(&c.account.pending_create.as_ref().unwrap().command,
-        ClientCommand::CreateSession { project_id, .. } if project_id == &topic));
+    let draft = c.account.selected.clone().unwrap();
+    assert_eq!(c.account.sessions[0].project_id, topic);
     c.draft("Keep this message in Work".into()).unwrap();
     c.send_prompt().unwrap();
     let prompt = c.selected().unwrap().local.pending[0].request.id.clone();
     drop(c);
     let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
-    assert_eq!(c.account.selected_project,topic);
+    assert_eq!(c.account.selected_project, topic);
     c.select_project(GENERAL_PROJECT_ID, true).unwrap();
-    c.install_sessions(vec![SessionSummary { id:"existing-work".into(), project_id:topic.clone(),
-        title:"New chat".into(),starter:true,status:SessionStatus::Idle,detail:None,context_usage:None,model:None, thinking_level:None,
-        parent_id:None,created_at_ms:1,updated_at_ms:1 }]).unwrap();
-    assert_eq!(c.account.sessions.iter().find(|s| s.id == provisional).unwrap().project_id,topic);
-    c.message(ServerMessage::success(provisional,Some("existing-work".into()),None)).unwrap();
-    assert!(c.account.pending_create.is_none());
-    assert_eq!(c.account.selected_project,GENERAL_PROJECT_ID,"A late acknowledgement cannot switch the current topic");
-    assert_eq!(c.account.last_chat_by_project.get(&topic).map(String::as_str),Some("existing-work"));
-    drop(c);
-    let mut c = Controller::new(Store::open(dir.path().into()).unwrap(), Arc::new(|| {})).unwrap();
+    c.install_sessions(vec![SessionSummary { id: draft.clone(), project_id: topic.clone(),
+        title: "Work chat".into(), status: SessionStatus::Idle, detail: None, context_usage: None,
+        model: c.account.last_model.clone(), thinking_level: None,
+        parent_id: None, created_at_ms: 1, updated_at_ms: 1 }]).unwrap();
+    assert!(c.account.draft_chat.is_none());
+    assert_eq!(c.account.selected_project, GENERAL_PROJECT_ID, "Server confirmation cannot switch the current topic");
+    assert_eq!(c.account.last_chat_by_project.get(&topic).map(String::as_str), Some(draft.as_str()));
     c.select_project(&topic, true).unwrap();
-    assert_eq!(c.account.selected.as_deref(),Some("existing-work"));
-    assert_eq!(c.selected().unwrap().local.pending[0].request.id,prompt);
-    assert!(matches!(&c.selected().unwrap().local.pending[0].request.command,
-        ClientCommand::Prompt { session_id, .. } if session_id == "existing-work"));
-}
-
-#[test]
-fn existing_starter_coalesces_pending_create_without_losing_draft_or_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("reference.png");
-    std::fs::write(&source, b"fixture attachment").unwrap();
-    let mut c = Controller::new(Store::open(dir.path().join("local")).unwrap(), Arc::new(|| {})).unwrap();
-    c.new_chat().unwrap();
-    let provisional = c.account.selected.clone().unwrap();
-    c.attach(&source,None).unwrap();
-    c.draft("First message".into()).unwrap();
-    c.send_prompt().unwrap();
-    let original = c.selected().unwrap().local.pending[0].request.id.clone();
-    c.draft("Unsent second draft".into()).unwrap();
-    c.attach(&source,None).unwrap();
-    c.install_sessions(vec![SessionSummary { id:"existing".into(), project_id:general_project_id(), title:"New chat".into(),starter:true,
-        status:SessionStatus::Idle,detail:None,context_usage:None,model:None, thinking_level:None,parent_id:None,created_at_ms:1,updated_at_ms:1 }]).unwrap();
-    assert_eq!(c.account.selected.as_deref(),Some(provisional.as_str()), "A remote starter is not proof that our create was accepted");
-    c.message(serde_json::from_value(json!({"type":"response","requestId":provisional,"ok":true,
-        "sessionId":"existing","uncertain":false})).unwrap()).unwrap();
-    assert_eq!(c.account.selected.as_deref(),Some("existing"));
-    assert!(c.account.pending_create.is_none());
-    assert!(c.account.sessions.iter().all(|s| s.id != provisional));
-    let chat = c.selected().unwrap();
-    assert_eq!(chat.local.draft,"Unsent second draft");
-    assert_eq!(chat.local.pending[0].request.id,original);
-    assert_eq!(chat.local.pending[0].status,Delivery::WaitingForChat);
-    assert!(matches!(&chat.local.pending[0].request.command,ClientCommand::Prompt {session_id,..} if session_id == "existing"));
-    assert!(chat.local.pending[0].files[0].path.exists() && chat.local.files[0].path.exists());
-    assert_eq!(std::fs::read(&chat.local.pending[0].files[0].path).unwrap(),b"fixture attachment");
+    assert_eq!(c.account.selected.as_deref(), Some(draft.as_str()));
+    assert_eq!(c.selected().unwrap().local.pending[0].request.id, prompt);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -434,27 +398,6 @@ async fn generic_control_outbox_recovers_original_outcome_without_reexecuting_af
 }
 
 #[test]
-fn alias_transaction_fault_preserves_both_drafts_with_their_own_files() {
-    use tau_frontend::store::LocalChat;
-    let root=tempfile::tempdir().unwrap();let store=Store::open(root.path().join("local")).unwrap();
-    let raw=root.path().join("source.txt");std::fs::write(&raw,b"source contents").unwrap();
-    let mut source=LocalChat {draft:"source draft".into(),..Default::default()};source.files.push(store.import("pair","provisional",&raw,None).unwrap());
-    let raw2=root.path().join("target.txt");std::fs::write(&raw2,b"target contents").unwrap();
-    let mut target=LocalChat {draft:"target draft".into(),..Default::default()};target.files.push(store.import("pair","confirmed",&raw2,None).unwrap());
-    store.save_chat("pair","provisional",&source).unwrap();store.save_chat("pair","confirmed",&target).unwrap();
-    let db=rusqlite::Connection::open(root.path().join("local/client.sqlite3")).unwrap();
-    db.execute_batch("CREATE TRIGGER fail_alias BEFORE INSERT ON chat_aliases BEGIN SELECT RAISE(ABORT,'alias fault');END").unwrap();
-    assert!(store.merge_chat("pair","provisional","confirmed",&source,Some(&target)).is_err());
-    assert_eq!(store.load_chat("pair","provisional").unwrap().draft,"source draft");assert_eq!(store.load_chat("pair","confirmed").unwrap().draft,"target draft");assert!(source.files[0].path.exists());
-    db.execute_batch("DROP TRIGGER fail_alias").unwrap();
-    let merged=store.merge_chat("pair","provisional","confirmed",&source,Some(&target)).unwrap();assert_eq!(merged.files[0].name,"target.txt");
-    assert_eq!(merged.pending[0].text,"source draft");assert_eq!(merged.pending[0].files[0].name,"source.txt");assert_eq!(merged.pending[0].status,Delivery::Rejected);
-    assert!(!source.files[0].path.exists());assert_eq!(std::fs::read(&merged.pending[0].files[0].path).unwrap(),b"source contents");
-    drop(store);let store=Store::open(root.path().join("local")).unwrap();assert_eq!(store.resolve_chat("pair","provisional").unwrap(),"confirmed");
-    assert_eq!(store.load_chat("pair","provisional").unwrap().pending[0].files[0].path,merged.pending[0].files[0].path);
-}
-
-#[test]
 fn failed_attachment_commit_is_clean_and_explicit_remove_frees_only_unreferenced_files() {
     let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().join("local")).unwrap(),Arc::new(||{})).unwrap();c.select("chat").unwrap();
     let source=root.path().join("photo.png");std::fs::write(&source,b"owned bytes").unwrap();
@@ -563,7 +506,7 @@ async fn first_prompt_and_local_selection_do_not_wait_for_any_create_or_catalog_
     c.choose_model(&id, "fixture/exact-last-choice").unwrap();
     assert!(c.selected().unwrap().local.pending.is_empty());
     c.draft("Send before the server replies".into()).unwrap(); c.send_prompt().unwrap();
-    assert!(c.is_creating(&id));
+    assert!(c.is_draft(&id));
     assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::Sending);
     let mut commands = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -574,9 +517,10 @@ async fn first_prompt_and_local_selection_do_not_wait_for_any_create_or_catalog_
         }
     }).await.unwrap();
     assert_eq!(commands.iter().filter(|r| matches!(r.command, ClientCommand::GetModelCatalog)).count(), 1);
+    assert!(commands.iter().all(|r| !matches!(r.command, ClientCommand::CreateSession { .. })), "No eager CreateSession before first send");
     let prompt = commands.last().unwrap();
-    assert!(matches!(&prompt.command, ClientCommand::Prompt {session_id, text, model:Some(model), create:Some(create)}
-        if session_id == &id && text == "Send before the server replies" && model.model_id == "exact-last-choice" && create.project_id == "general"));
+    assert!(matches!(&prompt.command, ClientCommand::Prompt {session_id, text, create:Some(create)}
+        if session_id == &id && text == "Send before the server replies" && create.model.model_id == "exact-last-choice" && create.project_id == "general"));
     assert_eq!(commands.iter().filter(|r| matches!(r.command, ClientCommand::Prompt { .. })).count(), 1, "No /model command or intermediate choice leaked onto the wire");
     assert!(c.notice.is_none());
     drop(c); server.abort();

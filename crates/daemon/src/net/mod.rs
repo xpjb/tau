@@ -485,7 +485,7 @@ impl AgentManager {
                 states.insert(id.clone(),state.as_ref().map_or(cold_revision,|s|s.revision));
                 let tokens=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.tokens).or(stored.tokens);
                 let window=state.as_ref().filter(|s|s.status!=SessionStatus::Sleeping).and_then(|s|s.context_usage).and_then(|u|u.context_window).or(stored.context_window);
-                sessions.push(SessionSummary {id,title:stored.title,project_id:stored.project_id,starter:stored.starter,parent_id:stored.parent_id,model:Some(stored.model.clone()),thinking_level:Some(stored.thinking),
+                sessions.push(SessionSummary {id,title:stored.title,project_id:stored.project_id,parent_id:stored.parent_id,model:Some(stored.model.clone()),thinking_level:Some(stored.thinking),
                     status:state.as_ref().map(|s|s.status).unwrap_or(SessionStatus::Sleeping),detail:state.as_ref().and_then(|s|s.detail.clone()),
                     context_usage:self.context_usage(&settings,&stored.model,tokens,window),created_at_ms:stored.created_at_ms,updated_at_ms:stored.updated_at_ms});
             }
@@ -615,8 +615,8 @@ async fn dispatch(manager: &AgentManager, transfers: &tau_net::native::Server,
             };
             queue_server(outbound, &ServerMessage::Settings { request_id: request_id.clone(), settings: Box::new(settings) }).await;
         }
-        ClientCommand::CreateSession { keep_session_id, project_id } => {
-            session_id = Some(manager.create_session_operation(&request_id, &ChatCreation { keep_session_id, project_id }).await?);
+        ClientCommand::CreateSession { project_id, model } => {
+            session_id = Some(manager.create_session_operation(&request_id, &ChatCreation { project_id, model }).await?);
         }
         ClientCommand::CreateProject { project_id, name, prompt } => manager.create_project(project_id, name, prompt).await?,
         ClientCommand::UpdateProject { project_id, revision, name, prompt } => manager.update_project(project_id, revision, name, prompt).await?,
@@ -626,14 +626,14 @@ async fn dispatch(manager: &AgentManager, transfers: &tau_net::native::Server,
             session_id = Some(id);
         }
         ClientCommand::Input { .. } => anyhow::bail!("Unsupported control command"),
-        ClientCommand::Prompt { session_id, text, model, create } => {
+        ClientCommand::Prompt { session_id, text, create } => {
             ensure!(text.chars().count() <= MAX_PROMPT_CHARS, "message is too large");
             if let Some(create) = create {
                 ensure!(uuid::Uuid::parse_str(&session_id).is_ok(), "Invalid named chat");
                 let id = manager.create_session_operation(&session_id, &create).await?;
                 ensure!(id == session_id, "Creation resolved to a different chat");
             }
-            let result = manager.prompt_with_model(&session_id, &text, &request_id, model.as_ref()).await?;
+            let result = manager.prompt(&session_id, &text, &request_id).await?;
             return Ok(Some(ServerMessage::prompt_success(request_id, session_id, result.disposition, result.notice)));
         }
         ClientCommand::QueueControl { session_id: id, generation, operation } => {

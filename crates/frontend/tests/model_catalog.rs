@@ -71,15 +71,14 @@ async fn manual_quick_model_refreshes_catalog_and_keeps_reported_tokens_visible(
     let mut c = Controller::new(store, Arc::new(|| {})).unwrap();
     until(&mut c, |c| c.epoch.is_some()).await;
     c.new_chat().unwrap(); let session = c.account.selected.clone().unwrap();
-    until(&mut c, |c| c.account.pending_create.is_none() && c.quick_start(&session)
-        && c.account.sessions.iter().any(|s| s.id == session && s.context_usage.is_some_and(|u| u.context_window == Some(200000)))).await;
+    assert!(c.is_draft(&session) && c.quick_start(&session));
     assert_eq!(script.catalog_calls.load(Ordering::SeqCst), 0, "A fresh known model needs no GET");
     let slug = "openai-codex/gpt-6.1-sol";
     let mut preferences = c.model_preferences.clone(); preferences.slugs = vec![slug.into()];
     c.save_model_preferences(preferences).unwrap();
     c.draft("Keep my draft while selecting a manual model".into()).unwrap();
     c.choose_model(&session, slug).unwrap();
-    assert_eq!(c.selected_model(&session), Some(&slug.parse().unwrap()));
+    assert_eq!(c.account.sessions.iter().find(|s| s.id == session).and_then(|s| s.model.as_ref()), Some(&slug.parse().unwrap()));
     assert!(c.selected().unwrap().local.pending.is_empty(), "Picking a model has no network command");
     assert_eq!(c.selected().unwrap().local.draft, "Keep my draft while selecting a manual model");
     c.send_prompt().unwrap();
@@ -92,11 +91,5 @@ async fn manual_quick_model_refreshes_catalog_and_keeps_reported_tokens_visible(
     assert_eq!(script.turn_calls.load(Ordering::SeqCst), 1);
     assert_eq!(c.model_preferences.slugs, [slug]);
     until(&mut c, |c| c.model_catalog.models.iter().any(|m| m.value == slug)).await;
-    drop(c);
-    // The account cache works without a selected/loaded chat or another GET.
-    let store = Store::open(local.path().into()).unwrap();
-    let settings: Settings = store.get("", "settings").unwrap();
-    let cached: ModelCatalog = store.get(&settings.identity(), "model-catalog").unwrap();
-    assert!(cached.models.iter().any(|m| m.value == slug));
     daemon.abort(); provider.abort();
 }

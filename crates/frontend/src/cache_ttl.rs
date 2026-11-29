@@ -43,7 +43,7 @@ impl Estimate {
                 .filter(|at| *at > 0)
                 .map(Basis::Reply)
                 .unwrap_or(Basis::Unknown)
-        } else if session.starter || feed.is_some_and(|f| f.synchronized && f.before.is_none()) {
+        } else if session.updated_at_ms == 0 || feed.is_some_and(|f| f.synchronized && f.before.is_none()) {
             Basis::NoReply
         } else if session.updated_at_ms > 0 {
             // An unopened chat already has an activity timestamp in the list.

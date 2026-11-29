@@ -107,7 +107,6 @@ pub struct Controller {
     network: Option<Network>,
     requests: HashMap<String, ClientCommand>,
     project_deletions: HashMap<String, Vec<String>>,
-    create_failed_epoch: Option<u64>,
     retry_after: Option<std::time::Instant>,
     control_check:Option<std::time::Instant>,
     control_cursor:usize,
@@ -128,7 +127,6 @@ impl Controller {
         let identity = settings.identity();
         let mut account:Account = store.get(&identity, "account")?;
         let model_preferences = store.get(&identity, "quick-models")?;
-        let model_catalog = store.get(&identity, "model-catalog")?;
         let remote = store.block_cache(&identity)?;
         if account.source_lineage.is_none() && let Some(previous)=remote.previous_source()? {store.bind_source(&identity,&previous)?;account=store.get(&identity,"account")?;}
         let mut c = Self {
@@ -137,7 +135,7 @@ impl Controller {
             identity,
             account,
             model_preferences,
-            model_catalog,
+            model_catalog: Default::default(),
             model_catalog_revision: None,
             model_catalog_attempt: None,
             chats: HashMap::new(),
@@ -163,7 +161,6 @@ impl Controller {
             network: None,
             requests: HashMap::new(),
             project_deletions: HashMap::new(),
-            create_failed_epoch: None,
             retry_after: None,
             receipt_queue:Default::default(),receipt_inflight:None,control_check:None,control_cursor:0,catalog:None,state_versions:HashMap::new(),restore_reviews:Default::default(),
             wake,
@@ -173,10 +170,6 @@ impl Controller {
         c.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
         if let Some(id) = c.account.selected.clone() {
             c.ensure_chat(&id)?;
-        }
-        if let Some(provisional)=c.account.pending_create.as_ref().map(|p|p.id.clone()) {
-            let resolved=c.store.resolve_chat(&c.identity,&provisional)?;
-            if resolved!=provisional {c.ensure_chat(&provisional)?;c.finish_create(&provisional,&resolved)?;}
         }
         if c.settings.url().is_ok() {
             c.connect();
@@ -219,14 +212,14 @@ impl Controller {
         self.local_activity = self.store.chat_activity(&self.identity)?;
         self.sort_sessions();
         self.model_preferences = self.store.get(&self.identity, "quick-models")?;
-        self.model_catalog = self.store.get(&self.identity, "model-catalog")?;
+        self.model_catalog = Default::default();
         self.model_catalog_revision = None;
+        self.model_catalog_attempt = None;
         self.chats.clear();
         self.downloads.clear();
         self.saved_downloads.clear();
         self.requests.clear();
         self.project_deletions.clear();
-        self.create_failed_epoch = None;
         self.daemon_settings = None;
         self.settings_result = None;
         self.project_result = None;
@@ -322,7 +315,7 @@ impl Controller {
             let _scope = living_telemetry::scope!("navigation", "persist_selection");
             self.store.put(&self.identity, "account", &self.account)?;
         }
-        if self.epoch.is_some() && !self.is_creating(id) && !self.account.missing_chats.contains(id) {
+        if self.epoch.is_some() && !self.is_draft(id) && !self.account.missing_chats.contains(id) {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("navigation", "open_chat");
             self.open(id)?;
@@ -406,14 +399,14 @@ impl Controller {
         self.store.put(&self.identity, "account", &self.account)?;
         if let Some(chat) = self.account.selected.clone() {
             self.ensure_chat(&chat)?;
-            if self.epoch.is_some() && !self.is_creating(&chat) && !self.account.missing_chats.contains(&chat) {
+            if self.epoch.is_some() && !self.is_draft(&chat) && !self.account.missing_chats.contains(&chat) {
                 self.open(&chat)?;
             }
         }
         Ok(())
     }
     pub fn unread(&self, session: &SessionSummary) -> bool {
-        !session.starter && self.account.read_at.get(&session.id).copied().unwrap_or(0) < session.updated_at_ms
+        self.account.read_at.get(&session.id).copied().unwrap_or(0) < session.updated_at_ms
     }
     pub fn project_unread(&self, id: &str) -> bool {
         self.account.sessions.iter().any(|s| s.project_id == id && self.unread(s))
@@ -506,23 +499,41 @@ impl Controller {
     pub fn send_prompt(&mut self) -> Result<()> {
         let session = self.account.selected.clone().ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
         ensure!(!self.account.missing_chats.contains(&session),"This source chat is missing. Copy the draft to a new chat; old intents are not resent");
-        let provisional = self.is_creating(&session);
-        let create = self.account.pending_create.as_ref().filter(|r| r.id == session).and_then(|r| match &r.command {
-            ClientCommand::CreateSession { project_id, keep_session_id } => Some(ChatCreation {
-                project_id: project_id.clone(), keep_session_id: keep_session_id.clone(),
-            }),
-            _ => None,
-        });
+        let draft = self.is_draft(&session);
+        {
+            let local = &self.chats[&session].local;
+            ensure!(
+                !local.draft.trim().is_empty() || !local.files.is_empty(),
+                "Write a message or attach a file"
+            );
+            ensure!(
+                local.draft.chars().count() <= MAX_PROMPT_CHARS,
+                "Message is too large"
+            );
+        }
+        let create = if draft {
+            let text = self.chats[&session].local.draft.clone();
+            if text.starts_with('/') {
+                if let Some(slug) = text.strip_prefix("/model ") && self.chats[&session].local.files.is_empty() {
+                    self.choose_model(&session, slug.trim())?;
+                    self.chats.get_mut(&session).unwrap().local.draft.clear();
+                    return self.save_chat(&session);
+                }
+                anyhow::bail!("Send a message before running slash commands");
+            }
+            let summary = self.account.sessions.iter().find(|s| s.id == session).context("Draft chat is missing")?;
+            let model = summary.model.clone().context("Choose a model first")?;
+            let project_id = summary.project_id.clone();
+            if self.account.last_model.as_ref() != Some(&model) {
+                let mut account = self.account.clone();
+                account.last_model = Some(model.clone());
+                self.store.put(&self.identity, "account", &account)?;
+                self.account = account;
+            }
+            Some(ChatCreation { project_id, model })
+        } else { None };
         let activity = self.next_local_activity();
         let chat = self.chats.get_mut(&session).unwrap();
-        ensure!(
-            !chat.local.draft.trim().is_empty() || !chat.local.files.is_empty(),
-            "Write a message or attach a file"
-        );
-        ensure!(
-            chat.local.draft.chars().count() <= MAX_PROMPT_CHARS,
-            "Message is too large"
-        );
         let text = chat.local.draft.clone();
         let files = chat.local.files.clone();
         let request = ClientRequest {
@@ -530,7 +541,6 @@ impl Controller {
             command: ClientCommand::Prompt {
                 session_id: session.clone(),
                 text: text.clone(),
-                model: (!text.starts_with('/')).then(|| chat.local.model_choice.clone()).flatten(),
                 create,
             },
         };
@@ -539,7 +549,7 @@ impl Controller {
             started_at_ms: crate::clock::now_ms(),
             text,
             files,
-            status: if provisional && !chat.local.files.is_empty() { Delivery::WaitingForChat }
+            status: if draft && !chat.local.files.is_empty() { Delivery::WaitingForChat }
                 else { Delivery::WaitingForConnection },
             detail: None,
         };
@@ -745,15 +755,7 @@ impl Controller {
             status: Delivery::Sending,
             detail: None,
         });
-        let chosen = match &request.command {
-            ClientCommand::Prompt { text, .. } => text.strip_prefix("/model ").and_then(|slug| slug.trim().parse::<SessionModel>().ok()),
-            _ => None,
-        };
-        if let Some(model) = chosen {
-            let mut account = self.account.clone(); account.last_model = Some(model);
-            self.store.save_model_choice(&self.identity, &session, &local, &account)?;
-            self.account = account;
-        } else { self.store.save_chat(&self.identity, &session, &local)?; }
+        self.store.save_chat(&self.identity, &session, &local)?;
         chat.local = local;chat.reconcile();
         self.remember_local_body(&session);
         self.requests.insert(request.id.clone(),request.command.clone());
@@ -816,31 +818,15 @@ impl Controller {
         for file in files {let chat=&self.chats[&session].local;if !chat.files.iter().chain(chat.pending.iter().flat_map(|p|&p.files)).any(|f|f.id==file.id) {self.store.discard_import(&self.identity,&session,&file)?;}}
         Ok(())
     }
-    /// The chooser belongs to the local draft, not a connection or receipt.
+    pub fn is_draft(&self, id: &str) -> bool {
+        self.account.draft_chat.as_deref() == Some(id)
+    }
+    /// The chooser belongs to an unsent local draft.
     pub fn quick_start(&self, id: &str) -> bool {
-        (self.is_creating(id) || self.account.sessions.iter().any(|s| s.id == id && s.starter))
-            && !self.account.missing_chats.contains(id)
-            && self.chats.get(id).is_some_and(|c| {
-                c.feed.before.is_none()
-                    && c.feed.events.values().all(|e| e.role == EventRole::System)
-                    && c.feed.queue.requests.is_empty()
-                    // Even an unconfirmed /model after connection loss is not
-                    // a first conversation turn; the chooser should stay put.
-                    && c.local.pending.iter().all(|p| Self::model_control(p) || p.status == Delivery::Rejected)
-            })
+        self.is_draft(id)
+            && self.chats.get(id).is_some_and(|c| c.local.pending.iter().all(|p| p.status == Delivery::Rejected))
     }
-    fn model_control(pending: &Pending) -> bool {
-        matches!(&pending.request.command, ClientCommand::Prompt { text, .. } if text.starts_with("/model "))
-    }
-    pub fn can_choose_model(&self, id: &str) -> bool {
-        self.quick_start(id)
-    }
-    pub fn create_needs_retry(&self, id: &str) -> bool {
-        self.is_creating(id) && (self.account.create_blocked
-            || self.epoch.is_some() && self.create_failed_epoch == self.epoch)
-    }
-    /// Stale-while-revalidate account hints. Reopening a picker can refresh an
-    /// aged connection, but a refresh (or failure) never owns selection/UI state.
+    /// Refresh advisory model suggestions asynchronously; never owns selection state.
     pub fn warm_model_catalog(&mut self) {
         if self.epoch.is_none() || self.network.is_none()
             || self.model_catalog_attempt.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) { return; }
@@ -856,23 +842,16 @@ impl Controller {
         self.model_preferences = preferences;
         Ok(())
     }
-    /// Save the exact choice locally. There is deliberately no network effect:
-    /// the first prompt carries it through the ordinary durable send outbox.
+    /// Save the chosen model onto the local draft. Zero network effect until first send.
     pub fn choose_model(&mut self, session: &str, selector: &str) -> Result<()> {
-        ensure!(self.can_choose_model(session), "Choose the starting model before sending the first message");
+        ensure!(self.quick_start(session), "Choose the starting model before sending the first message");
         let model: SessionModel = selector.parse().map_err(anyhow::Error::msg)?;
-        let mut local = self.chats[session].local.clone();
-        local.model_choice = Some(model.clone());
         let mut account = self.account.clone();
+        account.sessions.iter_mut().find(|s| s.id == session).context("Draft chat is missing")?.model = Some(model.clone());
         account.last_model = Some(model);
-        self.store.save_model_choice(&self.identity, session, &local, &account)?;
-        self.chats.get_mut(session).unwrap().local = local;
+        self.store.put(&self.identity, "account", &account)?;
         self.account = account;
         Ok(())
-    }
-    pub fn selected_model(&self, session: &str) -> Option<&SessionModel> {
-        self.chats.get(session).and_then(|c| c.local.model_choice.as_ref())
-            .or_else(|| self.account.sessions.iter().find(|s| s.id == session).and_then(|s| s.model.as_ref()))
     }
     pub fn cache_ttl(&self, session: &SessionSummary) -> crate::cache_ttl::Estimate {
         crate::cache_ttl::Estimate::from_session(
@@ -880,43 +859,65 @@ impl Controller {
             self.chats.get(&session.id).map(|c| &c.feed),
         )
     }
-    pub fn is_creating(&self, id: &str) -> bool {
-        self.account.pending_create.as_ref().is_some_and(|request| request.id == id)
-    }
     pub fn new_chat(&mut self) -> Result<()> {
         self.plan_dirty.set(true);
         self.warm_model_catalog();
-        // Reopening a not-yet-confirmed draft is navigation, not another RPC.
-        if let Some(id) = self.account.pending_create.as_ref().map(|r| r.id.clone()) {
+        if let Some(id) = self.account.draft_chat.clone() {
+            self.ensure_chat(&id)?;
+            if !self.chats[&id].local.has_work()
+                && let Some(summary) = self.account.sessions.iter_mut().find(|s| s.id == id)
+            {
+                summary.project_id = self.account.selected_project.clone();
+                summary.model = self.account.last_model.clone()
+                    .or_else(|| self.model_preferences.slugs.iter().find_map(|s| s.parse().ok()));
+            }
             return self.select(&id);
         }
-        let keep_session_id = self.account.selected.clone()
-            .filter(|id| self.chats.get(id).is_some_and(|c| c.local.has_work()));
-        let request = ClientRequest { id:uuid::Uuid::new_v4().to_string(), command:ClientCommand::CreateSession { keep_session_id, project_id:self.account.selected_project.clone() } };
+        let id = uuid::Uuid::new_v4().to_string();
         let now = crate::clock::now_ms().unwrap_or(0);
+        let model = self.account.last_model.clone()
+            .or_else(|| self.model_preferences.slugs.iter().find_map(|s| s.parse().ok()));
         let mut account = self.account.clone();
-        account.pending_create = Some(request.clone());account.create_blocked=false;
-        account.selected = Some(request.id.clone());
-        account.remember_chat(&request.id,now);
-        account.sessions.insert(0, Self::creating_summary(&request.id, &account.selected_project, now));
-        account.last_chat_by_project.insert(account.selected_project.clone(), request.id.clone());
-        let local = LocalChat {
-            model_choice: self.account.last_model.clone().or_else(|| self.model_catalog.default_model.clone()),
-            activity: self.next_local_activity(), ..Default::default()
-        };
-        self.store.save_chat(&self.identity, &request.id, &local)?;
+        account.draft_chat = Some(id.clone());
+        account.selected = Some(id.clone());
+        account.remember_chat(&id, now);
+        account.sessions.insert(0, Self::draft_summary(&id, &account.selected_project, model, now));
+        account.last_chat_by_project.insert(account.selected_project.clone(), id.clone());
+        let local = LocalChat { activity: self.next_local_activity(), ..Default::default() };
+        self.store.save_chat(&self.identity, &id, &local)?;
         self.store.put(&self.identity, "account", &account)?;
         self.account = account;
-        self.bumped_locally(&request.id, local.activity);
-        self.ensure_chat(&request.id)?;
-        self.retry_create()?;
+        self.bumped_locally(&id, local.activity);
+        self.ensure_chat(&id)?;
         Ok(())
     }
-    fn creating_summary(id: &str, project: &str, at: u64) -> SessionSummary {
-        SessionSummary { id:id.into(), project_id:project.into(), title:"Creating chat…".into(), starter:false, status:SessionStatus::Sleeping,
-            detail:Some("Waiting for daemon confirmation".into()), context_usage:None, model:None, thinking_level:None,
-            // There is no daemon activity stamp until creation is confirmed.
+    fn draft_summary(id: &str, project: &str, model: Option<SessionModel>, at: u64) -> SessionSummary {
+        SessionSummary { id:id.into(), project_id:project.into(), title:"New chat".into(), status:SessionStatus::Sleeping,
+            detail:None, context_usage:None, model, thinking_level:None,
             parent_id:None, created_at_ms:at, updated_at_ms:0 }
+    }
+    pub fn delete_draft(&mut self, id: &str) -> Result<()> {
+        ensure!(self.is_draft(id), "Chat is not a local draft");
+        self.store.delete_chat(&self.identity, id)?;
+        self.chats.remove(id);
+        self.local_activity.remove(id);
+        self.account.draft_chat = None;
+        self.account.sessions.retain(|s| s.id != id);
+        if self.account.selected.as_deref() == Some(id) { self.account.selected = None; }
+        self.account.last_chat_by_project.retain(|_, chat| chat != id);
+        self.sort_projects();
+        self.store.put(&self.identity, "account", &self.account)?;
+        self.plan_dirty.set(true);
+        Ok(())
+    }
+    pub fn move_draft(&mut self, id: &str, project_id: String) -> Result<()> {
+        ensure!(self.is_draft(id), "Chat is not a local draft");
+        if let Some(session) = self.account.sessions.iter_mut().find(|s| s.id == id) {
+            session.project_id = project_id;
+        }
+        self.sort_projects();
+        self.store.put(&self.identity, "account", &self.account)?;
+        Ok(())
     }
     pub fn copy_missing_draft(&mut self,id:&str)->Result<()> {
         ensure!(self.account.missing_chats.contains(id),"Chat is not a local recovery");self.ensure_chat(id)?;
@@ -940,68 +941,6 @@ impl Controller {
         if self.account.selected.as_deref()==Some(id) {self.account.selected=None;}
         self.store.put(&self.identity,"account",&self.account)?;self.plan_dirty.set(true);Ok(())
     }
-    pub fn retry_create_manually(&mut self) -> Result<()> {
-        self.account.create_blocked=false;self.store.put(&self.identity,"account",&self.account)?;
-        self.create_failed_epoch = None;
-        self.retry_create()
-    }
-    pub fn retry_create(&mut self) -> Result<()> {
-        if self.account.create_blocked {return Ok(());}
-        let Some(request) = self.account.pending_create.clone() else { return Ok(()); };
-        if self.create_failed_epoch == self.epoch && self.epoch.is_some() { return Ok(()); }
-        let Some(epoch) = self.epoch else { return Ok(()); };
-        if self.requests.contains_key(&request.id) { return Ok(()); }
-        if let Err(error) = self.network.as_ref().unwrap().send(Command::Request {epoch, request:request.clone()}) {
-            self.transport_error = Some(error.to_string());
-        } else { self.requests.insert(request.id, request.command); }
-        Ok(())
-    }
-    fn finish_create(&mut self, provisional: &str, confirmed: &str) -> Result<()> {
-        self.plan_dirty.set(true);
-        if !self.is_creating(provisional) { return Ok(()); }
-        let project = match &self.account.pending_create.as_ref().unwrap().command {
-            ClientCommand::CreateSession { project_id, .. } => project_id.clone(),
-            _ => unreachable!("pending create must be a create request"),
-        };
-        if provisional != confirmed {
-            let source = &self.chats.get(provisional).ok_or_else(|| anyhow::anyhow!("Local new chat is missing"))?.local;
-            let target = self.chats.get(confirmed).map(|chat| &chat.local);
-            let merged = self.store.merge_chat(&self.identity, provisional, confirmed, source, target)?;
-            self.local_activity.remove(provisional);
-            self.local_activity.insert(confirmed.into(), merged.activity);
-            if let Some(chat) = self.chats.get_mut(confirmed) { chat.local = merged;chat.reconcile(); }
-            else {
-                let mut chat = self.chats.remove(provisional).unwrap();
-                chat.local = merged;chat.reconcile();
-                chat.feed = Feed::default();
-                self.chats.insert(confirmed.into(), chat);
-            }
-            self.chats.remove(provisional);
-            self.account.sessions.retain(|s| s.id != provisional);
-            if !self.account.sessions.iter().any(|s| s.id == confirmed) {
-                self.account.sessions.insert(0, Self::creating_summary(confirmed, &project, crate::clock::now_ms().unwrap_or(0)));
-            }
-            if self.account.selected.as_deref() == Some(provisional) { self.account.selected = Some(confirmed.into()); }
-            for chat in self.account.last_chat_by_project.values_mut().chain(self.account.recent_chats.iter_mut()) {
-                if chat == provisional { *chat = confirmed.into(); }
-            }
-            if let Some(at) = self.account.prefetch_at.remove(provisional) {
-                let previous=self.account.prefetch_at.entry(confirmed.into()).or_default();
-                *previous=(*previous).max(at);
-            }
-            if let Some(at) = self.account.read_at.remove(provisional) {
-                let current = self.account.read_at.entry(confirmed.into()).or_default();
-                *current = (*current).max(at);
-            }
-        }
-        self.account.pending_create = None;
-        self.sort_sessions();
-        self.create_failed_epoch = None;
-        self.requests.remove(provisional);
-        self.store.put(&self.identity, "account", &self.account)?;
-        if self.epoch.is_some() { self.open(confirmed)?; self.send_waiting(confirmed)?; }
-        Ok(())
-    }
     fn send_waiting(&mut self, session: &str) -> Result<()> {
         let Some(epoch) = self.epoch else { return Ok(()); };
         if self.account.missing_chats.contains(session) {return Ok(());}
@@ -1012,10 +951,26 @@ impl Controller {
             .take(1).filter(|p|matches!(p.status,Delivery::WaitingForChat|Delivery::WaitingForConnection)).take(4-active)
             .cloned().collect::<Vec<_>>()).unwrap_or_default();
         for p in pending {
-            // Text can create-and-send in one request. File publication still
-            // needs the owning session before upload; this is not a model gate.
-            if self.is_creating(session) && (self.account.create_blocked || !p.files.is_empty()
-                || !matches!(p.request.command, ClientCommand::Prompt { create: Some(_), .. })) { break; }
+            if self.is_draft(session) && !p.files.is_empty() {
+                // File publication needs the daemon session before upload.
+                if !self.requests.contains_key(session)
+                    && let ClientCommand::Prompt { create: Some(create), .. } = &p.request.command
+                {
+                    let request = ClientRequest {
+                        id: session.into(),
+                        command: ClientCommand::CreateSession {
+                            project_id: create.project_id.clone(),
+                            model: create.model.clone(),
+                        },
+                    };
+                    if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {
+                        self.transport_error = Some(error.to_string());
+                    } else {
+                        self.requests.insert(request.id, request.command);
+                    }
+                }
+                break;
+            }
             let chat = self.chats.get_mut(session).unwrap();
             let mut local = chat.local.clone();
             if let Some(saved) = local.pending.iter_mut().find(|saved| saved.request.id == p.request.id) {
@@ -1052,7 +1007,7 @@ impl Controller {
     pub fn open(&mut self, id: &str) -> Result<()> {
         self.ensure_chat(id)?;
         if self.account.missing_chats.contains(id) {return Ok(());}
-        if self.is_creating(id) { return self.retry_create(); }
+        if self.is_draft(id) { return Ok(()); }
         if self.chats[id].feed.opening {
             return Ok(());
         }
@@ -1345,7 +1300,7 @@ impl Controller {
         if let Err(error)=self.refresh_blocks(scope) {self.report_error(error);}
     }
     fn sync_scopes(&self) -> Vec<String> {
-        let eligible = |id: &str| !self.is_creating(id) && !self.account.missing_chats.contains(id);
+        let eligible = |id: &str| !self.is_draft(id) && !self.account.missing_chats.contains(id);
         let now=crate::clock::now_ms().unwrap_or(0);
         let recent=|at:u64| at>0 && now.saturating_sub(at)<=crate::store::RECENT_CHAT_MS;
         let mut scopes = Vec::new();
@@ -1355,9 +1310,9 @@ impl Controller {
         };
         if let Some(id) = &self.account.selected { add(id); }
         for session in &self.account.sessions {
-            if !session.starter && (session.status==SessionStatus::Running
+            if session.status==SessionStatus::Running
                 || recent(session.updated_at_ms)
-                || self.account.prefetch_at.get(&session.id).is_some_and(|at|recent(*at))) {
+                || self.account.prefetch_at.get(&session.id).is_some_and(|at|recent(*at)) {
                 add(&session.id);
             }
         }
@@ -1434,7 +1389,8 @@ impl Controller {
             self.account=self.store.get(&self.identity,"account")?;
             self.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
             self.model_preferences=self.store.get(&self.identity,"quick-models")?;
-            self.model_catalog=self.store.get(&self.identity,"model-catalog")?;
+            self.model_catalog=Default::default();
+            self.model_catalog_revision=None;
             self.local_activity=self.store.chat_activity(&self.identity)?;
             self.saved_downloads.clear();self.downloads.clear();self.chats.clear();
             self.sort_sessions();
@@ -1464,7 +1420,6 @@ impl Controller {
                 self.model_catalog_revision = None;
                 self.model_catalog_attempt = None;
                 self.retry_after = None;
-                self.create_failed_epoch = None;
                 self.control_check=None;
                 for saved in self.account.pending_controls.values_mut() {saved.blocked=false;}
                 self.connection = "Connected".into();
@@ -1474,9 +1429,9 @@ impl Controller {
                 self.request(ClientCommand::ListSessions)?;
                 self.warm_model_catalog();
                 for id in self.chats.keys().cloned().collect::<Vec<_>>() {
-                    if !self.is_creating(&id) {self.queue_receipts(&id);}
+                    if !self.is_draft(&id) {self.queue_receipts(&id);}
                 }
-                if let Some(id) = self.account.selected.clone().filter(|id| !self.is_creating(id) && !self.account.missing_chats.contains(id)) {
+                if let Some(id) = self.account.selected.clone().filter(|id| !self.is_draft(id) && !self.account.missing_chats.contains(id)) {
                     self.open(&id)?;self.send_waiting(&id)?;
                 }
             }
@@ -1509,7 +1464,7 @@ impl Controller {
                 self.health.reply(rtt, at)
             }
             net::Event::NotSent(id, detail) => {
-                if self.is_creating(&id) {
+                if self.is_draft(&id) {
                     self.requests.remove(&id);
                     self.transport_error = Some(detail);
                 } else { self.not_sent(&id, &detail, true)?; }
@@ -1542,7 +1497,7 @@ impl Controller {
                                     .iter_mut()
                                     .find(|p| p.request.id == id)
                                     .unwrap();
-                                if let ClientCommand::Prompt { text: saved, .. } = &mut p.request.command { *saved = text; }
+                                if let ClientCommand::Prompt { text: saved, create, .. } = &mut p.request.command { *saved = text; *create = None; }
                                 p.status = Delivery::Sending;
                                 let request = p.request.clone();
                                 self.save_chat(&session)?;
@@ -1588,49 +1543,48 @@ impl Controller {
     }
     pub fn install_sessions(&mut self, mut sessions: Vec<SessionSummary>) -> Result<()> {
         self.plan_dirty.set(true);
-        // Preserve a provisional local chat across server list refreshes.
-        // Remote deletion still clears a genuinely missing selection.
-        let pending = self.account.pending_create.clone();
-        let provisional = pending.as_ref().and_then(|request| self.account.sessions.iter().find(|s| s.id == request.id)).cloned();
-        let confirmed = pending.as_ref().and_then(|request| {
-            sessions.iter().any(|s| s.id == request.id).then(|| request.id.clone())
-        });
+        let draft_id = self.account.draft_chat.clone();
+        let draft_summary = draft_id.as_ref().and_then(|id| self.account.sessions.iter().find(|s| &s.id == id)).cloned();
+        let confirmed_draft = draft_id.as_ref().is_some_and(|id| sessions.iter().any(|s| &s.id == id));
         let present=sessions.iter().map(|s|s.id.clone()).collect::<std::collections::HashSet<_>>();
         self.account.missing_chats.clear();
         for id in self.store.work_chats(&self.identity, false)? {
-            if present.contains(&id) || pending.as_ref().is_some_and(|p|p.id==id) {continue;}
-            let mut summary=self.account.sessions.iter().find(|s|s.id==id).cloned().unwrap_or_else(||Self::creating_summary(&id,GENERAL_PROJECT_ID,0));
+            if present.contains(&id) || draft_id.as_deref() == Some(id.as_str()) {continue;}
+            let mut summary=self.account.sessions.iter().find(|s|s.id==id).cloned().unwrap_or_else(||Self::draft_summary(&id,GENERAL_PROJECT_ID,None,0));
             summary.title=format!("Local recovery: {}",summary.title.trim_start_matches("Local recovery: "));
-            summary.project_id=GENERAL_PROJECT_ID.into();summary.starter=false;summary.status=SessionStatus::Sleeping;
+            summary.project_id=GENERAL_PROJECT_ID.into();summary.status=SessionStatus::Sleeping;
             summary.detail=Some("Source chat missing. Drafts, files and original intents are retained locally; nothing is resent.".into());
             self.account.missing_chats.insert(id);sessions.push(summary);
         }
         if self.account.selected.as_ref().is_some_and(|id| !sessions.iter().any(|s| &s.id == id)
-            && !pending.as_ref().is_some_and(|request| &request.id == id)) {
+            && draft_id.as_deref() != Some(id.as_str())) {
             self.account.selected = None;
         }
-        for s in &sessions {
-            if s.starter { self.account.read_at.insert(s.id.clone(), s.updated_at_ms); }
-        }
         for session in &mut sessions {if !self.account.missing_chats.contains(&session.id) && let Some((_,status,detail,usage))=self.state_versions.get(&session.id) {session.status=*status;session.detail=detail.clone();session.context_usage=*usage;}}
-        for summary in &sessions {
-            if let Some(chat) = self.chats.get_mut(&summary.id)
-                && !summary.starter && chat.local.model_choice.is_some()
-                && chat.local.model_choice == summary.model {
-                chat.local.model_choice = None;
-                self.store.save_chat(&self.identity, &summary.id, &chat.local)?;
-            }
-        }
         self.account.sessions = sessions;
-        if let Some(request) = pending {
-            if let Some(confirmed) = confirmed { self.finish_create(&request.id, &confirmed)?; }
-            else {
-                let project = match &request.command {
-                    ClientCommand::CreateSession { project_id, .. } => project_id.as_str(),
-                    _ => unreachable!("pending create must be a create request"),
-                };
-                self.account.sessions.push(provisional.unwrap_or_else(|| Self::creating_summary(&request.id, project, 0)));
-                self.retry_create()?;
+        if let Some(id) = draft_id {
+            if confirmed_draft {
+                self.account.draft_chat = None;
+                self.requests.remove(&id);
+                if self.epoch.is_some() && self.chats.contains_key(&id) { self.open(&id)?; }
+            } else {
+                self.account.sessions.push(draft_summary.unwrap_or_else(|| Self::draft_summary(&id, &self.account.selected_project, self.account.last_model.clone(), 0)));
+                // If the daemon snapshot does not contain this draft, an in-flight
+                // first send never committed; retry its original idempotent ID.
+                if let Some(chat) = self.chats.get_mut(&id) {
+                    let mut changed = false;
+                    for p in &mut chat.local.pending {
+                        if p.status == Delivery::Checking {
+                            p.status = Delivery::WaitingForConnection;
+                            p.detail = None;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        chat.reconcile();
+                        self.store.save_chat(&self.identity, &id, &chat.local)?;
+                    }
+                }
             }
         }
         self.sort_sessions();
@@ -1762,20 +1716,9 @@ impl Controller {
                     s.detail = detail;
                 }
             }
-            ServerMessage::ModelCatalog { mut catalog } => {
+            ServerMessage::ModelCatalog { catalog } => {
                 if self.model_catalog_revision.is_some_and(|revision| revision > catalog.revision) { return Ok(()); }
                 ensure!(catalog.models.len() <= 20_000, "Model catalogue exceeds its bounded working set");
-                // A cold daemon authorizes its disk cache asynchronously. Never
-                // erase usable client hints with that intermediate snapshot.
-                let mut models = catalog.models.into_iter().map(|m| (m.value.clone(), m)).collect::<std::collections::BTreeMap<_, _>>();
-                for model in &self.model_catalog.models {
-                    if models.len() >= 20_000 { break; }
-                    if model.value.split_once('/').is_some_and(|(provider, _)| catalog.unresolved_providers.iter().any(|p| p == provider)) {
-                        models.entry(model.value.clone()).or_insert_with(|| model.clone());
-                    }
-                }
-                catalog.models = models.into_values().collect();
-                self.store.put(&self.identity, "model-catalog", &catalog)?;
                 self.model_catalog_revision = Some(catalog.revision);
                 self.model_catalog = catalog;
             }
@@ -1861,7 +1804,7 @@ impl Controller {
                         self.store.save_chat(&self.identity, id, &chat.local)?;
                     }
                 }
-                let create_reply = self.is_creating(&request_id);
+                let draft_create = self.is_draft(&request_id);
                 let command = self.requests.remove(&request_id).or_else(||self.account.pending_controls.get(&request_id).map(|saved|saved.request.command.clone()));
                 if let Some(ClientCommand::GetSession {session_id}) = &command && let Some(chat) = self.chats.get_mut(session_id) { chat.feed.opening = false; }
                 if let Some(deleted) = self.project_deletions.remove(&request_id) && ok && !uncertain {
@@ -1879,7 +1822,14 @@ impl Controller {
                 if matches!(command, Some(ClientCommand::CreateProject { .. } | ClientCommand::UpdateProject { .. } | ClientCommand::DeleteProject { .. })) {
                     self.project_result = Some((request_id.clone(), ok && !uncertain));
                 }
-                if ok && !uncertain && create_reply && let Some(id) = &session_id { self.finish_create(&request_id, id)?; }
+                if ok && !uncertain && let Some(id) = session_id.as_deref().filter(|id| self.is_draft(id)) {
+                    self.account.draft_chat = None;
+                    self.store.put(&self.identity, "account", &self.account)?;
+                    if self.epoch.is_some() {
+                        self.open(id)?;
+                        if draft_create { self.send_waiting(id)?; }
+                    }
+                }
                 if matches!(
                     command,
                     Some(ClientCommand::SetSettings { .. } | ClientCommand::GetSettings)
@@ -1887,9 +1837,18 @@ impl Controller {
                     self.settings_result = Some((request_id.clone(), ok && !uncertain));
                 }
                 if !ok {
-                    if create_reply || matches!(command, Some(ClientCommand::CreateSession { .. })) {
-                        self.create_failed_epoch = self.epoch;
-                        self.notice = Some(error.clone().unwrap_or_else(|| "New chat is saved locally but was not confirmed; retry when connected".into()).into());
+                    if draft_create && let Some(chat) = self.chats.get_mut(&request_id) {
+                        for p in &mut chat.local.pending {
+                            if p.status == Delivery::WaitingForChat {
+                                p.status = if uncertain { Delivery::Unconfirmed } else { Delivery::Rejected };
+                                p.detail = error.clone();
+                                matched = true;
+                            }
+                        }
+                        if matched {
+                            chat.reconcile();
+                            self.store.save_chat(&self.identity, &request_id, &chat.local)?;
+                        }
                     }
                     if !matched {
                         self.notice = Some(error.unwrap_or_else(|| "Request failed".into()).into());
@@ -1919,9 +1878,6 @@ impl Controller {
                             self.sort_projects();
                             self.store.put(&self.identity, "account", &self.account)?;
                         }
-                        Some(ClientCommand::CreateSession { .. }) => {
-                            if let Some(id) = session_id { self.finish_create(&request_id, &id)?; }
-                        }
                         Some(ClientCommand::ForkSession { .. } | ClientCommand::CloneSession { .. }) => {
                             if let Some(id) = session_id {
                                 self.select(&id)?;
@@ -1930,7 +1886,7 @@ impl Controller {
                                     else {
                                         let chat=self.chats.get_mut(&id).unwrap();
                                         if !chat.local.pending.iter().any(|p|p.text==draft) {
-                                            chat.local.pending.push(Pending {request:ClientRequest {id:uuid::Uuid::new_v4().to_string(),command:ClientCommand::Prompt {session_id:id.clone(),text:draft.clone(), model: None, create: None }},started_at_ms:None,text:draft,files:vec![],status:Delivery::Rejected,detail:Some("Recovered fork draft; existing draft was preserved".into())});
+                                            chat.local.pending.push(Pending {request:ClientRequest {id:uuid::Uuid::new_v4().to_string(),command:ClientCommand::Prompt {session_id:id.clone(),text:draft.clone(), create: None }},started_at_ms:None,text:draft,files:vec![],status:Delivery::Rejected,detail:Some("Recovered fork draft; existing draft was preserved".into())});
                                             self.save_chat(&id)?;
                                         }
                                     }

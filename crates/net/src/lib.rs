@@ -8,8 +8,8 @@ pub mod blocks;
 mod transcript;
 pub use transcript::*;
 
-// Protocol 27 expands verified body ranges and their bounded credit window.
-pub const PROTOCOL_VERSION: u32 = 27;
+// Protocol 28 moves model selection onto ChatCreation/CreateSession and trims ModelCatalog.
+pub const PROTOCOL_VERSION: u32 = 28;
 pub const MAX_CONTROL_BYTES: usize = 4096;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 256 * 1024;
@@ -85,18 +85,12 @@ pub enum ClientCommand {
     CreateSession {
         #[serde(default = "general_project_id")]
         project_id: String,
-        #[serde(default)]
-        keep_session_id: Option<String>,
+        model: SessionModel,
     },
     Prompt {
         session_id: String,
         text: String,
-        /// Optional exact choice for an unused chat, committed with this prompt.
-        /// Metadata is advisory, never a prerequisite or an allowlist.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<SessionModel>,
-        /// Carry an outstanding named creation with the send rather than wait
-        /// for its response. The daemon deduplicates the same creation intent.
+        /// Create a new named chat with this first prompt in one daemon operation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         create: Option<ChatCreation>,
     },
@@ -355,7 +349,6 @@ pub struct SessionSummary {
     #[serde(default = "general_project_id")]
     pub project_id: String,
     pub title: String,
-    pub starter: bool,
     pub status: SessionStatus,
     pub detail: Option<String>,
     pub context_usage: Option<ContextUsage>,
@@ -441,20 +434,15 @@ pub struct SessionModel {
 #[serde(rename_all = "camelCase")]
 pub struct ChatCreation {
     pub project_id: String,
-    pub keep_session_id: Option<String>,
+    pub model: SessionModel,
 }
 
-/// Account-wide suggestions. The client keeps the last snapshot while the
-/// daemon revalidates provider metadata in the background.
+/// Advisory model suggestions for autocomplete and quick-model search.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalog {
     #[serde(default)] pub revision: u64,
-    pub default_model: Option<SessionModel>,
     pub models: Vec<ModelSuggestion>,
-    /// Keep last-known client suggestions for these providers until the daemon
-    /// has an authenticated catalogue. This never disables selection.
-    #[serde(default)] pub unresolved_providers: Vec<String>,
 }
 
 impl std::str::FromStr for SessionModel {

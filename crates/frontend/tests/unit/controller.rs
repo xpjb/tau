@@ -43,7 +43,7 @@ mailbox.send(NetworkEvent::ContentFailed {detail:"Descriptor integrity check fai
 assert!(c.poll());
 let recovered=c.catalog.as_ref().unwrap().id.clone();assert_ne!(recovered,failed,"An actual failed descriptor must abandon its incomplete walk");
 assert_eq!(c.sync_error.as_deref(),Some("Descriptor integrity check failed"));
-let new_chat=SessionSummary {id:"new-conversation".into(),project_id:GENERAL_PROJECT_ID.into(),title:"Visible after recovery".into(),starter:false,status:SessionStatus::Idle,detail:None,context_usage:None,model:None,thinking_level:None,parent_id:None,created_at_ms:1,updated_at_ms:2};
+let new_chat=SessionSummary {id:"new-conversation".into(),project_id:GENERAL_PROJECT_ID.into(),title:"Visible after recovery".into(),status:SessionStatus::Idle,detail:None,context_usage:None,model:None,thinking_level:None,parent_id:None,created_at_ms:1,updated_at_ms:2};
 c.message(ServerMessage::SessionPage {catalog_id:recovered.clone(),revision:2,after:None,next:None,sessions:vec![new_chat],states:Default::default()}).unwrap();
 c.message(ServerMessage::ProjectPage {catalog_id:recovered,revision:2,after:None,next:None,projects:vec![Project::general()]}).unwrap();
 assert!(c.account.sessions.iter().any(|session|session.id=="new-conversation"));assert!(c.sync_error.is_none());
@@ -89,7 +89,7 @@ fn lineage_fence_rolls_back_atomically_and_missing_source_work_stays_reachable()
 use crate::store::{LocalChat,Pending};
 let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();c.select("missing").unwrap();
 c.store.bind_source(&c.identity,"before").unwrap();c.account=c.store.get(&c.identity,"account").unwrap();
-let local=LocalChat {draft:"keep me".into(),pending:vec![Pending {request:ClientRequest {id:"original".into(),command:ClientCommand::Prompt {session_id:"missing".into(),text:"possibly paid".into(), model: None, create: None }},text:"possibly paid".into(),files:vec![],status:Delivery::WaitingForConnection,started_at_ms:None,detail:None}],..Default::default()};
+let local=LocalChat {draft:"keep me".into(),pending:vec![Pending {request:ClientRequest {id:"original".into(),command:ClientCommand::Prompt {session_id:"missing".into(),text:"possibly paid".into(), create: None }},text:"possibly paid".into(),files:vec![],status:Delivery::WaitingForConnection,started_at_ms:None,detail:None}],..Default::default()};
 c.store.save_chat(&c.identity,"missing",&local).unwrap();
 let db=rusqlite::Connection::open(root.path().join("client.sqlite3")).unwrap();db.execute_batch("CREATE TRIGGER fail_fence BEFORE UPDATE ON local WHEN NEW.key='account' BEGIN SELECT RAISE(ABORT,'fence full');END").unwrap();
 c.epoch=Some(99);
@@ -114,11 +114,11 @@ fn delayed_catalogue_pages_do_not_overwrite_newer_status_even_before_membership_
 let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 c.catalog=Some(Catalog {id:"walk".into(),..Default::default()});
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:10,restore_review:None,status:SessionStatus::Running,detail:Some("new".into()),context_usage:None}).unwrap();
-let a=Controller::creating_summary("a",GENERAL_PROJECT_ID,0);
+let a=Controller::draft_summary("a",GENERAL_PROJECT_ID,None,0);
 // The first page is staged before its continuation can be sent offline.
 assert!(c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:None,next:Some("a".into()),sessions:vec![a],states:std::collections::BTreeMap::from([("a".into(),9)])}).is_err());
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:11,restore_review:None,status:SessionStatus::Idle,detail:Some("latest".into()),context_usage:None}).unwrap();
-c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:Some("a".into()),next:None,sessions:vec![Controller::creating_summary("b",GENERAL_PROJECT_ID,0)],states:Default::default()}).unwrap();
+c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:Some("a".into()),next:None,sessions:vec![Controller::draft_summary("b",GENERAL_PROJECT_ID,None,0)],states:Default::default()}).unwrap();
 assert_eq!(c.account.sessions[0].status,SessionStatus::Idle);assert_eq!(c.account.sessions[0].detail.as_deref(),Some("latest"));
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:8,restore_review:None,status:SessionStatus::Running,detail:None,context_usage:None}).unwrap();
 c.message(ServerMessage::SessionPage {catalog_id:"old-walk".into(),revision:1,after:None,next:None,sessions:vec![],states:Default::default()}).unwrap();
@@ -130,7 +130,7 @@ fn all_ongoing_and_recent_chats_sync_without_a_count_cap() {
 let root=tempfile::tempdir().unwrap();
 let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 let sessions=(0..20).map(|n| {
-    let mut s=Controller::creating_summary(&format!("chat-{n}"),GENERAL_PROJECT_ID,n);
+    let mut s=Controller::draft_summary(&format!("chat-{n}"),GENERAL_PROJECT_ID,None,n);
     s.status=SessionStatus::Idle;s.updated_at_ms=n;s
 }).collect();
 c.install_sessions(sessions).unwrap();
@@ -153,7 +153,7 @@ assert!(!c.sync_scopes().contains(&"chat-14".into()));
 c.account.sessions.iter_mut().find(|s|s.id=="chat-13").unwrap().updated_at_ms=crate::clock::now_ms().unwrap();
 assert!(c.sync_scopes().contains(&"chat-13".into()),"recent cross-device activity is eligible too");
 c.account.missing_chats.insert("chat-8".into());
-c.account.sessions.iter_mut().find(|s|s.id=="chat-7").unwrap().starter=true;
+c.account.draft_chat = Some("chat-7".into());
 assert_eq!(c.sync_scopes().len(),17);assert_eq!(c.account.read_at,read);
 c.store.put(&c.identity,"account",&c.account).unwrap();drop(c);
 let c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
@@ -168,7 +168,7 @@ fn list_resyncs_coalesce_without_starving_an_in_progress_traversal() {
 let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 let _mailbox=c.test_mailbox(Arc::new(||{}));c.epoch=Some(1);
 let walk=c.request(ClientCommand::ListSessions).unwrap();
-let sessions=(0..205).map(|n|{let mut session=Controller::creating_summary(&format!("session-{n:03}"),GENERAL_PROJECT_ID,n);session.starter=false;session.updated_at_ms=n;session}).collect::<Vec<_>>();
+let sessions=(0..205).map(|n|{let mut session=Controller::draft_summary(&format!("session-{n:03}"),GENERAL_PROJECT_ID,None,n);session.updated_at_ms=n;session}).collect::<Vec<_>>();
 let mut after=None;
 for chunk in sessions.chunks(64) {
     let next=(chunk.len()==64).then(||chunk.last().unwrap().id.clone());

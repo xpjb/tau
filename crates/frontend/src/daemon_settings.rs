@@ -70,7 +70,7 @@ pub fn fields(section: usize) -> &'static [Field] {
                 "Daemon fallback model",
                 "/agent/model",
                 Model,
-                "provider/model. Used when this client has no remembered choice. New-chat selections are saved on the client and sent with the first prompt; /model also updates this daemon fallback."
+                "provider/model. Daemon fallback for legacy imports and Codex image generation. New chats use the model chosen on the client."
             ),
             field!(
                 "Default thinking level",

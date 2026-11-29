@@ -47,7 +47,7 @@ async fn control(State(peer): State<Control>, ws: WebSocketUpgrade) -> impl Into
                         ClientCommand::ListSessions => {
                             send(&mut socket, ServerMessage::ProjectPage {catalog_id:request.id.clone(),revision:1,after:None,next:None,projects:vec![tau_net::Project::general()]}).await;
                             ServerMessage::SessionPage {catalog_id:request.id.clone(),revision:1,after:None,next:None,states:Default::default(),sessions: ["foreground", "background"].map(|id| SessionSummary {
-                            id: id.into(), project_id: general_project_id(), title: id.into(), starter: false, status: SessionStatus::Running,
+                            id: id.into(), project_id: general_project_id(), title: id.into(), status: SessionStatus::Running,
                             detail: None, context_usage: None, model: None, thinking_level: None, parent_id: None, created_at_ms: 1, updated_at_ms: 1,
                         }).to_vec() } },
                         ClientCommand::GetModelCatalog => ServerMessage::ModelCatalog { catalog: ModelCatalog::default() },

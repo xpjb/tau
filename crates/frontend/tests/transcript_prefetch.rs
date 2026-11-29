@@ -67,10 +67,10 @@ async fn active_recent_chats_fetch_replies_without_selection_and_survive_client_
     let mut c=Controller::new(store,Arc::new(||{})).unwrap();
     until(&mut c,|c|c.epoch.is_some()).await;
     c.new_chat().unwrap();c.draft("hold background reply".into()).unwrap();c.send_prompt().unwrap();
-    until(&mut c,|c|c.account.pending_create.is_none() && model.calls.load(Ordering::SeqCst)==1 && c.selected().unwrap().feed.synchronized).await;
+    until(&mut c,|c|c.account.draft_chat.is_none() && model.calls.load(Ordering::SeqCst)==1 && c.selected().unwrap().feed.synchronized).await;
     let a=c.account.selected.clone().unwrap();
     c.new_chat().unwrap();c.draft("foreground work".into()).unwrap();c.send_prompt().unwrap();
-    until(&mut c,|c|c.account.pending_create.is_none() && c.account.selected.as_ref()!=Some(&a) && c.selected().is_some_and(|chat|chat.feed.events.values().any(|e|e.text=="Foreground reply"))).await;
+    until(&mut c,|c|c.account.draft_chat.is_none() && c.account.selected.as_ref()!=Some(&a) && c.selected().is_some_and(|chat|chat.feed.events.values().any(|e|e.text=="Foreground reply"))).await;
     let b=c.account.selected.clone().unwrap();let read_a=c.account.read_at.get(&a).copied();
     model.gate.notify_one();
     until(&mut c,|c|has(c,&a,"Background reply ")).await;
@@ -145,7 +145,7 @@ async fn twelve_recent_chats_and_six_live_replies_sync_without_materializing_bac
     let mut ids=Vec::new();
     for n in 0..12 {
         writer.new_chat().unwrap();writer.draft(format!("initial-{n}")).unwrap();writer.send_prompt().unwrap();
-        until(&mut writer,|c|c.account.pending_create.is_none() && c.account.selected.as_ref().is_some_and(|id|has(c,id,&format!("saved-{n}")))).await;
+        until(&mut writer,|c|c.account.draft_chat.is_none() && c.account.selected.as_ref().is_some_and(|id|has(c,id,&format!("saved-{n}")))).await;
         ids.push(writer.account.selected.clone().unwrap());
     }
     let mut reader=connect(reader_root.path());
