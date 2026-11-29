@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "chad"
 version = "0.2.0"
-source = "git+https://github.com/xpjb/chad?rev=aeb3da4b98681d53d5f47172164a407478375452#aeb3da4b98681d53d5f47172164a407478375452"
+source = "git+https://github.com/xpjb/chad?rev=0d798b56e4055416bb66cba9f7e8ed3f75fe9128#0d798b56e4055416bb66cba9f7e8ed3f75fe9128"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
@@ -1777,8 +1777,8 @@ dependencies = [
  "libc",
  "log",
  "rustversion",
- "windows-link 0.1.3",
- "windows-result 0.3.4",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
 ]
 
 [[package]]
@@ -1933,7 +1933,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.20",
- "windows 0.59.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2221,7 +2221,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.59.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
