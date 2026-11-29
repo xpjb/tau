@@ -242,7 +242,7 @@ impl AgentManager {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ServerMessage> { self.inner.events.subscribe() }
     #[cfg(test)]
-    pub async fn create_session(&self, _keep: Option<&str>, project_id: &str) -> Result<String> {
+    pub async fn create_session(&self, project_id: &str) -> Result<String> {
         let model = self.inner.settings.get().agent.model.clone();
         let id = self.create_session_with_model(project_id, &model, None).await?;
         let runtime = self.runtime(&id).await?;

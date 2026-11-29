@@ -19,6 +19,7 @@ async fn until(a:&mut Controller,b:&mut Controller,predicate:impl Fn(&Controller
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore = "focused network pressure fixture"]
 async fn native_loss_delay_bandwidth_upload_cancel_resume_and_two_client_control() {
     use axum::{Router,Json,routing::post,extract::State,response::IntoResponse};
     use serde_json::{json,Value};

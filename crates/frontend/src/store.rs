@@ -242,7 +242,7 @@ impl Store {
         // waits for a previous activity/client's writer before the first frame.
         if version < 2 {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS local (account TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(account,key)); CREATE TABLE IF NOT EXISTS chat_aliases(account TEXT NOT NULL,old TEXT NOT NULL,new TEXT NOT NULL,PRIMARY KEY(account,old)); PRAGMA user_version=2;")?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS local (account TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(account,key)); PRAGMA user_version=2;")?;
             tx.commit()?;
         }
         // Remove obsolete connection credentials before any client network task starts.
@@ -286,8 +286,7 @@ impl Store {
     pub(crate) fn adopt_source(&self, account: &str, lineage: &str) -> Result<bool> {
         ensure!(!account.is_empty() && !lineage.is_empty(), "Invalid remote identity");
         let target_rows: u64 = self.db.query_row("SELECT count(*) FROM local WHERE account=?1", [account], |r| r.get(0))?;
-        let target_aliases: u64 = self.db.query_row("SELECT count(*) FROM chat_aliases WHERE account=?1", [account], |r| r.get(0))?;
-        if target_rows != 0 || target_aliases != 0 { return Ok(false); }
+        if target_rows != 0 { return Ok(false); }
         let candidates = self.db.prepare("SELECT account FROM local WHERE key='account' AND account<>?1 AND json_extract(value,'$.source_lineage')=?2")?
             .query_map(params![account,lineage], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let [old] = candidates.as_slice() else { return Ok(false); };
@@ -314,7 +313,6 @@ impl Store {
                 tx.execute("UPDATE local SET value=?3 WHERE account=?1 AND key=?2",params![old,key,serde_json::to_string(&chat)?])?;
             }
             tx.execute("UPDATE local SET account=?1 WHERE account=?2",params![account,old])?;
-            tx.execute("UPDATE chat_aliases SET account=?1 WHERE account=?2",params![account,old])?;
             tx.commit()?;
             Ok(())
         })();
@@ -350,20 +348,11 @@ impl Store {
             .map(|row| { let (id, raw) = row?; Ok((id, serde_json::from_str(&raw)?)) }).collect()
     }
     pub fn discard_import(&self,account:&str,session:&str,file:&LocalFile)->Result<()> {
-        let expected=self.root.join("files").join(hash(account)).join(hash(&self.resolve_chat(account,session)?)).join(&file.id);
+        let expected=self.root.join("files").join(hash(account)).join(hash(session)).join(&file.id);
         ensure!(file.path==expected,"Refusing to delete a file outside this chat's owned imports");
         match std::fs::remove_file(expected) {Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())}
     }
-    pub fn resolve_chat(&self,account:&str,session:&str)->Result<String> {
-        let mut id=session.to_owned();let mut seen=HashSet::new();
-        loop {
-            ensure!(seen.insert(id.clone()) && seen.len()<=32,"Invalid local chat alias chain");
-            let next=self.db.query_row("SELECT new FROM chat_aliases WHERE account=?1 AND old=?2",params![account,id],|r|r.get::<_,String>(0)).optional()?;
-            match next {Some(next)=>id=next,None=>return Ok(id)}
-        }
-    }
     pub fn load_chat(&self, account: &str, session: &str) -> Result<LocalChat> {
-        let session=self.resolve_chat(account,session)?;
         let size:Option<u64>=self.db.query_row("SELECT length(CAST(value AS BLOB)) FROM local WHERE account=?1 AND key=?2",params![account,format!("chat:{session}")],|r|r.get(0)).optional()?;
         ensure!(size.unwrap_or(0)<=32*1024*1024,"Local chat exceeds 32 MiB; preserve/export the authored store before repair");
         let mut chat: LocalChat = self.get(account, &format!("chat:{session}"))?;
@@ -381,7 +370,6 @@ impl Store {
         Ok(chat)
     }
     pub fn save_chat(&self, account: &str, session: &str, chat: &LocalChat) -> Result<()> {
-        let session=self.resolve_chat(account,session)?;
         ensure!(chat.pending.len()<=256 && chat.files.len()<=8,"Reconcile pending work before saving more (256 intents / eight draft attachments)");
         struct Count(usize);
         impl std::io::Write for Count {fn write(&mut self,bytes:&[u8])->std::io::Result<usize> {self.0+=bytes.len();if self.0>32*1024*1024 {return Err(std::io::Error::other("Local chat exceeds 32 MiB; reconcile saved work before adding more"));}Ok(bytes.len())}fn flush(&mut self)->std::io::Result<()> {Ok(())}}

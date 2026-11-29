@@ -16,7 +16,7 @@ async fn composer_thinking_metadata_tracks_commands_model_defaults_sleep_clone_a
     settings.agent.model_thinking_levels.insert("openai-codex/gpt-6-astra".into(), "minimal".into());
     settings.agent.model_thinking_levels.insert("openai-codex/other-fixture".into(), "xhigh".into());
     manager.set_settings(settings.revision, settings).await.unwrap();
-    let id = manager.create_session(None, "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     let (before, sessions) = page(&manager).await;
     assert_eq!(sessions[0].thinking_level.as_deref(), Some("minimal"));
     let mut client = Client::connect(&url).await;

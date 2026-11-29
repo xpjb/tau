@@ -63,6 +63,7 @@ impl Editor {
         self.goal = None;
         Some(Vec2::new(point.x - handle.caret.x, point.y - handle.caret.y - handle.caret.height / 2.))
     }
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn selection_rect(&self, text: &TextService) -> Option<Rect> {
         let caret = self.ime_rect(text)?;
         let mut bounds = caret;

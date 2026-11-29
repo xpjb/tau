@@ -319,9 +319,11 @@ impl ui::Context<'_> {
 }
 impl App {
     pub(super) fn finish_exports(&mut self) { self.with_ui(|_, cx| cx.finish_exports()); }
+    #[cfg(test)]
     pub(super) fn export_target(&self, session: &str, entry: &str) -> DownloadTarget {
         DownloadTarget { identity: self.controller.identity.clone(), lineage: self.controller.account.source_lineage.clone().unwrap_or_default(), session: session.into(), entry: entry.into() }
     }
+    #[cfg(test)]
     pub(super) fn begin_save(&mut self, session: &str, entry: &str, path: PathBuf, name: String) { self.with_ui(|_, cx| cx.begin_save(session, entry, path, name)); }
     pub fn complete_save(&mut self, key: &str, result: Result<crate::store::SavedDownload, String>) { self.with_ui(|_, cx| cx.complete_save(key, result)); }
 

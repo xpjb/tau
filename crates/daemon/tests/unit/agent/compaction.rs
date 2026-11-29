@@ -17,7 +17,7 @@ async fn one_prompt_compacts_repeatedly_without_pausing_or_replaying_tools() {
         settings.agent.compaction.keep_recent_tokens = 64;
         settings.agent.compaction.native_codex = native;
         manager.set_settings(settings.revision,settings).await.unwrap();
-        let id = manager.create_session(None,"general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let mut client = Client::connect(&url).await;
         tokio::time::timeout(Duration::from_secs(5),async {
             while manager.context_window(&manager.inner.settings.get(),&manager.inner.settings.get().agent.model)!=Some(16_384) {
@@ -110,7 +110,7 @@ async fn interrupted_prefix_compacts_on_send_and_in_a_fork_without_replaying_too
         settings.agent.compaction.reserve_tokens = 2048;
         settings.agent.compaction.keep_recent_tokens = 64;
         manager.set_settings(settings.revision,settings).await.unwrap();
-        let id = manager.create_session(None,"general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let runtime = manager.runtime(&id).await.unwrap();
         let mut content = runtime.content.lock().await;
         let call = |id| json!({"id":id,"type":"function","function":{"name":"bash","arguments":"{\"command\":\"touch must-not-replay\"}"}});

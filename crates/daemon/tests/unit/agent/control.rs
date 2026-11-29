@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 async fn a_short_control_burst_waits_without_rejecting_actions_or_blocking_pong() {
     let model = ModelServer::start(vec![]).await;
     let (_root, manager, url, server) = fixture(&model, Api::ChatCompletions).await;
-    let session = manager.create_session(None, "general").await.unwrap();
+    let session = manager.create_session("general").await.unwrap();
     let mut client = Client::connect(&url).await;
     // Hold storage so all requests remain outstanding. This reliably exercises
     // the socket's eight-operation limit, rather than relying on machine speed.
@@ -55,7 +55,7 @@ async fn a_short_control_burst_waits_without_rejecting_actions_or_blocking_pong(
 async fn control_waiting_is_bounded_and_disconnect_does_not_start_waiting_actions() {
     let model=ModelServer::start(vec![]).await;
     let (_root,manager,url,server)=fixture(&model,Api::ChatCompletions).await;
-    let session=manager.create_session(None,"general").await.unwrap();
+    let session=manager.create_session("general").await.unwrap();
     let mut client=Client::connect(&url).await;
     let state=manager.inner.state.clone();let (held,ready)=tokio::sync::oneshot::channel();
     let (release,gate)=std::sync::mpsc::channel();
@@ -101,7 +101,7 @@ async fn control_waiting_is_bounded_and_disconnect_does_not_start_waiting_action
 async fn control_reads_finish_while_a_content_write_is_still_uncommitted() {
     let model=ModelServer::start(vec![]).await;
     let (_root,manager,url,server)=fixture(&model,Api::ChatCompletions).await;
-    let session=manager.create_session(None,"general").await.unwrap();let mut client=Client::connect(&url).await;
+    let session=manager.create_session("general").await.unwrap();let mut client=Client::connect(&url).await;
     let state=manager.inner.state.clone();let scope=session.clone();
     let (held,ready)=tokio::sync::oneshot::channel();let (release,gate)=std::sync::mpsc::channel();
     let writer=tokio::spawn(async move {state.access(move |db|{
@@ -138,7 +138,7 @@ async fn control_reads_finish_while_a_content_write_is_still_uncommitted() {
 async fn admission_timeout_does_not_execute_or_reserve_the_expired_request() {
     let model=ModelServer::start(vec![]).await;
     let (_root,manager,url,server)=fixture(&model,Api::ChatCompletions).await;
-    let session=manager.create_session(None,"general").await.unwrap();let mut client=Client::connect(&url).await;
+    let session=manager.create_session("general").await.unwrap();let mut client=Client::connect(&url).await;
     let state=manager.inner.state.clone();let (held,ready)=tokio::sync::oneshot::channel();
     let (release,gate)=std::sync::mpsc::channel();
     let storage=tokio::spawn(async move {state.access(move |_|{
@@ -172,7 +172,7 @@ async fn resume_while_abort_is_settling_is_not_overwritten_by_old_cleanup() {
         blocked.gate = Some(Arc::new(Notify::new()));
         let mut model = ModelServer::start(vec![blocked, completion("Resumed once", vec![])]).await;
         let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-        let id = manager.create_session(None, "general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let gate = Arc::new(Notify::new());
         *manager.inner.settle_gate.lock().unwrap() = Some(gate.clone());
         manager.prompt(&id, "Work", "prompt").await.unwrap();
@@ -217,7 +217,7 @@ async fn stop_retires_waiting_controls_and_play_drains_the_queue() {
         let mut model = ModelServer::start(vec![blocked, completion("Queue drained", vec![])]).await;
         let (_root, manager, url, server) = fixture(&model, Api::ChatCompletions).await;
         let mut client = Client::connect(&url).await;
-        let id = manager.create_session(None, "general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let cleanup = Arc::new(Notify::new());
         *manager.inner.settle_gate.lock().unwrap() = Some(cleanup.clone());
         manager.prompt(&id, "Work", "work").await.unwrap();
@@ -262,7 +262,7 @@ async fn play_recovers_legacy_orphaned_controls_even_with_a_stopped_run_id() {
     for action in ["prefix", "pause"] {
         let mut model = ModelServer::start(vec![completion("Recovered held work", vec![])]).await;
         let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-        let id = manager.create_session(None, "general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let runtime = manager.runtime(&id).await.unwrap();
         let generation = runtime.content.lock().await.transcript.as_ref().unwrap().generation.clone();
         manager.queue_control(&id, &generation, "hold", QueueOperation::Pause { run_id:None, boundary:"turn".into() }).await.unwrap();
@@ -298,7 +298,7 @@ async fn newer_boundary_intents_replace_pending_ones_but_stale_inputs_do_not() {
     let mut blocked = completion("Current response", vec![]); blocked.gate = Some(response.clone());
     let mut model = ModelServer::start(vec![blocked, completion("All queued work", vec![])]).await;
     let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-    let id = manager.create_session(None, "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
     for text in ["one", "two"] { manager.prompt(&id, text, text).await.unwrap(); }
     let runtime = manager.runtime(&id).await.unwrap();
@@ -344,7 +344,7 @@ async fn run_through_limits_the_queue_and_a_later_pause_wins_during_stop_cleanup
         let mut blocked = completion("Stopped response", vec![]); blocked.gate = Some(Arc::new(Notify::new()));
         let mut model = ModelServer::start(vec![blocked, completion("Selected work", vec![]), completion("Remaining work", vec![])]).await;
         let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-        let id = manager.create_session(None, "general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         let cleanup = Arc::new(Notify::new()); *manager.inner.settle_gate.lock().unwrap() = Some(cleanup.clone());
         manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
         for text in ["one", "two"] { manager.prompt(&id, text, text).await.unwrap(); }
@@ -392,7 +392,7 @@ async fn provider_failure_retires_a_waiting_limit_without_automatically_retrying
     let failed = Reply {status:400, bytes:br#"{"error":{"message":"fixture provider failure"}}"#.to_vec(), gate:Some(response.clone()), body_gate:None};
     let mut model = ModelServer::start(vec![failed, completion("Explicitly recovered", vec![])]).await;
     let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-    let id = manager.create_session(None, "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
     manager.prompt(&id, "one", "one").await.unwrap();
     let runtime = manager.runtime(&id).await.unwrap();

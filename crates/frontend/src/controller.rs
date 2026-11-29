@@ -452,7 +452,7 @@ impl Controller {
             identity == self.identity,
             "Connection changed while picking a file; choose it again"
         );
-        let id=self.store.resolve_chat(identity,session)?;
+        let id = session.to_owned();
         self.ensure_chat(&id)?;
         let chat = &self.chats[&id];
         ensure!(

@@ -51,6 +51,7 @@ impl ModelsDialog {
             identity: cx.model.identity.clone(),
         })
     }
+    #[cfg(test)]
     pub fn buttons(&self) -> Vec<(&str, Rect)> {
         self.form
             .items
@@ -339,6 +340,7 @@ impl DaemonDialog {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn buttons(&self) -> Vec<(&str, Rect)> {
         self.form.items.iter().filter_map(|(_, b, _)| b.control.rect.map(|r| (b.label.as_str(), r))).collect()
     }
@@ -353,7 +355,7 @@ impl Widget for DaemonDialog {
             && let Some(document) = cx.model.daemon_settings.clone()
         {
             self.waiting = false;
-            let result = Draft::new(&document, self.identity.clone()).and_then(|draft| {
+            let result = Draft::new(&document).and_then(|draft| {
                 self.draft = Some(draft);
                 self.load(cx)
             });

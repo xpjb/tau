@@ -84,7 +84,7 @@ fn actual_prompt_settings_reuse_input_geometry_clipboard_ime_and_scrolling() {
     h.app.open_ui(ui::DialogSpec::Daemon).unwrap();
     h.app.with_ui(|root, cx| {
         let ui::Dialog::Daemon(dialog) = root.dialog.as_mut().unwrap() else { panic!("daemon dialog"); };
-        dialog.draft = Some(crate::daemon_settings::Draft::new(&settings, cx.model.identity.clone()).unwrap());
+        dialog.draft = Some(crate::daemon_settings::Draft::new(&settings).unwrap());
         dialog.load(cx).unwrap();
         cx.ui.focus = Some(dialog.value.as_ref().unwrap().control.target);
     });
@@ -185,7 +185,7 @@ fn settings_fields_use_the_same_multiclick_and_shift_click_path() {
     h.app.open_ui(ui::DialogSpec::Daemon).unwrap();
     h.app.with_ui(|root,cx| {
         let ui::Dialog::Daemon(dialog) = root.dialog.as_mut().unwrap() else {panic!("daemon dialog")};
-        dialog.draft = Some(crate::daemon_settings::Draft::new(&settings,cx.model.identity.clone()).unwrap());
+        dialog.draft = Some(crate::daemon_settings::Draft::new(&settings).unwrap());
         dialog.load(cx).unwrap();cx.ui.focus = Some(dialog.value.as_ref().unwrap().control.target);
     });
     h.frame();

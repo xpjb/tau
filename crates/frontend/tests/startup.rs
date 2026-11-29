@@ -111,10 +111,9 @@ fn authored_migration_preserves_work_and_rejects_a_future_version() {
     store.put("pair", "draft", &"keep this through migration").unwrap();
     drop(store);
     let db = Connection::open(root.path().join("client.sqlite3")).unwrap();
-    db.execute_batch("DROP TABLE chat_aliases; PRAGMA user_version=1").unwrap();
+    db.execute_batch("PRAGMA user_version=1").unwrap();
     let store = Store::open(root.path().into()).unwrap();
     assert_eq!(store.get::<String>("pair", "draft").unwrap(), "keep this through migration");
-    assert_eq!(store.resolve_chat("pair", "chat").unwrap(), "chat");
     assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).unwrap(), 2);
     drop(store);
     db.execute_batch("PRAGMA user_version=999").unwrap();

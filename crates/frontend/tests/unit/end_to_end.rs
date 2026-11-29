@@ -280,8 +280,7 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     );
     c.request(ClientCommand::GetSettings).unwrap();
     until(&mut c, |c| c.daemon_settings.is_some()).await;
-    let mut draft = daemon_settings::Draft::new(c.daemon_settings.as_ref().unwrap(), c.identity.clone()).unwrap();
-    assert_eq!(draft.identity, c.identity);
+    let mut draft = daemon_settings::Draft::new(c.daemon_settings.as_ref().unwrap()).unwrap();
     assert_eq!(draft.revision, 0);
     assert_eq!(daemon_settings::SECTIONS[draft.section], "Prompts");
     assert_eq!(draft.definition().name, "Default system prompt");

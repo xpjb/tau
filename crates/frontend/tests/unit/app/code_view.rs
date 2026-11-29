@@ -327,12 +327,7 @@ async fn remote_picker_results_wake_and_repaint_without_input_or_polling_frames(
         result = &mut daemon => panic!("Fixture daemon stopped during startup: {result:?}"),
         _ = until(&mut app, &ctx, &mut wakes, |a| a.controller.epoch.is_some() && a.controller.account.source_lineage.is_some()) => {},
     }
-    let session = app.controller.request(ClientCommand::CreateSession {
-        project_id: general_project_id(),
-        model: "openai-codex/gpt-6-astra".parse().unwrap(),
-    }).unwrap();
-    until(&mut app, &ctx, &mut wakes, |a| a.controller.account.sessions.iter().any(|s| s.id == session)).await;
-    app.controller.select(&session).unwrap();
+    app.controller.new_chat().unwrap();
     assert!(app.controller.file_index.is_none());
     app.ui.window_focused = true;
     app.key("Space", true, false); app.input("needle.rs");

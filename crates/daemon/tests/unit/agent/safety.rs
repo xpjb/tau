@@ -11,7 +11,7 @@ async fn upload(manager:&AgentManager,spec:&UploadSpec,bytes:&[u8]) {
 async fn sqlite_full_cannot_accept_a_prompt_or_start_provider_work() {
     let mut model=ModelServer::start(vec![completion("done",vec![])]).await;
     let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
-    let id=manager.create_session(None,"general").await.unwrap();
+    let id=manager.create_session("general").await.unwrap();
     let before=manager.inner.state.block_cursor().await.unwrap();
     manager.inner.state.access(|db| {let pages:u64=db.query_row("PRAGMA page_count",[],|r|r.get(0))?;db.pragma_update(None,"max_page_count",pages)?;Ok(())}).await.unwrap();
     let text="full database ".repeat(4000);
@@ -26,13 +26,13 @@ async fn sqlite_full_cannot_accept_a_prompt_or_start_provider_work() {
 #[tokio::test]
 async fn upload_ownership_survives_fork_parent_delete_and_rejects_changed_publications() {
     let model=ModelServer::start(vec![]).await;let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
-    let id=manager.create_session(None,"general").await.unwrap();let bytes=vec![42;BLOCK_CHUNK_BYTES*3];let spec=file_spec("owned",&id,&bytes);upload(&manager,&spec,&bytes).await;
+    let id=manager.create_session("general").await.unwrap();let bytes=vec![42;BLOCK_CHUNK_BYTES*3];let spec=file_spec("owned",&id,&bytes);upload(&manager,&spec,&bytes).await;
     let (a,b)=tokio::join!(manager.finish_upload(spec.clone()),manager.finish_upload(spec.clone()));let path=a.unwrap().file.unwrap().path;assert_eq!(path,b.unwrap().file.unwrap().path);
     let child=manager.clone_session(&id).await.unwrap();let grandchild=manager.clone_session(&child).await.unwrap();
     manager.delete_session(&id).await.unwrap();manager.delete_session(&child).await.unwrap();assert_eq!(std::fs::read(&path).unwrap(),bytes);
     // The retained export cannot be rebound after its pure upload lease expires.
     manager.inner.state.access(|db| {db.execute("DELETE FROM blocks WHERE scope='@uploads'",[])?;Ok(())}).await.unwrap();
-    let other=manager.create_session(None,"general").await.unwrap();let changed=file_spec("owned",&other,b"different");upload(&manager,&changed,b"different").await;
+    let other=manager.create_session("general").await.unwrap();let changed=file_spec("owned",&other,b"different");upload(&manager,&changed,b"different").await;
     assert!(manager.finish_upload(changed).await.unwrap_err().to_string().contains("bound"));assert_eq!(std::fs::read(&path).unwrap(),bytes);
     manager.delete_session(&grandchild).await.unwrap();assert!(!std::path::Path::new(&path).exists());
     let late=file_spec("late",&other,b"abcd");manager.begin_upload(late.clone()).await.unwrap();manager.delete_session(&other).await.unwrap();assert!(manager.write_upload(late.clone(),0,b"abcd".to_vec()).await.is_err());assert!(manager.finish_upload(late).await.is_err());
@@ -42,7 +42,7 @@ async fn upload_ownership_survives_fork_parent_delete_and_rejects_changed_public
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cancelling_after_file_rename_keeps_finalization_owned_until_sqlite_seals() {
     let model=ModelServer::start(vec![]).await;let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
-    let id=manager.create_session(None,"general").await.unwrap();let bytes=vec![13;BLOCK_CHUNK_BYTES*8];let spec=file_spec("cancel-publication",&id,&bytes);upload(&manager,&spec,&bytes).await;
+    let id=manager.create_session("general").await.unwrap();let bytes=vec![13;BLOCK_CHUNK_BYTES*8];let spec=file_spec("cancel-publication",&id,&bytes);upload(&manager,&spec,&bytes).await;
     let publication=manager.inner.upload_publication.lock().await;
     let task=tokio::spawn({let manager=manager.clone();let spec=spec.clone();async move {manager.finish_upload(spec).await}});
     let dir=manager.inner.config.upload_root.join(&id);let end=std::time::Instant::now()+Duration::from_secs(5);
@@ -66,7 +66,7 @@ async fn cancelling_after_file_rename_keeps_finalization_owned_until_sqlite_seal
 async fn catalogue_pages_reset_on_membership_change_and_delete_many_cold_chats() {
     let model=ModelServer::start(vec![]).await;let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
     let topic=uuid::Uuid::new_v4().to_string();manager.create_project(topic.clone(),"Many".into(),"context".repeat(9000)).await.unwrap();
-    let first=manager.create_session(None,&topic).await.unwrap();manager.close_session(&first).await.unwrap();
+    let first=manager.create_session(&topic).await.unwrap();manager.close_session(&first).await.unwrap();
     manager.inner.state.access({let first=first.clone();move |db| {
         let raw:String=db.query_row("SELECT data FROM sessions WHERE id=?1",[first],|r|r.get(0))?;let tx=db.transaction()?;
         for n in 0..140 {let id=format!("cold-{n:03}");tx.execute("INSERT INTO sessions(id,data,queue,activity,starter) VALUES(?1,?2,?3,0,0)",rusqlite::params![id,raw,serde_json::to_string(&tau_net::QueueState::native())?])?;}tx.commit()?;Ok(())
@@ -86,7 +86,7 @@ async fn catalogue_pages_reset_on_membership_change_and_delete_many_cold_chats()
 #[tokio::test]
 async fn restored_execution_requires_review_and_review_does_not_run_or_replay() {
     let model=ModelServer::start(vec![]).await;let (root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
-    let id=manager.create_session(None,"general").await.unwrap();
+    let id=manager.create_session("general").await.unwrap();
     let generation=manager.runtime(&id).await.unwrap().content.lock().await.transcript.as_ref().unwrap().generation.clone();
     manager.queue_control(&id,&generation,"hold",tau_net::QueueOperation::Pause {run_id:None,boundary:"turn".into()}).await.unwrap();
     manager.prompt(&id,"Held work","held").await.unwrap();

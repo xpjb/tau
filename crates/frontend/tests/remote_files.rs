@@ -38,13 +38,8 @@ async fn remote_files_stream_live_updates_search_parent_traversal_and_cancel_wit
         result=&mut daemon=>panic!("Fixture daemon stopped during startup: {result:?}"),
         _=until(&mut c,|c|c.epoch.is_some())=>{},
     }
-    let session = c.request(tau_net::ClientCommand::CreateSession {
-        project_id: tau_net::general_project_id(),
-        model: "openai-codex/gpt-6-astra".parse().unwrap(),
-    }).unwrap();
-    until(&mut c,|c|c.account.sessions.iter().any(|s|s.id==session)).await;
-    c.select(&session).unwrap();
-    until(&mut c,|c|c.selected().is_some_and(|chat|chat.feed.synchronized)).await;
+    c.new_chat().unwrap();
+    let session = c.account.selected.clone().unwrap();
     c.draft("untouched comment draft".into()).unwrap();
     let update=query(&mut c,None,FileOperation::List {after:None}).await;
     assert!(matches!(&update.response,Ok(FileReply::Directory {path,entries,..}) if path==cwd.to_str().unwrap() && entries.iter().any(|e|e.name=="src" && e.directory)));
@@ -76,11 +71,8 @@ async fn remote_files_stream_live_updates_search_parent_traversal_and_cancel_wit
     assert_eq!(c.selected().unwrap().local.draft,"untouched comment draft");
     assert!(c.selected().unwrap().local.pending.is_empty());
     let db=rusqlite::Connection::open(root.path().join("tau.sqlite3")).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM sessions",[],|r|r.get::<_,u64>(0)).unwrap(),0);
     assert_eq!(db.query_row("SELECT count(*) FROM events WHERE session_id=?1",[&session],|r|r.get::<_,u64>(0)).unwrap(),0);
-    // Existence is checked on the daemon, not trusted from a client-supplied cwd.
-    let generation=c.view_files(Some(FileRequest {session_id:"missing-chat".into(),path:None,operation:FileOperation::List {after:None}})).unwrap();
-    until(&mut c,|c|c.file_update.as_ref().is_some_and(|u|u.generation==generation)).await;
-    assert!(c.file_update.as_ref().unwrap().response.is_err());
     c.sync_file_index(None).unwrap();
     drop(c);daemon.abort();let _=daemon.await;
 }

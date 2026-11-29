@@ -521,13 +521,6 @@ impl tau_net::native::Backend for AgentManager {
     fn files(&self, request: tau_net::files::FileRequest) -> futures_util::future::BoxFuture<'static, Result<tau_net::files::FileReply>> {
         let manager = self.clone();
         async move {
-            let session = request.session_id.clone();
-            manager.inner.state.read(move |db| {
-                ensure!(db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)", [&session], |r| r.get::<_, bool>(0))?, "Chat no longer exists");
-                Ok(())
-            }).await?;
-            // This is the single cwd resolution point. Today's daemon uses one
-            // cwd; future per-chat roots do not alter transport or UI lifetimes.
             manager.inner.files.request(manager.inner.config.cwd.clone(), request).await
         }.boxed()
     }

@@ -180,7 +180,6 @@ pub fn fields(section: usize) -> &'static [Field] {
     }
 }
 pub struct Draft {
-    pub identity: String,
     pub revision: u64,
     pub section: usize,
     pub field: usize,
@@ -189,9 +188,8 @@ pub struct Draft {
     value: Value,
 }
 impl Draft {
-    pub fn new(settings: &Settings, identity: String) -> Result<Self> {
+    pub fn new(settings: &Settings) -> Result<Self> {
         Ok(Self {
-            identity,
             revision: settings.revision,
             section: 2,
             field: 0,

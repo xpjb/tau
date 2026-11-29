@@ -27,7 +27,7 @@ async fn chat_activity_bumps_acceptance_and_settlement_not_streaming_tools_or_qu
     last.gate = Some(last_gate.clone());
     let mut model = ModelServer::start(vec![first, second, last]).await;
     let (root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-    let id = manager.create_session(None, "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     let created = activity(&manager, &id).await;
     let mut notices = manager.subscribe();
     manager.prompt(&id, "first prompt", "first").await.unwrap();
@@ -39,7 +39,7 @@ async fn chat_activity_bumps_acceptance_and_settlement_not_streaming_tools_or_qu
     }
     assert!(refresh, "accepted sends publish activity without waiting for an agent reply");
     model.request().await;
-    let newer = manager.create_session(Some(&id), "general").await.unwrap();
+    let newer = manager.create_session("general").await.unwrap();
     assert!(activity(&manager, &newer).await > accepted);
     first_gate.notify_one();
     model.request().await;
@@ -58,7 +58,7 @@ async fn chat_activity_bumps_acceptance_and_settlement_not_streaming_tools_or_qu
     assert!(matches!(manager.prompt(&id, "queued follow-up", "queued").await.unwrap().disposition, PromptDisposition::Queued));
     let queued = activity(&manager, &id).await;
     assert!(queued > activity(&manager, &newer).await);
-    let newest = manager.create_session(Some(&newer), "general").await.unwrap();
+    let newest = manager.create_session("general").await.unwrap();
     stream_gate.notify_one();
     model.request().await; // queued user is consumed, but the agent has not settled
     assert_eq!(activity(&manager, &id).await, queued);
@@ -90,11 +90,11 @@ async fn chat_activity_error_and_abort_bump_only_when_the_run_settles() {
         let reply = Reply { status: 400, bytes: b"fixture failure".to_vec(), gate: Some(gate.clone()), body_gate: None };
         let mut model = ModelServer::start(vec![reply]).await;
         let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-        let id = manager.create_session(None, "general").await.unwrap();
+        let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id, "prompt", "send").await.unwrap();
         model.request().await;
         let accepted = activity(&manager, &id).await;
-        let newer = manager.create_session(Some(&id), "general").await.unwrap();
+        let newer = manager.create_session("general").await.unwrap();
         assert_eq!(activity(&manager, &id).await, accepted);
         if abort { manager.abort(&id, "abort").await.unwrap(); }
         else { gate.notify_one(); }
@@ -112,7 +112,7 @@ async fn chat_activity_error_and_abort_bump_only_when_the_run_settles() {
 async fn chat_activity_failed_acceptance_does_not_bump_and_background_metadata_stays_quiet() {
     let model = ModelServer::start(vec![]).await;
     let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
-    let id = manager.create_session(None, "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     let before = activity(&manager, &id).await;
     manager.inner.state.access(|db| {
         db.execute_batch("CREATE TRIGGER reject_queue BEFORE INSERT ON queue BEGIN SELECT RAISE(ABORT,'fixture disk failure'); END;")?;

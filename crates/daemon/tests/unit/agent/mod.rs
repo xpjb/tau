@@ -712,7 +712,7 @@ async fn native_title_request_uses_configured_prompt_and_never_overwrites_a_manu
     let mut settings=manager.inner.settings.get(); settings.daemon.generate_titles=true; settings.daemon.title_prompt="Exact template: {text}\n".into();
     settings.daemon.title_model=Some("openai-codex/title-without-metadata".parse().unwrap());
     manager.set_settings(settings.revision,settings).await.unwrap();
-    let id=manager.create_session(None, "general").await.unwrap(); let task_manager=manager.clone(); let task_id=id.clone();
+    let id=manager.create_session("general").await.unwrap(); let task_manager=manager.clone(); let task_id=id.clone();
     let title=tokio::spawn(async move { task_manager.title_after_prompt(&task_id,"Example task").await; });
     let request=model.request().await;
     assert_eq!(request["model"],"title-without-metadata");
@@ -724,11 +724,11 @@ async fn native_title_request_uses_configured_prompt_and_never_overwrites_a_manu
     assert_eq!(manager.inner.state.get(&id).await.unwrap().unwrap().title,"Manually named");
     let mut settings=manager.inner.settings.get(); settings.daemon.title_model=None;
     manager.set_settings(settings.revision,settings).await.unwrap();
-    let next=manager.create_session(None, "general").await.unwrap();
+    let next=manager.create_session("general").await.unwrap();
     manager.title_after_prompt(&next,"Next task").await;
     assert_eq!(model.request().await["model"],"gpt-6-astra");
     assert_eq!(manager.inner.state.get(&next).await.unwrap().unwrap().title,"Chat model title");
-    let failed=manager.create_session(None, "general").await.unwrap();
+    let failed=manager.create_session("general").await.unwrap();
     manager.title_after_prompt(&failed,"Fallback first line\nMore text").await;
     model.request().await;
     assert_eq!(manager.inner.state.get(&failed).await.unwrap().unwrap().title,"Fallback first line");
@@ -1104,7 +1104,7 @@ async fn moving_during_tool_run_keeps_that_turn_stable_and_project_delete_cancel
 async fn cold_acceptance_and_abort_do_not_wait_for_provider_context_preparation() {
     let model=ModelServer::start(vec![]).await;
     let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
-    let id=manager.create_session(None,"general").await.unwrap();manager.close_session(&id).await.unwrap();
+    let id=manager.create_session("general").await.unwrap();manager.close_session(&id).await.unwrap();
     let gate=Arc::new(Notify::new());*manager.inner.state.context_gate.lock().unwrap()=Some(gate.clone());
     let first=tokio::time::timeout(Duration::from_millis(500),manager.prompt(&id,"first","cold-first")).await.unwrap().unwrap();
     assert!(matches!(first.disposition,tau_net::PromptDisposition::Submitted));
@@ -1214,7 +1214,7 @@ async fn codex_signin_failure_prompts_the_client_and_keeps_the_turn_for_explicit
     let mut model = ModelServer::start(vec![]).await;
     let (root, manager, _, server) = fixture(&model, Api::Codex).await;
     tokio::fs::remove_file(root.path().join("auth.json")).await.unwrap();
-    let session = manager.create_session(None,"general").await.unwrap();
+    let session = manager.create_session("general").await.unwrap();
     let mut messages=manager.subscribe();
     manager.prompt(&session,"saved user message","signin-prompt").await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {

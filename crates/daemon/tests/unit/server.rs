@@ -136,8 +136,8 @@ async fn pings_clients_and_reaps_missing_pongs_without_waiting_for_commands() {
 
     };
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let id = manager.create_session(None, "general").await.unwrap();
-    let other = manager.create_session(Some(&id), "general").await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
+    let other = manager.create_session("general").await.unwrap();
     let state = AppState { config, manager: manager.clone(), telemetry_gate: Arc::new(Mutex::new(())),
         transfers: Arc::new(tau_net::native::Server::bind("127.0.0.1:0".parse().unwrap(),Arc::new(manager.clone())).await.unwrap()), requests:Arc::new(tokio::sync::Semaphore::new(32)),admissions:Arc::new(tokio::sync::Semaphore::new(128)) };
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();

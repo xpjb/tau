@@ -200,6 +200,7 @@ impl OperationDialog {
         cx.ui.requests.push_back(Request::Close(self.id));
         Ok(())
     }
+    #[cfg(test)]
     pub fn buttons(&self) -> Vec<(&str, Rect)> {
         self.form.items.iter().filter_map(|(_, b, _)| b.control.rect.map(|r| (b.label.as_str(), r))).collect()
     }

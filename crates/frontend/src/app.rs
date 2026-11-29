@@ -24,6 +24,7 @@ use tau_net::*;
 mod attachments;
 mod notices;
 use crate::notice::DownloadTarget;
+#[cfg(any(target_os = "android", test))]
 mod mobile_input;
 mod ui;
 mod ui_owner;
@@ -270,7 +271,7 @@ impl App {
     pub fn hover(&mut self, point: Option<Vec2>) {
         self.ui_event(ui::Event::Hover(point));
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(test, not(target_os = "android")))]
     pub fn wheel(&mut self, amount: f32, horizontal: bool, point: Vec2) {
         self.scroll(amount, horizontal, point, false);
     }
@@ -420,6 +421,7 @@ impl App {
     fn editor(&mut self) -> Option<&mut Editor> {
         self.root.editor(self.ui.focus).map(|f| &mut f.editor)
     }
+    #[cfg(any(target_os = "android", test))]
     fn edited(&mut self) {
         self.with_ui(|root, cx| {
             if cx.ui.focus == Some(root.workspace.chat.composer.field.control.target) {
