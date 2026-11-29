@@ -22,8 +22,7 @@ winresource = { version = "0.1", default-features = false }
 tau-code-viewer = { path = "../code-viewer", features = ["syntax"] }
 libc = "0.2"
 tempfile = "3"
-tau-block-store = { path = "../block-store" }
-tau-net = { path = "../net", features = ["native"] }
+tau-net = { path = "../net", features = ["quic"] }
 barkdown = { git = "https://github.com/xpjb/barkdown", rev = "9dc5dd99164585876c38aba76dfa09a34a2ae2eb" }
 chad = { git = "https://github.com/xpjb/chad", rev = "0d798b56e4055416bb66cba9f7e8ed3f75fe9128" }
 sanscale = { workspace = true }
@@ -35,10 +34,7 @@ serde_json = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs"] }
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs", "io-util"] }
 url = "2"
 log = "0.4"
 unicode-segmentation = "1"
@@ -58,15 +54,13 @@ zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 living-telemetry = { git = "https://github.com/xpjb/living-telemetry", rev = "59e5fcf03f4fdab38d3cc829d7741f3008e65743" }
 
 [target.'cfg(windows)'.dependencies]
-# Existing thread-local counters distinguish encoded text/emoji draws from
-# nonempty inputs. No GPU queries/readback or timing instrumentation is enabled.
 sanscale = { workspace = true, features = ["perf-counters"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 sanscale = { workspace = true, features = ["perf-counters"] }
 tempfile = "3"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["json"] }
 taud = { path = "../daemon" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["registry"] }

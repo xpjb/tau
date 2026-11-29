@@ -1,17 +1,19 @@
-//! Shared Tau messages, content contracts and optional native streams.
+//! Shared Tau domain messages, 1-RTT sync contracts, and concrete `quinn` QUIC transport.
 //! No SQLite or frontend/daemon policy lives in this crate.
 use serde::{Deserialize, Serialize};
 
-pub mod settings;
 pub mod files;
-pub mod blocks;
+pub mod settings;
+pub mod sync;
 mod transcript;
 pub use transcript::*;
 
-// Protocol 28 moves model selection onto ChatCreation/CreateSession and trims ModelCatalog.
-pub const PROTOCOL_VERSION: u32 = 28;
-pub const MAX_CONTROL_BYTES: usize = 4096;
-pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "quic")]
+pub mod quic;
+
+// Protocol 29 replaces WS + iroh/block-store with single quinn QUIC + direct domain sync.
+pub const PROTOCOL_VERSION: u32 = 29;
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 256 * 1024;
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const BUILTIN_COMMANDS: &[&str] = &["compact", "model", "thinking", "name", "fast"];
@@ -19,6 +21,9 @@ pub const FAST_OPTIONS: &[&str] = &["on", "off", "status"];
 pub const GENERAL_PROJECT_ID: &str = "general";
 pub const MAX_PROJECT_NAME_CHARS: usize = 48;
 pub const MAX_PROJECT_PROMPT_CHARS: usize = 64 * 1024;
+pub const MAX_CRASH_BYTES: usize = 24 * 1024;
+pub const MAX_UPLOAD_BYTES: usize = 50_000_000;
+
 pub fn general_project_id() -> String { GENERAL_PROJECT_ID.into() }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -34,12 +39,10 @@ impl Project {
         Self { id: general_project_id(), name: "General".into(), prompt: String::new(), revision: 0 }
     }
 }
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeleteProjectMode { MoveToGeneral, DeleteChats }
-
-pub const MAX_CRASH_BYTES: usize = 24 * 1024;
-pub const MAX_UPLOAD_BYTES: usize = 50_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClientRequest {
@@ -49,21 +52,14 @@ pub struct ClientRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ClientCommand {
-    ConnectBlocks { node_id: String },
-    /// A complete ClientRequest uploaded through the native data connection.
-    Input { content: blocks::ContentRef },
     GetSession { session_id: String },
     GetReceipts { session_id: String, requests: Vec<String> },
     GetOperation { operation_id: String },
     ListSessions,
-    ReviewRestore {session_id:String},
-    ListPage {catalog_id:String,projects:bool,after:Option<String>,revision:u64},
+    ReviewRestore { session_id: String },
+    ListPage { catalog_id: String, projects: bool, after: Option<String>, revision: u64 },
     CreateProject { project_id: String, name: String, prompt: String },
     UpdateProject { project_id: String, revision: u64, name: String, prompt: String },
     DeleteProject { project_id: String, revision: u64, mode: DeleteProjectMode },
@@ -72,7 +68,6 @@ pub enum ClientCommand {
     SetSettings { revision: u64, settings: Box<settings::Settings> },
     GetModelCatalog,
     RefreshModelCatalog { provider: String },
-    /// Read-only account quota; never a model prompt or a session operation.
     GetCodexUsage {
         #[serde(default)]
         force: bool,
@@ -90,7 +85,6 @@ pub enum ClientCommand {
     Prompt {
         session_id: String,
         text: String,
-        /// Create a new named chat with this first prompt in one daemon operation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         create: Option<ChatCreation>,
     },
@@ -99,86 +93,55 @@ pub enum ClientCommand {
         generation: String,
         operation: QueueOperation,
     },
-    Abort {
-        session_id: String,
-    },
-    CloseSession {
-        session_id: String,
-    },
-    DeleteSession {
-        session_id: String,
-    },
-    RenameSession {
-        session_id: String,
-        title: String,
-    },
-    ForkSession {
-        session_id: String,
-        entry_id: String,
-    },
-    CloneSession {
-        session_id: String,
-    },
+    Abort { session_id: String },
+    CloseSession { session_id: String },
+    DeleteSession { session_id: String },
+    RenameSession { session_id: String, title: String },
+    ForkSession { session_id: String, entry_id: String },
+    CloneSession { session_id: String },
 }
 
 impl ClientCommand {
-    pub fn journalled_control(&self)->bool {
-        matches!(self,Self::ReviewRestore {..}|Self::CreateSession {..}|Self::CreateProject {..}|Self::UpdateProject {..}|Self::DeleteProject {..}
-            |Self::MoveSession {..}|Self::SetSettings {..}|Self::CloseSession {..}|Self::DeleteSession {..}
-            |Self::RenameSession {..}|Self::ForkSession {..}|Self::CloneSession {..})
+    pub fn journalled_control(&self) -> bool {
+        matches!(
+            self,
+            Self::ReviewRestore { .. }
+                | Self::CreateSession { .. }
+                | Self::CreateProject { .. }
+                | Self::UpdateProject { .. }
+                | Self::DeleteProject { .. }
+                | Self::MoveSession { .. }
+                | Self::SetSettings { .. }
+                | Self::CloseSession { .. }
+                | Self::DeleteSession { .. }
+                | Self::RenameSession { .. }
+                | Self::ForkSession { .. }
+                | Self::CloneSession { .. }
+        )
     }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum QueueOperation {
-    Edit {
-        request_id: String,
-        revision: u64,
-        text: String,
-    },
-    Delete {
-        request_id: String,
-        revision: u64,
-    },
-    Prefix {
-        run_id: Option<String>,
-        requests: Vec<QueueRef>,
-        boundary: String,
-    },
-    Pause {
-        run_id: Option<String>,
-        boundary: String,
-    },
-    Resume {
-        run_id: Option<String>,
-    },
-    Cancel {
-        control_id: String,
-    },
+    Edit { request_id: String, revision: u64, text: String },
+    Delete { request_id: String, revision: u64 },
+    Prefix { run_id: Option<String>, requests: Vec<QueueRef>, boundary: String },
+    Pause { run_id: Option<String>, boundary: String },
+    Resume { run_id: Option<String> },
+    Cancel { control_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(
-    tag = "type",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ServerMessage {
-    BlockConnection { offer: blocks::BulkOffer },
-    /// Large descriptors travel over native data, never as a WebSocket body.
-    Data { content: blocks::ContentRef, key: String, session_id: Option<String>, reports: Vec<OperationReceipt>, operation_id: Option<String>, route:Option<String> },
     Receipts { session_id: String, reports: Vec<OperationReceipt> },
     Accepted { request_id: String },
     Operation { operation_id: String, registered: bool, response: Option<Box<ServerMessage>> },
     Hello {
         protocol_version: u32,
         daemon_version: String,
-        #[serde(default)] lineage:Option<String>,
+        #[serde(default)] lineage: Option<String>,
     },
     Response {
         request_id: String,
@@ -203,16 +166,40 @@ pub enum ServerMessage {
     CodexLoginRequired { session_id: String },
     ModelCatalog { catalog: ModelCatalog },
     Notice { session_id: String, message: String },
-    SessionPage {catalog_id:String,revision:u64,after:Option<String>,next:Option<String>,sessions:Vec<SessionSummary>,states:std::collections::BTreeMap<String,u64>},
-    ProjectPage {catalog_id:String,revision:u64,after:Option<String>,next:Option<String>,projects:Vec<Project>},
+    SessionPage {
+        catalog_id: String,
+        revision: u64,
+        after: Option<String>,
+        next: Option<String>,
+        sessions: Vec<SessionSummary>,
+        states: std::collections::BTreeMap<String, u64>,
+    },
+    ProjectPage {
+        catalog_id: String,
+        revision: u64,
+        after: Option<String>,
+        next: Option<String>,
+        projects: Vec<Project>,
+    },
     SessionState {
         session_id: String,
-        #[serde(default)] revision:u64,
-        #[serde(default)] restore_review:Option<bool>,
+        #[serde(default)] revision: u64,
+        #[serde(default)] restore_review: Option<bool>,
         status: SessionStatus,
         context_usage: Option<ContextUsage>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+    },
+    /// Ephemeral live streaming update (in-memory overlay, never written to SQLite).
+    LiveUpdate {
+        session_id: String,
+        events: Vec<Event>,
+        removed: Vec<String>,
+    },
+    /// Authoritative commit notification so clients pull `since_seq` in 1 RTT.
+    SessionSynced {
+        session_id: String,
+        head_seq: u64,
     },
     ResyncRequired {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,7 +207,6 @@ pub enum ServerMessage {
     },
 }
 
-/// Ephemeral device authorization only. Provider tokens never leave the daemon.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum CodexLogin {
@@ -229,20 +215,19 @@ pub enum CodexLogin {
     Failed { message: String },
     Cancelled,
 }
+
 pub const CODEX_LOGIN_URL: &str = "https://auth.openai.com/codex/device";
 pub const CODEX_SIGN_IN_REQUIRED: &str = "Sign in to Codex to continue. Use Settings → Sign in to Codex. No terminal command is needed.";
 
 impl ServerMessage {
-    /// Only superseded replicated state may be coalesced. Response IDs retain
-    /// distinct delivery; their durable acceptance is not a display cursor.
     pub fn replication_key(&self) -> Option<String> {
         match self {
-            Self::SessionState {session_id,..}=>Some(format!("state:{session_id}")),
-            Self::Settings {..}=>Some("settings".into()),
-            Self::ModelCatalog {..}=>Some("model-catalog".into()),
-            Self::ResyncRequired {session_id}=>Some(format!("resync:{session_id:?}")),
-            Self::Data {key,..}=>Some(key.clone()),
-            _=>None,
+            Self::SessionState { session_id, .. } => Some(format!("state:{session_id}")),
+            Self::SessionSynced { session_id, .. } => Some(format!("sync:{session_id}")),
+            Self::Settings { .. } => Some("settings".into()),
+            Self::ModelCatalog { .. } => Some("model-catalog".into()),
+            Self::ResyncRequired { session_id } => Some(format!("resync:{session_id:?}")),
+            _ => None,
         }
     }
 
@@ -326,7 +311,6 @@ pub struct CodexUsageWindow {
 pub struct CodexUsage {
     pub provider: String,
     pub fetched_at_ms: u64,
-    /// Age of a daemon-cached report when returned, for monotonic reset countdowns.
     #[serde(default)]
     pub age_ms: u64,
     pub plan: Option<String>,
@@ -337,7 +321,6 @@ pub struct CodexUsage {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
-    /// Last provider-reported turn total. This is not a live tokenizer count.
     pub tokens: Option<u64>,
     pub context_window: Option<u64>,
 }
@@ -354,13 +337,13 @@ pub struct SessionSummary {
     pub context_usage: Option<ContextUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<SessionModel>,
-    /// Saved per-chat selection, not the current default for new chats.
-    /// Older local account caches may not have received it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     pub parent_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub head_seq: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -380,7 +363,7 @@ pub struct UploadedFile {
     pub size: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashReport {
     pub schema: u32,
@@ -397,7 +380,7 @@ pub struct CrashReport {
     pub causes: Vec<CrashCause>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashCause {
     pub exception_class: String,
@@ -406,7 +389,7 @@ pub struct CrashCause {
     pub selection_range: Option<CrashRange>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashRange {
     pub start: i32,
@@ -414,7 +397,7 @@ pub struct CrashRange {
     pub text_length: i32,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashFrame {
     pub class_name: String,
@@ -437,11 +420,11 @@ pub struct ChatCreation {
     pub model: SessionModel,
 }
 
-/// Advisory model suggestions for autocomplete and quick-model search.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCatalog {
-    #[serde(default)] pub revision: u64,
+    #[serde(default)]
+    pub revision: u64,
     pub models: Vec<ModelSuggestion>,
 }
 
@@ -449,22 +432,26 @@ impl std::str::FromStr for SessionModel {
     type Err = &'static str;
     fn from_str(slug: &str) -> Result<Self, Self::Err> {
         let (provider, model) = slug.split_once('/').ok_or("Use provider/model")?;
-        if provider.is_empty() || model.is_empty() || slug.len() > 240
-            || slug.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if provider.is_empty()
+            || model.is_empty()
+            || slug.len() > 240
+            || slug.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err("Use provider/model without whitespace (up to 240 bytes)");
         }
         Ok(Self { provider: provider.into(), model_id: model.into() })
     }
 }
 
-/// Durable intent outcome, independent of display blocks and transcript windows.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all="camelCase")]
-pub struct OperationReceipt { pub id:String, pub accepted:bool, pub complete:bool, pub error:Option<String>, pub notice:Option<String> }
-
-/// Authenticated native streams. Protocol-only consumers need no runtime.
-#[cfg(feature = "native")]
-pub mod native;
+#[serde(rename_all = "camelCase")]
+pub struct OperationReceipt {
+    pub id: String,
+    pub accepted: bool,
+    pub complete: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TransferStatus {

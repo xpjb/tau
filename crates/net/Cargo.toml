@@ -5,24 +5,21 @@ edition = "2024"
 
 [features]
 default = []
-native = ["dep:futures-util", "dep:zstd", "dep:blake3", "dep:iroh", "dep:tokio"]
+quic = ["dep:quinn", "dep:rustls", "dep:rcgen", "dep:blake3", "dep:tokio"]
 
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-futures-util = { version = "0.3", optional = true }
-zstd = { version = "0.13", default-features = false, optional = true }
 blake3 = { version = "1.8", optional = true }
-iroh = { version = "=0.35.0", default-features = false, optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rcgen = { version = "0.13", default-features = false, features = ["ring"], optional = true }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
 
 [dev-dependencies]
-tau-block-store = { path = "../block-store" }
-rand = "0.8"
-rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
 
 [[test]]
-name = "native"
-required-features = ["native"]
+name = "quic"
+required-features = ["quic"]
