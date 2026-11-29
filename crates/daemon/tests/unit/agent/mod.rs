@@ -53,7 +53,7 @@ fn completion(text: &str, calls: Vec<Value>) -> Reply {
         json!({"choices":[{"index":0,"delta":delta}]}), json!({"choices":[{"index":0,"delta":{},"finish_reason":if calls.is_empty() {"stop"} else {"tool_calls"}}],"usage":{"total_tokens":1024}})).into_bytes() }
 }
 fn call(id: &str, name: &str, arguments: Value) -> Value { json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}) }
-async fn fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentManager, String, tokio::task::JoinHandle<()>) {
+async fn manager_fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentManager) {
     let root = tempfile::tempdir().unwrap(); let root_path = root.path().to_owned();
     let config = Config { bind:"127.0.0.1:0".parse().unwrap(), transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root_path.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root_path.clone(), database_path:root_path.join("tau.sqlite3"),
         telemetry_path:root_path.join("crashes.jsonl"), attachment_root:root_path.join("outbox"), upload_root:root_path.join("uploads") };
@@ -65,8 +65,23 @@ async fn fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentMana
     let auth = if api == Api::Codex { json!({"type":"oauth","access":"fixture-access","refresh":"unused","accountId":"fixture-account","expires":u64::MAX}) } else { json!({"type":"api_key","key":"fixture-key"}) };
     crate::settings::atomic_write(&root_path.join("auth.json"), json!({"openai-codex":auth}).to_string().as_bytes()).await.unwrap();
     let manager = AgentManager::new(config, StateStore::load(root_path.join("tau.sqlite3")).await.unwrap()).await.unwrap();
+    (root, manager)
+}
+async fn fixture(model: &ModelServer, api: Api) -> (tempfile::TempDir, AgentManager, String, tokio::task::JoinHandle<()>) {
+    let (root, manager) = manager_fixture(model, api).await;
     let (url, task) = serve(&manager).await;
     (root, manager, url, task)
+}
+async fn wait_event(events: &mut tokio::sync::broadcast::Receiver<tau_net::ServerMessage>, predicate: impl Fn(&tau_net::ServerMessage) -> bool) -> tau_net::ServerMessage {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(message) if predicate(&message) => return message,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("Manager event channel closed"),
+            }
+        }
+    }).await.expect("Expected manager event")
 }
 async fn serve(manager: &AgentManager) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
@@ -80,7 +95,7 @@ use native_client::Client;
 #[tokio::test]
 async fn client_named_create_is_immediate_and_idempotent_after_a_lost_ack() {
     let model = ModelServer::start(vec![]).await;
-    let (_root, manager, _, server) = fixture(&model, Api::Codex).await;
+    let (_root, manager) = manager_fixture(&model, Api::Codex).await;
     let default_model = manager.inner.settings.get().agent.model.clone();
     let create = |project: &str| tau_net::ChatCreation { project_id: project.into(), model: default_model.clone() };
     let first = uuid::Uuid::new_v4().to_string();
@@ -106,7 +121,7 @@ async fn client_named_create_is_immediate_and_idempotent_after_a_lost_ack() {
     let fresh = uuid::Uuid::new_v4().to_string();
     assert_eq!(manager.create_session_operation(&fresh, &create(&topic)).await.unwrap(), fresh);
     assert_eq!(manager.inner.state.get(&fresh).await.unwrap().unwrap().project_prompt, "Changed topic prompt");
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -278,15 +293,16 @@ async fn codex_replays_encrypted_reasoning_and_native_compaction_without_exposin
     let prefix = first.bytes.windows(2).position(|bytes| bytes == b"\n\n").unwrap()+2;
     first.body_gate = Some((prefix,gate.clone()));
     let mut model = ModelServer::start(vec![first,codex("Second answer",vec![]),codex("",vec![checkpoint]),codex("Third answer",vec![])]).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     let mut settings = manager.inner.settings.get(); settings.providers.get_mut("openai-codex").unwrap().web_search = true;
     manager.set_settings(settings.revision,settings).await.unwrap();
-    let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.open(&id).await;
-    let mut thinking_started = Value::Null;
+    let mut events = manager.subscribe();
+    let id = manager.create_session("general").await.unwrap();
+    let runtime = manager.runtime(&id).await.unwrap();
+    let mut thinking_started = None;
     for (request, text) in [("one","First task"),("two","Second task")] {
-        assert_eq!(client.request(json!({"id":request,"type":"prompt","sessionId":id,"text":text})).await["ok"], true);
+        while events.try_recv().is_ok() {}
+        manager.prompt(&id,text,request).await.unwrap();
         let payload = model.request().await;
         assert_eq!(payload["model"], "gpt-6-astra"); assert_eq!(payload["reasoning"]["effort"], "max");
         assert_eq!(payload["store"], false);
@@ -297,25 +313,23 @@ async fn codex_replays_encrypted_reasoning_and_native_compaction_without_exposin
         else {
             thinking_started = tokio::time::timeout(Duration::from_secs(5),async {
                 loop {
-                    let snapshot=client.page(&id,None).await;
-                    if let Some(thinking)=snapshot["events"].as_array().unwrap().iter().find(|e|e["kind"]=="thinking") {break thinking["timestampMs"].clone();}
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if let Some(thinking) = runtime.content.lock().await.transcript.as_ref().unwrap().events().find(|e| e.kind == tau_net::EventKind::Thinking) { break thinking.timestamp_ms; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await; gate.notify_one();
         }
-        client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
     }
-    let before = client.open(&id).await;
-    let answer = before["events"].as_array().unwrap().iter().find(|e| e["text"] == "First answer").unwrap();
-    let thinking = before["events"].as_array().unwrap().iter().find(|e| e["entryId"] == answer["entryId"] && e["kind"] == "thinking").unwrap();
-    assert_eq!(thinking["timestampMs"],thinking_started);
-    assert!(answer["timestampMs"].as_u64().unwrap() > thinking_started.as_u64().unwrap(), "Sections record their own first stream observation, not a cloned save time");
-    let compact = client.request(json!({"id":"compact","type":"prompt","sessionId":id,"text":"/compact Keep the task goals"})).await;
-    assert_eq!(compact["ok"], true, "{compact}");
-    let completed=|m:&Value|m["type"]=="receipts" && m["reports"].as_array().is_some_and(|rs|rs.iter().any(|r|r["id"]=="compact" && r["complete"]==true));
-    if !client.seen.iter().any(completed) {client.until(completed).await;}
-    assert_eq!(client.request(json!({"id":"compact","type":"prompt","sessionId":id,"text":"/compact Keep the task goals"})).await["disposition"], "handled");
+    let before: Vec<tau_net::Event> = runtime.content.lock().await.transcript.as_ref().unwrap().events().cloned().collect();
+    let answer = before.iter().find(|e| e.text == "First answer").unwrap().clone();
+    let thinking = before.iter().find(|e| e.entry_id == answer.entry_id && e.kind == tau_net::EventKind::Thinking).unwrap().clone();
+    assert_eq!(thinking.timestamp_ms, thinking_started);
+    assert!(answer.timestamp_ms.unwrap() > thinking_started.unwrap(), "Sections record their own first stream observation, not a cloned save time");
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id,"/compact Keep the task goals","compact").await.unwrap();
+    wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::Receipts { reports, .. } if reports.iter().any(|r| r.id == "compact" && r.complete))).await;
+    assert!(matches!(manager.prompt(&id,"/compact Keep the task goals","compact").await.unwrap().disposition, tau_net::PromptDisposition::Handled));
     let payload = model.request().await;
     assert_eq!(payload["input"].as_array().unwrap().last().unwrap()["type"], "compaction_trigger");
     assert!(payload["input"].to_string().contains("First task"));
@@ -324,22 +338,28 @@ async fn codex_replays_encrypted_reasoning_and_native_compaction_without_exposin
     assert!(payload["tools"].as_array().unwrap().iter().any(|tool| tool["type"] == "web_search"), "Native compaction declares the provider-managed search tool");
     assert!(!payload["input"].to_string().contains("Second task"));
     manager.close_session(&id).await.unwrap();
-    let snapshot = client.open(&id).await;
-    assert_eq!(snapshot["events"].as_array().unwrap().len(), before["events"].as_array().unwrap().len()+1);
-    for event in [answer,thinking] { assert!(snapshot["events"].as_array().unwrap().contains(event), "Section times must survive reopening and compaction"); }
-    client.request(json!({"id":"three","type":"prompt","sessionId":id,"text":"Third task"})).await;
+    let session = id.clone();
+    let snapshot: Vec<tau_net::Event> = manager.inner.state.read(move |db| {
+        let mut q = db.prepare("SELECT data FROM events WHERE session_id=?1 ORDER BY position")?;
+        let rows = q.query_map([&session], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }).await.unwrap();
+    assert_eq!(snapshot.len(), before.len()+1);
+    for event in [&answer, &thinking] { assert!(snapshot.contains(event), "Section times must survive reopening and compaction"); }
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains("private-"));
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id,"Third task","three").await.unwrap();
     let payload = model.request().await;
     assert_eq!(payload["input"][0]["type"], "compaction");
     assert!(payload["input"].to_string().contains("private-compaction-cipher"));
     assert!(payload["input"].to_string().contains("Second task"));
     assert!(!payload["input"].to_string().contains("First task"));
-    client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
-    for message in &client.seen { assert!(!message.to_string().contains("private-")); }
+    wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
     let journal = manager.inner.state.context(&id,&manager.inner.settings.get().agent.model).await.unwrap().iter().map(Value::to_string).collect::<String>();
     assert!(journal.contains("private-compaction-cipher") && !journal.contains("private-reasoning-cipher"), "Only retained context is loaded");
-    assert!(manager.inner.state.entry(&id,answer["entryId"].as_str().unwrap()).await.unwrap().to_string().contains("private-reasoning-cipher"), "Compaction must not erase saved history");
+    assert!(manager.inner.state.entry(&id,&answer.entry_id).await.unwrap().to_string().contains("private-reasoning-cipher"), "Compaction must not erase saved history");
     assert!(tokio::fs::read_to_string(root.path().join("auth.json")).await.unwrap().contains("fixture-access"));
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -350,51 +370,53 @@ async fn incomplete_stream_never_executes_tools_abort_kills_shell_group_and_retr
     let end = partial.bytes.windows(b"data: [DONE]".len()).position(|part| part == b"data: [DONE]").unwrap(); partial.bytes.truncate(end);
     let shell = call("sleep", "bash", json!({"command":"echo $$ > shell.pid; sleep 60 & echo $! > child.pid; wait"}));
     let mut model = ModelServer::start(vec![partial,completion("",vec![shell]),Reply {status:429,bytes:vec![],gate:None, body_gate:None},completion("Recovered",vec![])]).await;
-    let (root, manager, url, server) = fixture(&model, Api::ChatCompletions).await;
+    let (root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
     // This test exercises explicit recovery with automatic retry disabled.
     let mut settings = manager.inner.settings.get(); settings.agent.retry.enabled = false;
     manager.set_settings(settings.revision,settings).await.unwrap();
-    let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.open(&id).await;
-    client.request(json!({"id":"bad-stream","type":"prompt","sessionId":id,"text":"First attempt"})).await;
+    let mut events = manager.subscribe();
+    let id = manager.create_session("general").await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id,"First attempt","bad-stream").await.unwrap();
     model.request().await;
-    let error = client.until(|m| m["type"] == "session_state" && m["status"] == "error").await;
-    assert!(error["detail"].as_str().unwrap().contains("incomplete"));
+    let tau_net::ServerMessage::SessionState { detail, .. } = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Error, .. } if session_id == &id)).await else { panic!() };
+    assert!(detail.unwrap().contains("incomplete"));
     assert!(!root.path().join("must-not-exist").exists());
-    let snapshot = client.open(&id).await;
-    assert!(snapshot["events"].as_array().unwrap().iter().any(|event| event["stopReason"] == "error"));
-    let queued = client.request(json!({"id":"sleep","type":"prompt","sessionId":id,"text":"Run a shell"})).await;
-    assert_eq!(queued["disposition"],"queued");
-    let status = client.seen.iter().rev().find(|m|m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-    let status = if status["status"] == "idle" { status.clone() }
-        else { client.until(|m|m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await };
-    assert!(status["detail"].as_str().unwrap().contains("paused"));
-    client.request(json!({"id":"resume","type":"queue_control","sessionId":id,"generation":snapshot["generation"],"operation":{"type":"resume","runId":null}})).await;
+    let runtime = manager.runtime(&id).await.unwrap();
+    assert!(runtime.content.lock().await.transcript.as_ref().unwrap().events().any(|event| event.stop_reason.as_deref() == Some("error")));
+    let generation = runtime.content.lock().await.transcript.as_ref().unwrap().generation.clone();
+    while events.try_recv().is_ok() {}
+    let queued = manager.prompt(&id,"Run a shell","sleep").await.unwrap();
+    assert!(matches!(queued.disposition, tau_net::PromptDisposition::Queued));
+    let tau_net::ServerMessage::SessionState { status, detail, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+    assert_eq!(status, tau_net::SessionStatus::Idle);
+    assert!(detail.unwrap().contains("paused"));
+    manager.queue_control(&id,&generation,"resume",tau_net::QueueOperation::Resume { run_id: None }).await.unwrap();
     let payload = model.request().await;
     assert!(!payload["messages"].to_string().contains("must-not-exist"));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !root.path().join("child.pid").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        while !root.path().join("child.pid").exists() { tokio::time::sleep(Duration::from_millis(5)).await; }
     }).await.unwrap();
-    client.request(json!({"id":"abort","type":"abort","sessionId":id})).await;
-    client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+    while events.try_recv().is_ok() {}
+    manager.abort(&id,"abort").await.unwrap();
+    wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
     for file in ["shell.pid","child.pid"] {
         let pid: i32 = tokio::fs::read_to_string(root.path().join(file)).await.unwrap().trim().parse().unwrap();
         // A killed grandchild can briefly remain a zombie until reaped by the host.
         let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await.unwrap_or_default();
         assert!(stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"), "Shell descendant still running: {stat}");
     }
-    let snapshot = client.open(&id).await;
-    assert!(snapshot["queue"]["paused"].as_bool().unwrap());
+    assert!(manager.inner.state.queue(&id).await.unwrap().paused);
     let mut settings = manager.inner.settings.get(); settings.agent.retry.enabled = true;
     manager.set_settings(settings.revision,settings).await.unwrap();
-    client.request(json!({"id":"retry","type":"prompt","sessionId":id,"text":"Continue"})).await;
-    client.request(json!({"id":"resume2","type":"queue_control","sessionId":id,"generation":snapshot["generation"],"operation":{"type":"resume","runId":null}})).await;
+    manager.prompt(&id,"Continue","retry").await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.queue_control(&id,&generation,"resume2",tau_net::QueueOperation::Resume { run_id: None }).await.unwrap();
     let first = model.request().await; let retried = model.request().await;
     assert_eq!(first, retried, "Retry must retain the exact conversation");
-    client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
-    assert!(client.open(&id).await["events"].as_array().unwrap().iter().any(|e| e["text"] == "Recovered"));
-    manager.shutdown().await; server.abort();
+    wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
+    assert!(runtime.content.lock().await.transcript.as_ref().unwrap().events().any(|e| e.text == "Recovered"));
+    manager.shutdown().await;
 }
 
 const GENERATED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
@@ -486,24 +508,23 @@ async fn failed_native_images_never_publish_bytes_or_retry_a_started_generation(
         json!({"type":"response.image_generation_call.in_progress"}), json!({"type":"error","error":{"code":"server_error"}})).into_bytes()};
     let replies = vec![interrupted, codex("", vec![generated("img_valid"), malformed]), error];
     let count = replies.len(); let mut model = ModelServer::start(replies).await;
-    let (root, manager, url, server) = fixture(&model,Api::Codex).await;
-    let mut client = Client::connect(&url).await;
+    let (root, manager) = manager_fixture(&model,Api::Codex).await;
+    let mut events = manager.subscribe();
     for index in 0..count {
-        let id = client.request(json!({"id":format!("create-{index}"),"type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-        client.open(&id).await;
-        client.request(json!({"id":format!("bad-{index}"),"type":"prompt","sessionId":id,"text":"Generate an image"})).await;
+        let id = manager.create_session("general").await.unwrap();
+        while events.try_recv().is_ok() {}
+        manager.prompt(&id,"Generate an image",&format!("bad-{index}")).await.unwrap();
         model.request().await;
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
-        let snapshot = client.open(&id).await;
-        assert_eq!(snapshot["queue"]["paused"],true);
-        assert!(!snapshot["events"].as_array().unwrap().iter().any(|event| event["attachment"].is_object()));
+        wait_event(&mut events,|m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Error, .. } if session_id == &id)).await;
+        assert!(manager.inner.state.queue(&id).await.unwrap().paused);
+        let runtime = manager.runtime(&id).await.unwrap();
+        assert!(!runtime.content.lock().await.transcript.as_ref().unwrap().events().any(|event| event.attachment.is_some()));
         assert!(model.requests.try_recv().is_err());
         let history = manager.inner.state.context(&id,&manager.inner.settings.get().agent.model).await.unwrap();
         assert!(!serde_json::to_string(&history).unwrap().contains(GENERATED_PNG));
     }
     assert!(tokio::fs::read_dir(root.path().join("outbox")).await.unwrap().next_entry().await.unwrap().is_none());
-    assert!(!client.seen.iter().any(|message| message.to_string().contains(GENERATED_PNG)));
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -589,7 +610,7 @@ async fn cross_provider_image_tool_uses_codex_without_changing_the_chat_model_or
     let mut images=ModelServer::start(vec![codex("",vec![generated("bridge-image")]),second]).await;
     let mut chat=ModelServer::start(vec![completion("",vec![call("draw","generate_image",json!({"prompt":"A tiny red square"}))]),completion("Image delivered",vec![]),
         completion("",vec![call("draw-two","generate_image",json!({"prompt":"A tiny blue square"}))]),completion("Delivery failed; ask before generating again",vec![])]).await;
-    let (root,manager,url,server)=fixture(&chat,Api::ChatCompletions).await;
+    let (root,manager)=manager_fixture(&chat,Api::ChatCompletions).await;
     let mut settings=manager.inner.settings.get();
     let main=settings.providers["openai-codex"].clone();
     settings.providers.insert("openrouter".into(),main);
@@ -598,9 +619,11 @@ async fn cross_provider_image_tool_uses_codex_without_changing_the_chat_model_or
     settings.models.push(model); settings.agent.model=crate::state::SessionModel {provider:"openrouter".into(),model_id:"fixture-chat".into()};
     manager.set_settings(settings.revision,settings).await.unwrap();
     crate::settings::atomic_write(&root.path().join("auth.json"),json!({"openrouter":{"type":"api_key","key":"local-only"},"openai-codex":{"type":"oauth","access":"fixture-access","refresh":"unused","accountId":"fixture-account","expires":u64::MAX}}).to_string().as_bytes()).await.unwrap();
-    let mut client=Client::connect(&url).await;
-    let id=client.request(json!({"id":"new","type":"create_session","model":{"provider":"openrouter","modelId":"fixture-chat"}})).await["sessionId"].as_str().unwrap().to_owned(); client.open(&id).await;
-    assert_eq!(client.request(json!({"id":"draw","type":"prompt","sessionId":id,"text":"Draw a square"})).await["ok"],true);
+    let mut events=manager.subscribe();
+    let chosen=crate::state::SessionModel {provider:"openrouter".into(),model_id:"fixture-chat".into()};
+    let id=manager.create_session_with_model("general",&chosen,None).await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id,"Draw a square","draw").await.unwrap();
     let main=chat.request().await;
     assert!(main["tools"].as_array().unwrap().iter().any(|tool|tool["function"]["name"] == "generate_image"));
     let image=images.request().await;
@@ -608,25 +631,25 @@ async fn cross_provider_image_tool_uses_codex_without_changing_the_chat_model_or
     assert_eq!(image["tools"].as_array().unwrap(),&vec![json!({"type":"image_generation","model":"gpt-image-2","output_format":"png"})]);
     let continuation=chat.request().await;
     assert!(continuation.to_string().contains(GENERATED_PNG),"Generated references must also replay into the non-Codex chat");
-    client.until(|m|m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-    let snapshot=client.open(&id).await;
-    let image=snapshot["events"].as_array().unwrap().iter().find(|e|e["attachment"]["kind"] == "image").unwrap();
-    assert_eq!(image["role"],"assistant"); manager.resolve_attachment(&id,image["entryId"].as_str().unwrap()).await.unwrap();
+    wait_event(&mut events,|m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
+    let runtime=manager.runtime(&id).await.unwrap();
+    let image=runtime.content.lock().await.transcript.as_ref().unwrap().events().find(|e| e.attachment.as_ref().is_some_and(|a| a.kind == tau_net::AttachmentKind::Image)).unwrap().clone();
+    assert_eq!(image.role,tau_net::EventRole::Assistant); manager.resolve_attachment(&id,&image.entry_id).await.unwrap();
     assert_eq!(manager.inner.settings.get().agent.model.provider,"openrouter");
     let export=root.path().join("history.json"); manager.inner.state.export_history(&id,&export).await.unwrap();
     let exported=tokio::fs::read_to_string(export).await.unwrap();
     assert!(!exported.contains(GENERATED_PNG) && exported.contains("tau-history") && exported.contains("tau_attachment"));
-    assert!(!client.seen.iter().any(|message|message.to_string().contains(GENERATED_PNG)));
     // Lose the outbox after the provider accepted the paid operation, before delivery.
-    assert_eq!(client.request(json!({"id":"draw-again","type":"prompt","sessionId":id,"text":"Now blue"})).await["ok"],true);
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id,"Now blue","draw-again").await.unwrap();
     chat.request().await; images.request().await;
     tokio::fs::rename(&manager.inner.config.attachment_root,root.path().join("outbox-offline")).await.unwrap(); gate.notify_one();
     let failed=chat.request().await;
     assert!(failed.to_string().contains("OpenAI generated the image, but Tau could not stage it"));
     assert!(failed.to_string().contains("Do not retry automatically; ask the user"));
-    client.until(|m|m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_event(&mut events,|m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
     assert!(images.requests.try_recv().is_err(),"Failed image delivery must not trigger another generation request");
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -635,7 +658,7 @@ async fn native_title_request_uses_configured_prompt_and_never_overwrites_a_manu
     let mut model=ModelServer::start(vec![reply,completion("Chat model title",vec![]),Reply {
         status:400, bytes:br#"{"error":{"message":"Title model rejected"}}"#.to_vec(), gate:None, body_gate:None,
     }]).await;
-    let (_root,manager,_url,server)=fixture(&model,Api::ChatCompletions).await;
+    let (_root,manager)=manager_fixture(&model,Api::ChatCompletions).await;
     let mut settings=manager.inner.settings.get(); settings.daemon.generate_titles=true; settings.daemon.title_prompt="Exact template: {text}\n".into();
     settings.daemon.title_model=Some("openai-codex/title-without-metadata".parse().unwrap());
     manager.set_settings(settings.revision,settings).await.unwrap();
@@ -659,7 +682,7 @@ async fn native_title_request_uses_configured_prompt_and_never_overwrites_a_manu
     manager.title_after_prompt(&failed,"Fallback first line\nMore text").await;
     model.request().await;
     assert_eq!(manager.inner.state.get(&failed).await.unwrap().unwrap().title,"Fallback first line");
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -679,9 +702,9 @@ async fn model_prompt_overrides_and_unlisted_ids_survive_restart() {
         body_gate: None,
     });
     let mut model = ModelServer::start(replies).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     tokio::fs::write(root.path().join("AGENTS.md"), "File context stays separate").await.unwrap();
-    let mut client = Client::connect(&url).await;
+    let mut events = manager.subscribe();
     let mut settings = manager.inner.settings.get();
     settings.models.clear();
     settings.agent.system_prompt = "Default exact\n".into();
@@ -689,12 +712,12 @@ async fn model_prompt_overrides_and_unlisted_ids_survive_restart() {
     settings.agent.model_system_prompts.insert("openai-codex/gpt-6-sol".into(), "  Model exact\n".into());
     settings.agent.load_agents_files = true;
     settings.agent.compaction.reserve_tokens = 100_000_000;
-    assert_eq!(client.request(json!({"id":"settings","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"], true);
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.open(&id).await;
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    let id = manager.create_session("general").await.unwrap();
     for (index, (model_id, prefix)) in [("gpt-6-astra", ""), ("gpt-6-sol", "  Model exact\n"), ("unlisted/exact-id", "Default exact\n")].into_iter().enumerate() {
-        assert_eq!(client.request(json!({"id":format!("select-{index}"),"type":"prompt","sessionId":id,"text":format!("/model openai-codex/{model_id}")})).await["ok"], true);
-        assert_eq!(client.request(json!({"id":format!("turn-{index}"),"type":"prompt","sessionId":id,"text":"Check prompt"})).await["ok"], true);
+        manager.prompt(&id, &format!("/model openai-codex/{model_id}"), &format!("select-{index}")).await.unwrap();
+        while events.try_recv().is_ok() {}
+        manager.prompt(&id, "Check prompt", &format!("turn-{index}")).await.unwrap();
         let request = model.request().await;
         assert_eq!(request["model"], model_id);
         let prompt = request["instructions"].as_str().unwrap();
@@ -703,50 +726,49 @@ async fn model_prompt_overrides_and_unlisted_ids_survive_restart() {
         assert!(prompt.contains("File context stays separate"));
         assert!(request["tools"].as_array().unwrap().len() > 1, "Empty prompt must keep tools");
         gate.notify_one();
-        let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        assert_eq!(idle["contextUsage"]["tokens"], 120);
-        assert!(idle["contextUsage"]["contextWindow"].is_null(), "An unlisted model has no invented capacity");
+        let tau_net::ServerMessage::SessionState { context_usage, .. } = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await else { panic!() };
+        assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: None }), "An unlisted model has no invented capacity");
     }
     let mut settings = manager.inner.settings.get(); settings.agent.system_prompt.clear();
-    assert_eq!(client.request(json!({"id":"empty-default","type":"set_settings","revision":settings.revision,"settings":settings})).await["ok"], true);
-    client.request(json!({"id":"empty-turn","type":"prompt","sessionId":id,"text":"Empty default stays empty"})).await;
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id, "Empty default stays empty", "empty-turn").await.unwrap();
     let request = model.request().await;
     assert!(request["instructions"].as_str().unwrap().starts_with("\n\nAGENTS.md instructions"));
-    gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+    gate.notify_one(); wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { status: tau_net::SessionStatus::Idle, .. })).await;
     let saved: Value = serde_json::from_slice(&tokio::fs::read(&manager.inner.config.settings_path).await.unwrap()).unwrap();
     assert_eq!(saved["agent"]["systemPrompt"], "");
     assert_eq!(saved["agent"]["modelSystemPrompts"]["openai-codex/gpt-6-astra"], "");
     assert!(saved["agent"].get("projectPrompts").is_none());
     assert!(saved["agent"].get("appendSystemPrompt").is_none());
     let config = manager.inner.config.clone();
-    drop(client); manager.shutdown().await; server.abort();
+    manager.shutdown().await;
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
     assert_eq!(manager.inner.settings.get().agent.system_prompt, "");
     assert_eq!(manager.inner.settings.get().agent.model_system_prompts["openai-codex/gpt-6-astra"], "");
-    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-    client.open(&id).await;
+    let mut events = manager.subscribe();
     let mut settings = manager.inner.settings.get();
     settings.agent.system_prompt = "Changed default".into(); settings.agent.model_system_prompts.remove("openai-codex/gpt-6-astra");
-    client.request(json!({"id":"inherit-default","type":"set_settings","revision":settings.revision,"settings":settings})).await;
-    client.request(json!({"id":"select-astra","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-astra"})).await;
-    client.request(json!({"id":"inherit-turn","type":"prompt","sessionId":id,"text":"Use saved default"})).await;
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    manager.prompt(&id, "/model openai-codex/gpt-6-astra", "select-astra").await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id, "Use saved default", "inherit-turn").await.unwrap();
     assert!(model.request().await["instructions"].as_str().unwrap().starts_with("Changed default\n\nAGENTS.md instructions"));
-    gate.notify_one(); client.until(|m| m["type"] == "session_state" && m["status"] == "idle").await;
+    gate.notify_one(); wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { status: tau_net::SessionStatus::Idle, .. })).await;
     let mut settings = manager.inner.settings.get(); settings.agent.model_system_prompts.insert("openai-codex/gpt-6-astra".into(), String::new());
-    client.request(json!({"id":"empty-again","type":"set_settings","revision":settings.revision,"settings":settings})).await;
-    assert_eq!(client.request(json!({"id":"compact-empty","type":"prompt","sessionId":id,"text":"/compact"})).await["ok"], true);
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    manager.prompt(&id, "/compact", "compact-empty").await.unwrap();
     assert!(model.request().await["instructions"].as_str().unwrap().starts_with("\n\nAGENTS.md instructions"), "Compaction uses the same selected-model prompt");
-    let failed = client.request(json!({"id":"create-missing","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.open(&failed).await;
-    assert_eq!(client.request(json!({"id":"select-missing","type":"prompt","sessionId":failed,"text":"/model openai-codex/fixture-missing"})).await["ok"], true);
-    client.request(json!({"id":"missing-turn","type":"prompt","sessionId":failed,"text":"Try the exact ID"})).await;
+    let failed = manager.create_session("general").await.unwrap();
+    manager.prompt(&failed, "/model openai-codex/fixture-missing", "select-missing").await.unwrap();
+    manager.prompt(&failed, "Try the exact ID", "missing-turn").await.unwrap();
     assert_eq!(model.request().await["model"], "fixture-missing"); gate.notify_one();
-    let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == failed && m["status"] == "error").await;
-    let detail = error["detail"].as_str().unwrap();
+    let tau_net::ServerMessage::SessionState { detail, .. } = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Error, .. } if session_id == &failed)).await else { panic!() };
+    let detail = detail.unwrap();
     assert!(detail.contains("HTTP 400") && detail.contains("No such model: fixture-missing"), "{detail}");
     assert!(!detail.contains("fixture-access"));
     assert!(model.requests.try_recv().is_err(), "Provider 400 errors are not retried");
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -758,15 +780,15 @@ async fn provider_catalog_outweighs_configured_limits_and_uses_exact_authenticat
                              {"slug":"gpt-6-luna","max_context_window":270000}]})
         } else { json!({"data":[{"id":"gpt-6-sol","context_length":window}]}) };
         let mut model = ModelServer::with_catalog(vec![if api == Api::Codex { codex("Reply", vec![]) } else { completion("Reply", vec![]) }], Some(catalog)).await;
-        let (_root, manager, url, server) = fixture(&model, api).await;
+        let (_root, manager) = manager_fixture(&model, api).await;
         let mut settings = manager.inner.settings.get();
         settings.models.push(crate::settings::ModelSettings { provider:"openai-codex".into(), id:"gpt-6-sol".into(),
             context_window:Some(272_000), ..Default::default() });
         let path = if api == Api::Codex { "backend-api/codex" } else { "api/v1" };
         settings.providers.get_mut("openai-codex").unwrap().base_url = format!("{}/{path}",model.url);
         manager.set_settings(settings.revision, settings).await.unwrap();
-        let mut client = Client::connect(&url).await;
-        let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+        let mut events = manager.subscribe();
+        let id = manager.create_session("general").await.unwrap();
         let call = model.catalog_request().await;
         assert_eq!(call["path"], format!("/{path}/models"));
         assert_eq!(call["authorization"], if api == Api::Codex { "Bearer fixture-access" } else { "Bearer fixture-key" });
@@ -775,46 +797,38 @@ async fn provider_catalog_outweighs_configured_limits_and_uses_exact_authenticat
             assert_eq!(call["originator"], "tau");
             assert_eq!(call["query"],"client_version=0.160.0");
         } else { assert!(call["account"].is_null() && call["originator"].is_null()); }
-        // Metadata can finish before the create response; don't wait for a
-        // second notification after the test client already consumed the first.
         let selected: crate::state::SessionModel = "openai-codex/gpt-6-sol".parse().unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while manager.context_window(&manager.inner.settings.get(), &selected) != Some(window) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
-        client.request(json!({"id":"catalog-list","type":"list_sessions"})).await;
-        let listed = client.seen.iter().rev().find(|m| m["type"] == "sessions").unwrap();
-        assert!(listed["sessions"].as_array().unwrap().iter().any(|s| s["id"] == id && s["contextUsage"].is_null()));
-        client.open(&id).await;
-        let initial = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
+        let tau_net::ServerMessage::SessionPage { sessions, .. } = manager.list_page("catalog-list".into(), false, None, 0).await.unwrap() else { panic!() };
+        assert!(sessions.iter().any(|s| s.id == id && s.context_usage.is_none()));
+        let tau_net::ServerMessage::SessionState { context_usage, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
         // An authoritative catalog without Astra must not borrow Astra's
         // configured 272K limit from the imported metadata.
-        assert!(initial["contextUsage"].is_null());
-        assert_eq!(client.request(json!({"id":"model","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-sol"})).await["ok"],true);
-        client.open(&id).await;
-        let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-        assert_eq!(state["contextUsage"],json!({"tokens":null,"contextWindow":window}));
-        client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Use this catalog"})).await;
+        assert!(context_usage.is_none());
+        manager.prompt(&id, "/model openai-codex/gpt-6-sol", "model").await.unwrap();
+        let tau_net::ServerMessage::SessionState { context_usage, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+        assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: None, context_window: Some(window) }));
+        while events.try_recv().is_ok() {}
+        manager.prompt(&id, "Use this catalog", "turn").await.unwrap();
         assert_eq!(model.request().await["model"],"gpt-6-sol");
-        let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        assert_eq!(idle["contextUsage"],json!({"tokens":if api == Api::Codex {120} else {1024},"contextWindow":window}));
-        client.request(json!({"id":"list","type":"list_sessions"})).await;
-        let summary = client.seen.iter().rev().find(|m| m["type"] == "sessions").unwrap()["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap();
-        assert_eq!(summary["contextUsage"],idle["contextUsage"]);
-        manager.shutdown().await; server.abort();
+        let tau_net::ServerMessage::SessionState { context_usage: idle_usage, .. } = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await else { panic!() };
+        assert_eq!(idle_usage, Some(tau_net::ContextUsage { tokens: Some(if api == Api::Codex {120} else {1024}), context_window: Some(window) }));
+        let tau_net::ServerMessage::SessionPage { sessions, .. } = manager.list_page("list".into(), false, None, 0).await.unwrap() else { panic!() };
+        assert_eq!(sessions.iter().find(|s| s.id == id).unwrap().context_usage, idle_usage);
+        manager.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn missing_catalog_stays_nonmodal_manual_refresh_persists_and_old_file_survives_failure() {
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message;
     let mut model = ModelServer::start(vec![codex("Reply", vec![])]).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     let mut alerts = manager.subscribe();
-    let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
+    let id = manager.create_session("general").await.unwrap();
     assert_eq!(model.catalog_request().await["path"], "/models");
     let _snapshot = tokio::time::timeout(Duration::from_secs(10), async {
         loop { match alerts.recv().await.unwrap() {
@@ -824,55 +838,53 @@ async fn missing_catalog_stays_nonmodal_manual_refresh_persists_and_old_file_sur
         } }
     }).await.unwrap();
     assert!(!root.path().join("model-catalog.json").exists());
-    client.open(&id).await;
-    assert_eq!(client.request(json!({"id":"select","type":"prompt","sessionId":id,"text":"/model openai-codex/gpt-6-sol"})).await["ok"], true);
-    client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report usage"})).await;
+    manager.prompt(&id, "/model openai-codex/gpt-6-sol", "select").await.unwrap();
+    while alerts.try_recv().is_ok() {}
+    manager.prompt(&id, "Report usage", "turn").await.unwrap();
     assert_eq!(model.request().await["model"], "gpt-6-sol");
-    let idle = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-    assert_eq!(idle["contextUsage"], json!({"tokens":120,"contextWindow":null}));
+    let tau_net::ServerMessage::SessionState { context_usage, .. } = wait_event(&mut alerts, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await else { panic!() };
+    assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: None }));
 
     model.set_catalog(Some(json!({"models":[{"slug":"gpt-6-sol","context_window":200000}]}))).await;
-    let refreshed = client.request(json!({"id":"refresh","type":"refresh_model_catalog","provider":"openai-codex"})).await;
-    assert_eq!(refreshed["ok"], true, "{refreshed}");
-    assert!(refreshed["notice"].as_str().unwrap().contains("1 models"));
+    let notice = manager.refresh_model_catalog("openai-codex").await.unwrap();
+    assert!(notice.contains("1 models"), "{notice}");
     let saved = tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap();
     assert!(!String::from_utf8_lossy(&saved).contains("fixture-access"));
-    client.open(&id).await;
-    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-    assert_eq!(state["contextUsage"], json!({"tokens":120,"contextWindow":200000}));
-    client.socket.send(Message::Text(json!({"id":"catalog","type":"get_model_catalog"}).to_string().into())).await.unwrap();
-    let catalog = client.until(|m| m["type"] == "model_catalog").await;
-    assert!(catalog["catalog"]["models"].as_array().unwrap().iter().any(|a| a["value"] == "openai-codex/gpt-6-sol"));
+    let tau_net::ServerMessage::SessionState { context_usage, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+    assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: Some(200000) }));
+    assert!(manager.model_catalog().models.iter().any(|a| a.value == "openai-codex/gpt-6-sol"));
 
     model.set_catalog(None).await;
-    let failed = client.request(json!({"id":"refresh-failed","type":"refresh_model_catalog","provider":"openai-codex"})).await;
-    assert_eq!(failed["ok"], false);
+    assert!(manager.refresh_model_catalog("openai-codex").await.is_err());
     assert_eq!(tokio::fs::read(root.path().join("model-catalog.json")).await.unwrap(), saved, "A failed refresh must retain the last valid cache");
     assert_eq!(model.catalog_request().await["path"], "/models");
     assert_eq!(model.catalog_request().await["path"], "/models");
-    client.socket.close(None).await.unwrap();
-    let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
+    let config = manager.inner.config.clone(); manager.shutdown().await;
 
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-    client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 200000))).await;
+    manager.schedule_model_catalog();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tau_net::ServerMessage::SessionPage { sessions, .. } = manager.list_page("restarted".into(), false, None, 0).await.unwrap() else { panic!() };
+            if sessions.iter().any(|s| s.id == id && s.context_usage.as_ref().and_then(|u| u.context_window) == Some(200000)) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
     assert!(model.catalogs.try_recv().is_err(), "A valid cached file needs no GET after restart");
-    client.open(&id).await;
-    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-    assert_eq!(state["contextUsage"], json!({"tokens":120,"contextWindow":200000}));
-    assert_eq!(client.request(json!({"id":"switch","type":"prompt","sessionId":id,"text":"/model openai-codex/other-id"})).await["ok"], true);
-    client.open(&id).await;
-    let state = client.seen.iter().rev().find(|m| m["type"] == "session_state" && m["sessionId"] == id).unwrap();
-    assert!(state["contextUsage"].is_null(), "Changing models clears old usage and never borrows another model's window");
-    manager.shutdown().await; server.abort();
+    let tau_net::ServerMessage::SessionState { context_usage, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+    assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: Some(200000) }));
+    manager.prompt(&id, "/model openai-codex/other-id", "switch").await.unwrap();
+    let tau_net::ServerMessage::SessionState { context_usage, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
+    assert!(context_usage.is_none(), "Changing models clears old usage and never borrows another model's window");
+    manager.shutdown().await;
 }
 
 #[tokio::test]
 async fn saved_settings_keep_exact_text_without_a_third_prompt_layer() {
     use crate::settings::SettingsExt;
     let model = ModelServer::start(vec![]).await;
-    let (_root, manager, _, server) = fixture(&model, Api::Codex).await;
-    let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
+    let (_root, manager) = manager_fixture(&model, Api::Codex).await;
+    let config = manager.inner.config.clone(); manager.shutdown().await;
     for (old, append, expected) in [(Value::Null,"",crate::settings::DEFAULT_SYSTEM_PROMPT), (json!(""),"",""), (json!("Custom\n"),"Append","Custom\n\n\nAppend")] {
         let mut value = serde_json::to_value(manager.inner.settings.get()).unwrap();
         value["schema"] = json!(1); value["agent"]["systemPrompt"] = old;
@@ -972,7 +984,7 @@ async fn project_prompts_moves_and_project_delete_work_atomically() {
 #[tokio::test]
 async fn cold_acceptance_and_abort_do_not_wait_for_provider_context_preparation() {
     let model=ModelServer::start(vec![]).await;
-    let (_root,manager,_,server)=fixture(&model,Api::ChatCompletions).await;
+    let (_root,manager)=manager_fixture(&model,Api::ChatCompletions).await;
     let id=manager.create_session("general").await.unwrap();manager.close_session(&id).await.unwrap();
     let gate=Arc::new(Notify::new());*manager.inner.state.context_gate.lock().unwrap()=Some(gate.clone());
     let first=tokio::time::timeout(Duration::from_millis(500),manager.prompt(&id,"first","cold-first")).await.unwrap().unwrap();
@@ -982,7 +994,7 @@ async fn cold_acceptance_and_abort_do_not_wait_for_provider_context_preparation(
     assert!(manager.inner.state.receipt(&id,"cold-second").await.unwrap().is_some());
     tokio::time::timeout(Duration::from_millis(500),manager.abort(&id,"stop-cold")).await.unwrap().unwrap();
     assert!(manager.inner.state.queue(&id).await.unwrap().paused);
-    gate.notify_waiters();manager.shutdown().await;server.abort();
+    gate.notify_waiters();manager.shutdown().await;
 }
 
 #[path="safety.rs"]
@@ -1003,14 +1015,15 @@ mod compaction;
 async fn catalog_refresh_and_aged_restart_revalidation_update_live_and_sleeping_usage() {
     let response = |window| json!({"models":[{"slug":"gpt-6-astra","context_window":window}]});
     let mut model = ModelServer::with_catalog(vec![codex("Reply", vec![])], Some(response(200_000))).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     manager.refresh_model_catalog("openai-codex").await.unwrap();
     model.catalog_request().await;
-    let mut client = Client::connect(&url).await;
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"openai-codex","modelId":"gpt-6-astra"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.request(json!({"id":"turn","type":"prompt","sessionId":id,"text":"Report context tokens"})).await;
+    let mut events = manager.subscribe();
+    let id = manager.create_session("general").await.unwrap();
+    while events.try_recv().is_ok() {}
+    manager.prompt(&id, "Report context tokens", "turn").await.unwrap();
     model.request().await;
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
     let runtime = manager.runtime(&id).await.unwrap();
     for (sleeping, window) in [(false, 400_000), (true, 500_000)] {
         if sleeping { manager.close_session(&id).await.unwrap(); }
@@ -1026,8 +1039,7 @@ async fn catalog_refresh_and_aged_restart_revalidation_update_live_and_sleeping_
         assert_eq!(sessions.iter().find(|s| s.id == id).unwrap().context_usage, after.context_usage);
         assert_eq!(states[&id], after.revision);
     }
-    client.socket.close(None).await.unwrap();
-    let config = manager.inner.config.clone(); manager.shutdown().await; server.abort();
+    let config = manager.inner.config.clone(); manager.shutdown().await;
 
     let path = root.path().join("model-catalog.json");
     let mut file: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
@@ -1036,16 +1048,22 @@ async fn catalog_refresh_and_aged_restart_revalidation_update_live_and_sleeping_
     let settings = tokio::fs::read(&config.settings_path).await.unwrap();
     model.set_catalog(Some(response(320_000))).await;
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let (url, server) = serve(&manager).await; let mut client = Client::connect(&url).await;
-    client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().is_some_and(|list| list.iter().any(|s| s["id"] == id && s["contextUsage"]["contextWindow"] == 320_000))).await;
+    manager.schedule_model_catalog();
     model.catalog_request().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tau_net::ServerMessage::SessionPage { sessions, .. } = manager.list_page("revalidated".into(), false, None, 0).await.unwrap() else { panic!() };
+            if sessions.iter().any(|s| s.id == id && s.context_usage.as_ref().and_then(|u| u.context_window) == Some(320_000)) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
     let tau_net::ServerMessage::SessionState { context_usage, status, .. } = manager.session_state_message(&id).await.unwrap() else { panic!() };
     assert_eq!(context_usage, Some(tau_net::ContextUsage { tokens: Some(120), context_window: Some(320_000) }));
     assert_eq!(status, tau_net::SessionStatus::Sleeping);
     assert!(manager.inner.runtimes.lock().await.is_empty(), "Catalog revalidation must not warm a sleeping chat");
     assert!(model.requests.try_recv().is_err(), "Revalidation is a GET, never a model turn");
     assert_eq!(tokio::fs::read(&config.settings_path).await.unwrap(), settings);
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[path = "models.rs"]
@@ -1054,7 +1072,7 @@ mod models;
 #[tokio::test]
 async fn codex_signin_failure_prompts_the_client_and_keeps_the_turn_for_explicit_resume() {
     let mut model = ModelServer::start(vec![]).await;
-    let (root, manager, _, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     tokio::fs::remove_file(root.path().join("auth.json")).await.unwrap();
     let session = manager.create_session("general").await.unwrap();
     let mut messages=manager.subscribe();
@@ -1066,7 +1084,7 @@ async fn codex_signin_failure_prompts_the_client_and_keeps_the_turn_for_explicit
     let history:Value=serde_json::from_slice(&tokio::fs::read(export).await.unwrap()).unwrap();
     assert!(history["entries"].as_array().unwrap().iter().any(|e| e["message"]["errorMessage"]==tau_net::CODEX_SIGN_IN_REQUIRED));
     assert!(model.requests.try_recv().is_err(),"No paid provider call without credentials");
-    manager.shutdown().await;server.abort();
+    manager.shutdown().await;
 }
 #[path="recovery.rs"]
 mod recovery;

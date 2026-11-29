@@ -1,6 +1,6 @@
-use super::{AgentManager, Client, Config, Settings, StateStore, Value, json, serve};
+use super::{AgentManager, Config, Settings, StateStore, Value, json};
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
-use tau_net::{ContextUsage, SessionStatus, blocks::ToolState};
+use tau_net::{ContextUsage, PromptDisposition, SessionStatus, blocks::ToolState};
 
 async fn fixture(host_tools: bool) -> (tempfile::TempDir, Config, AgentManager) {
     let root = tempfile::tempdir().unwrap();
@@ -49,29 +49,24 @@ fn wire(cwd: &Path, method: &str) -> Vec<Value> {
 #[tokio::test]
 async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     let (_root, config, manager) = fixture(true).await;
-    let (url, server) = serve(&manager).await;
-    let mut client = Client::connect(&url).await;
     assert!(manager.model_catalog().models.iter().any(|model| model.value == "antigravity/default"));
-    let refresh = client.request(json!({"id":"refresh","type":"refresh_model_catalog","provider":"antigravity"})).await;
-    assert_eq!(refresh["ok"], true, "{refresh}");
+    manager.refresh_model_catalog("antigravity").await.unwrap();
     assert!(manager.model_catalog().models.iter().any(|model| model.value == "antigravity/gemini-fixture"));
     assert!(wire(&config.cwd, "session/prompt").is_empty(), "Catalog refresh must not run a prompt");
-    let id = client.request(json!({"id":"create","type":"create_session","model":{"provider":"antigravity","modelId":"gemini-fixture"}})).await["sessionId"].as_str().unwrap().to_owned();
-    client.open(&id).await;
-    let response = client.request(json!({"id":"first","type":"prompt","sessionId":id,"text":"hold first"})).await;
-    assert_eq!(response["ok"], true, "{response}");
+    let chosen: tau_net::SessionModel = "antigravity/gemini-fixture".parse().unwrap();
+    let id = manager.create_session_with_model("general", &chosen, None).await.unwrap();
+    let runtime = manager.runtime(&id).await.unwrap();
+    manager.prompt(&id, "hold first", "first").await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let page = client.page(&id, None).await;
-            if page["events"].as_array().unwrap().iter().any(|event| event["phase"] == "live" && event["text"] == "Streamed hold first with gemini-fixture") { break; }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if runtime.content.lock().await.transcript.as_ref().unwrap().events().any(|event| event.phase == crate::transcript::EventPhase::Live && event.text == "Streamed hold first with gemini-fixture") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("reply should arrive before the turn is finished");
-    assert_eq!(client.request(json!({"id":"second","type":"prompt","sessionId":id,"text":"queued second"})).await["disposition"], "queued");
+    assert!(matches!(manager.prompt(&id, "queued second", "second").await.unwrap().disposition, PromptDisposition::Queued));
     std::fs::write(config.cwd.join("release-first"), "").unwrap();
     state(&manager, &id, SessionStatus::Idle).await;
-    let page = client.open(&id).await;
-    let events = page["events"].as_array().unwrap();
+    let events: Vec<Value> = runtime.content.lock().await.transcript.as_ref().unwrap().events().map(|e| serde_json::to_value(e).unwrap()).collect();
     assert!(events.iter().any(|e| e["phase"] == "saved" && e["text"] == "Streamed queued second with gemini-fixture — done"));
     assert!(events.iter().any(|e| e["kind"] == "thinking" && e["text"] == "Thinking π"));
     let read_call = events.iter().find(|e| e["kind"] == "tool" && e["toolName"] == "read_file" && e["text"] == "Read config").unwrap();
@@ -104,8 +99,6 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert_eq!(first[0]["params"]["prompt"], json!([{"type":"text","text":"hold first"}]));
     assert_eq!(first[1]["params"]["prompt"], json!([{"type":"text","text":"queued second"}]));
     manager.shutdown().await;
-    server.abort();
-    drop(client);
     drop(manager);
 
     let store = StateStore::load(config.database_path.clone()).await.unwrap();

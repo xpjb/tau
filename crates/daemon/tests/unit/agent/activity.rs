@@ -26,7 +26,7 @@ async fn chat_activity_bumps_acceptance_and_settlement_not_streaming_tools_or_qu
     let mut last = completion("Settled final answer", vec![]);
     last.gate = Some(last_gate.clone());
     let mut model = ModelServer::start(vec![first, second, last]).await;
-    let (root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+    let (root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
     let id = manager.create_session("general").await.unwrap();
     let created = activity(&manager, &id).await;
     let mut notices = manager.subscribe();
@@ -76,7 +76,7 @@ async fn chat_activity_bumps_acceptance_and_settlement_not_streaming_tools_or_qu
     manager.close_session(&id).await.unwrap();
     assert_eq!(activity(&manager, &id).await, finished);
     let config = manager.inner.config.clone();
-    manager.shutdown().await; server.abort(); drop(manager);
+    manager.shutdown().await; drop(manager);
     let manager = AgentManager::new(config.clone(), StateStore::load(config.database_path).await.unwrap()).await.unwrap();
     assert_eq!(activity(&manager, &id).await, finished);
     assert_eq!(manager.inner.state.list().await.unwrap()[0].0, id);
@@ -89,7 +89,7 @@ async fn chat_activity_error_and_abort_bump_only_when_the_run_settles() {
         let gate = Arc::new(Notify::new());
         let reply = Reply { status: 400, bytes: b"fixture failure".to_vec(), gate: Some(gate.clone()), body_gate: None };
         let mut model = ModelServer::start(vec![reply]).await;
-        let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+        let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
         let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id, "prompt", "send").await.unwrap();
         model.request().await;
@@ -104,14 +104,14 @@ async fn chat_activity_error_and_abort_bump_only_when_the_run_settles() {
         let finished = activity(&manager, &id).await;
         manager.abort(&id, "idle-abort").await.unwrap();
         assert_eq!(activity(&manager, &id).await, finished, "idle controls are not agent completions");
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
 #[tokio::test]
 async fn chat_activity_failed_acceptance_does_not_bump_and_background_metadata_stays_quiet() {
     let model = ModelServer::start(vec![]).await;
-    let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+    let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
     let id = manager.create_session("general").await.unwrap();
     let before = activity(&manager, &id).await;
     manager.inner.state.access(|db| {
@@ -130,5 +130,5 @@ async fn chat_activity_failed_acceptance_does_not_bump_and_background_metadata_s
     drop(content);
     manager.inner.state.rename(&id, "Generated title".into(), true).await.unwrap();
     assert_eq!(activity(&manager, &id).await, before);
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }

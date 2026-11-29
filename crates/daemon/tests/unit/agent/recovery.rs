@@ -1,5 +1,6 @@
 //! Interrupted Codex reasoning must survive transport failure, cancellation and reload.
 use super::*;
+use tau_net::{QueueOperation, ServerMessage, SessionStatus};
 
 fn reasoning(id: &str) -> Value {
     json!({"type":"reasoning","id":id,"status":"completed","encrypted_content":format!("private-cipher-{id}"),
@@ -18,10 +19,27 @@ fn interrupted(items: &[Value]) -> Reply {
         "delta":"{\"command\":\"touch must-not-exist\"}"})));
     Reply {status:200,bytes,gate:None,body_gate:None}
 }
-async fn resume(client: &mut Client, id: &str, command: &str) {
-    let snapshot=client.open(id).await;
-    assert_eq!(client.request(json!({"id":command,"type":"queue_control","sessionId":id,
-        "generation":snapshot["generation"],"operation":{"type":"resume","runId":null}})).await["ok"],true);
+async fn resume(manager: &AgentManager, id: &str, command: &str) {
+    let generation = format!("{}:{id}", manager.inner.state.block_cursor().await.unwrap().lineage);
+    manager.queue_control(id, &generation, command, QueueOperation::Resume { run_id: None }).await.unwrap();
+}
+async fn wait_status(events: &mut tokio::sync::broadcast::Receiver<ServerMessage>, seen: &mut Vec<ServerMessage>, id: &str, expected: SessionStatus) -> Option<String> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(message) => {
+                    let matched = match &message {
+                        ServerMessage::SessionState { session_id, status, detail, .. } if session_id == id && *status == expected => Some(detail.clone()),
+                        _ => None,
+                    };
+                    seen.push(message);
+                    if let Some(detail) = matched { return detail; }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("Manager event channel closed"),
+            }
+        }
+    }).await.expect("Expected session state")
 }
 fn count_item(payload: &Value, id: &str) -> usize {
     payload["input"].as_array().unwrap().iter().filter(|item|item["id"]==id).count()
@@ -33,13 +51,13 @@ async fn checkpoint_recovery_continues_repeated_drops_and_tool_result_without_pa
     let effect=json!({"type":"function_call","call_id":"effect","name":"bash","arguments":json!({"command":"printf x >> effects"}).to_string()});
     let mut model=ModelServer::start(vec![codex("Prior complete answer",vec![good]), interrupted(std::slice::from_ref(&first)),
         interrupted(&[first,second]),interrupted(&[third]),codex("",vec![effect]),codex("Finished",vec![])]).await;
-    let (root,manager,url,server)=fixture(&model,Api::Codex).await;
+    let (root,manager)=manager_fixture(&model,Api::Codex).await;
     let mut settings=manager.inner.settings.get();settings.agent.retry.max_retries=1;manager.set_settings(settings.revision,settings).await.unwrap();
-    let mut client=Client::connect(&url).await;
+    let mut events=manager.subscribe(); let mut seen=Vec::new();
     let id=manager.create_session("general").await.unwrap();
     manager.prompt(&id,"Earlier completed task","first").await.unwrap(); model.request().await;
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
-    let seen=client.seen.len();
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
+    let mark=seen.len();
     manager.prompt(&id,"Continue automatically","second").await.unwrap();
     for n in 0..5 {
         let payload=model.request().await;
@@ -51,8 +69,8 @@ async fn checkpoint_recovery_continues_repeated_drops_and_tool_result_without_pa
         assert!(!payload["input"].to_string().contains("partial-call"));
         assert!(!payload["input"].to_string().contains("must-not-exist"));
     }
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
-    assert!(!client.seen[seen..].iter().any(|m|m["type"]=="session_state" && m["status"]=="error"));
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
+    assert!(!seen[mark..].iter().any(|m|matches!(m,ServerMessage::SessionState {status:SessionStatus::Error,..})));
     assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
     assert_eq!(tokio::fs::read(root.path().join("effects")).await.unwrap(),b"x");
     assert!(!root.path().join("must-not-exist").exists());
@@ -63,11 +81,12 @@ async fn checkpoint_recovery_continues_repeated_drops_and_tool_result_without_pa
         assert!(entry["message"]["tauReasoningRecovery"]["items"].is_array());
         assert!(entry["message"].get("errorMessage").is_none(),"Recovered transport failures stay silent");
     }
-    let display=client.open(&id).await;
-    for message in client.seen.iter().chain(std::iter::once(&display)) {
-        assert!(!message.to_string().contains("private-cipher")); assert!(!message.to_string().contains("fixture-account"));
+    let runtime=manager.runtime(&id).await.unwrap();
+    let display=serde_json::to_string(&runtime.content.lock().await.transcript.as_ref().unwrap().events().collect::<Vec<_>>()).unwrap();
+    for text in seen.iter().map(|m|serde_json::to_string(m).unwrap()).chain(std::iter::once(display)) {
+        assert!(!text.contains("private-cipher")); assert!(!text.contains("fixture-account"));
     }
-    assert!(model.requests.try_recv().is_err());manager.shutdown().await;server.abort();
+    assert!(model.requests.try_recv().is_err());manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -77,52 +96,56 @@ async fn checkpoint_recovery_abort_survives_restart_clone_and_steering() {
     stopped.bytes.extend(frame(json!({"type":"response.reasoning_summary_text.delta","output_index":1,"summary_index":0,"delta":"checkpoint fully received"})));
     stopped.body_gate=Some((stopped.bytes.len(),gate));stopped.bytes.extend_from_slice(b": wait\n\nxxxxxxxxxxxxxx");
     let mut model=ModelServer::start(vec![stopped,codex("Parent resumed",vec![]),codex("Clone resumed",vec![])]).await;
-    let (root,manager,url,server)=fixture(&model,Api::Codex).await;
-    let mut client=Client::connect(&url).await;let id=manager.create_session("general").await.unwrap();
+    let (root,manager)=manager_fixture(&model,Api::Codex).await;
+    let mut events=manager.subscribe(); let mut seen=Vec::new();
+    let id=manager.create_session("general").await.unwrap();
     manager.prompt(&id,"A task","initial").await.unwrap();model.request().await;
+    let runtime=manager.runtime(&id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {loop {
-        if client.page(&id,None).await["events"].as_array().unwrap().iter().any(|e|e["text"].as_str().is_some_and(|t|t.contains("checkpoint fully received"))) {break;}
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if runtime.content.lock().await.transcript.as_ref().unwrap().events().any(|e|e.text.contains("checkpoint fully received")) {break;}
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }}).await.unwrap();
-    assert_eq!(client.request(json!({"id":"stop","type":"abort","sessionId":id})).await["ok"],true);
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
+    while events.try_recv().is_ok() {}
+    manager.abort(&id,"stop").await.unwrap();
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
     assert_eq!(manager.inner.state.context(&id,&manager.inner.settings.get().agent.model).await.unwrap().last().unwrap()["message"]["tauReasoningRecovery"]["items"],json!([checkpoint]));
     let clone=manager.clone_session(&id).await.unwrap();let config=manager.inner.config.clone();
-    client.socket.close(None).await.unwrap();manager.shutdown().await;server.abort();drop(manager);
+    manager.shutdown().await;drop(manager);
     let manager=AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let (url,server)=serve(&manager).await;let mut client=Client::connect(&url).await;
+    let mut events=manager.subscribe();
     manager.prompt(&id,"New steering after the checkpoint","steer").await.unwrap();
-    resume(&mut client,&id,"resume-parent").await;
+    resume(&manager,&id,"resume-parent").await;
     let payload=model.request().await;assert_eq!(count_item(&payload,"rs_abort"),1);
     let input=payload["input"].as_array().unwrap();let at=input.iter().position(|i|i["id"]=="rs_abort").unwrap();
     assert!(input[at+1..].iter().any(|i|i["role"]=="user" && i.to_string().contains("New steering")));
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
-    resume(&mut client,&clone,"resume-clone").await;let payload=model.request().await;
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
+    resume(&manager,&clone,"resume-clone").await;let payload=model.request().await;
     assert_eq!(count_item(&payload,"rs_abort"),1);assert!(!payload.to_string().contains("New steering"));
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==clone && m["status"]=="idle").await;
-    assert!(!root.path().join("must-not-exist").exists());manager.shutdown().await;server.abort();
+    wait_status(&mut events,&mut seen,&clone,SessionStatus::Idle).await;
+    assert!(!root.path().join("must-not-exist").exists());manager.shutdown().await;
 }
 
 #[tokio::test]
 async fn checkpoint_recovery_rejection_is_durable_and_does_not_drop_unrelated_history() {
     let bad=Reply {status:400,bytes:json!({"error":{"code":"invalid_encrypted_content","message":"Invalid encrypted_content in reasoning item"}}).to_string().into_bytes(),gate:None,body_gate:None};
     let mut model=ModelServer::start(vec![codex("Earlier answer",vec![reasoning("rs_good")]),interrupted(&[reasoning("rs_rejected")]),bad,codex("Clean continuation",vec![])]).await;
-    let (_root,manager,url,server)=fixture(&model,Api::Codex).await;
+    let (_root,manager)=manager_fixture(&model,Api::Codex).await;
     let mut settings=manager.inner.settings.get();settings.agent.retry.enabled=false;manager.set_settings(settings.revision,settings).await.unwrap();
-    let mut client=Client::connect(&url).await;let id=manager.create_session("general").await.unwrap();
+    let mut events=manager.subscribe(); let mut seen=Vec::new();
+    let id=manager.create_session("general").await.unwrap();
     manager.prompt(&id,"Earlier task","one").await.unwrap();model.request().await;
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
     manager.prompt(&id,"Next task","two").await.unwrap();model.request().await;
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="error").await;
-    resume(&mut client,&id,"rejected").await;assert_eq!(count_item(&model.request().await,"rs_rejected"),1);
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="error").await;
-    let config=manager.inner.config.clone();client.socket.close(None).await.unwrap();manager.shutdown().await;server.abort();drop(manager);
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Error).await;
+    resume(&manager,&id,"rejected").await;assert_eq!(count_item(&model.request().await,"rs_rejected"),1);
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Error).await;
+    let config=manager.inner.config.clone();manager.shutdown().await;drop(manager);
     let manager=AgentManager::new(config.clone(),StateStore::load(config.database_path.clone()).await.unwrap()).await.unwrap();
-    let (url,server)=serve(&manager).await;let mut client=Client::connect(&url).await;
-    resume(&mut client,&id,"clean").await;let payload=model.request().await;
+    let mut events=manager.subscribe();
+    resume(&manager,&id,"clean").await;let payload=model.request().await;
     assert_eq!(count_item(&payload,"rs_rejected"),0);assert_eq!(count_item(&payload,"rs_good"),1);
-    client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
-    assert!(model.requests.try_recv().is_err());manager.shutdown().await;server.abort();
+    wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
+    assert!(model.requests.try_recv().is_err());manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -138,8 +161,8 @@ async fn checkpoint_recovery_retry_budget_idle_timeout_malformed_and_backoff_abo
         malformed, codex("Explicit continuation", vec![]),
         interrupted(&[reasoning("rs_backoff")]), codex("After backoff abort", vec![]),
     ]).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
-    let mut client = Client::connect(&url).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
+    let mut events = manager.subscribe(); let mut seen = Vec::new();
 
     // 1. No-progress drops hit bounded retry budget.
     let mut settings = manager.inner.settings.get();
@@ -149,8 +172,8 @@ async fn checkpoint_recovery_retry_budget_idle_timeout_malformed_and_backoff_abo
     let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Task", "budget").await.unwrap();
     for _ in 0..3 { model.request().await; }
-    let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
-    assert!(error["detail"].as_str().unwrap().contains("incomplete"));
+    let detail = wait_status(&mut events, &mut seen, &id, SessionStatus::Error).await.unwrap();
+    assert!(detail.contains("incomplete"));
     assert!(manager.inner.state.queue(&id).await.unwrap().paused);
     assert!(!root.path().join("must-not-exist").exists());
 
@@ -159,19 +182,19 @@ async fn checkpoint_recovery_retry_budget_idle_timeout_malformed_and_backoff_abo
     manager.prompt(&id, "Task", "idle").await.unwrap();
     model.request().await;
     assert_eq!(count_item(&model.request().await, "rs_stalled"), 1);
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
 
     // 3. Malformed stream keeps valid checkpoint items and does not auto-retry.
     let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Task", "malformed").await.unwrap();
     model.request().await;
-    let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
-    assert!(error["detail"].as_str().unwrap().contains("valid JSON"));
+    let detail = wait_status(&mut events, &mut seen, &id, SessionStatus::Error).await.unwrap();
+    assert!(detail.contains("valid JSON"));
     assert!(model.requests.try_recv().is_err());
-    resume(&mut client, &id, "explicit").await;
+    resume(&manager, &id, "explicit").await;
     assert_eq!(count_item(&model.request().await, "rs_valid_before_malformed"), 1);
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
 
     // 4. Abort during retry backoff preserves checkpoint and stops retrying.
     let mut settings = manager.inner.settings.get();
@@ -184,17 +207,17 @@ async fn checkpoint_recovery_retry_budget_idle_timeout_malformed_and_backoff_abo
         loop {
             let entries = manager.inner.state.context(&id, &manager.inner.settings.get().agent.model).await.unwrap();
             if entries.iter().any(|e| e["message"]["tauReasoningRecovery"].is_object()) { break; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    client.request(json!({"id":"abort-backoff","type":"abort","sessionId":id})).await;
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    manager.abort(&id, "abort-backoff").await.unwrap();
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     assert!(model.requests.try_recv().is_err());
     assert!(manager.inner.state.queue(&id).await.unwrap().paused);
-    resume(&mut client, &id, "resume-after-stop").await;
+    resume(&manager, &id, "resume-after-stop").await;
     assert_eq!(count_item(&model.request().await, "rs_backoff"), 1);
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-    manager.shutdown().await; server.abort();
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -205,7 +228,7 @@ async fn checkpoint_recovery_foreign_model_account_endpoint_provider_and_api_are
         replies.push(if matches!(change, "api" | "provider") { completion("New API", vec![]) } else { codex("Different scope", vec![]) });
     }
     let mut model = ModelServer::start(replies).await;
-    let (root, manager, url, server) = fixture(&model, Api::Codex).await;
+    let (root, manager) = manager_fixture(&model, Api::Codex).await;
     let mut settings = manager.inner.settings.get();
     settings.agent.retry.enabled = false;
     let mut other_model = settings.models[0].clone(); other_model.id = "other-model".into();
@@ -219,7 +242,7 @@ async fn checkpoint_recovery_foreign_model_account_endpoint_provider_and_api_are
     let mut auth_with_other = base_auth.clone();
     auth_with_other["other-codex"] = json!({"type":"api_key","key":"fixture-other"});
     crate::settings::atomic_write(&root.path().join("auth.json"), auth_with_other.to_string().as_bytes()).await.unwrap();
-    let mut client = Client::connect(&url).await;
+    let mut events = manager.subscribe(); let mut seen = Vec::new();
 
     for (idx, change) in ["model", "account", "endpoint", "provider", "api"].into_iter().enumerate() {
         let mut s = base_settings.clone(); s.revision = manager.inner.settings.get().revision;
@@ -228,7 +251,7 @@ async fn checkpoint_recovery_foreign_model_account_endpoint_provider_and_api_are
         let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id, "Task", &format!("one-{idx}")).await.unwrap();
         model.request().await;
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
+        wait_status(&mut events, &mut seen, &id, SessionStatus::Error).await;
         let mut s = manager.inner.settings.get();
         let mut auth = auth_with_other.clone();
         match change {
@@ -243,14 +266,14 @@ async fn checkpoint_recovery_foreign_model_account_endpoint_provider_and_api_are
             let selection = if change == "model" { "openai-codex/other-model" } else { "other-codex/gpt-6-astra" };
             manager.prompt(&id, &format!("/model {selection}"), &format!("switch-{idx}")).await.unwrap();
         }
-        resume(&mut client, &id, &format!("diff-{idx}")).await;
+        resume(&manager, &id, &format!("diff-{idx}")).await;
         let payload = model.request().await;
         assert!(!payload.to_string().contains("private-cipher"), "{change}: foreign ciphertext sent");
         assert!(!payload.to_string().contains("reasoning_recovery"), "{change}: private envelope sent");
         assert!(!payload.to_string().contains("discard interrupted prose"));
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+        wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     }
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -265,23 +288,23 @@ async fn checkpoint_recovery_compaction_folding_and_suffix_rejection() {
         codex("", vec![json!({"type":"compaction","encrypted_content":"private-native-checkpoint"})]), codex("After compaction", vec![]),
         gated_first, reject, codex("", vec![json!({"type":"compaction","encrypted_content":"private-clean-prefix"})]),
     ]).await;
-    let (_root, manager, url, server) = fixture(&model, Api::Codex).await;
-    let mut client = Client::connect(&url).await;
+    let (_root, manager) = manager_fixture(&model, Api::Codex).await;
+    let mut events = manager.subscribe(); let mut seen = Vec::new();
 
     // 1. Fold checkpoint into native compaction.
     let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "First task", "one").await.unwrap(); model.request().await;
     assert_eq!(count_item(&model.request().await, "rs_compact"), 1);
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     manager.prompt(&id, "Second task", "two").await.unwrap(); assert_eq!(count_item(&model.request().await, "rs_compact"), 1);
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     manager.prompt(&id, "/compact", "compact-recovery").await.unwrap(); let compact = model.request().await;
     assert_eq!(count_item(&compact, "rs_compact"), 1); assert_eq!(compact["input"].as_array().unwrap().last().unwrap()["type"], "compaction_trigger");
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
     manager.prompt(&id, "Continue after compaction", "three").await.unwrap(); let payload = model.request().await;
     assert_eq!(payload["input"][0]["type"], "compaction"); assert_eq!(count_item(&payload, "rs_compact"), 0);
     assert!(payload["input"].to_string().contains("private-native-checkpoint"));
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
 
     // 2. Compaction applies rejections after its retained boundary.
     let id = manager.create_session("general").await.unwrap();
@@ -290,12 +313,12 @@ async fn checkpoint_recovery_compaction_folding_and_suffix_rejection() {
     let continuation = model.request().await;
     assert_eq!(count_item(&continuation, "rs_rejected_prefix"), 1);
     assert!(continuation["input"].to_string().contains("Retained steering"));
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Error).await;
     manager.prompt(&id, "/compact", "compact-rejected").await.unwrap(); let compact = model.request().await;
     assert_eq!(count_item(&compact, "rs_rejected_prefix"), 0, "A suffix rejection also applies to the older compaction input");
     assert!(compact["input"].to_string().contains("First task")); assert!(!compact["input"].to_string().contains("Retained steering"));
-    client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-    manager.shutdown().await; server.abort();
+    wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -312,8 +335,8 @@ async fn transient_stream_errors_retry_both_apis_without_pausing_or_executing_pa
             vec![failed, codex("", vec![json!({"type":"function_call","call_id":"effect","name":"bash","arguments":effect.to_string()})]), codex("Finished", vec![])]
         } else { vec![failed, completion("", vec![call("effect", "bash", effect)]), completion("Finished", vec![])] };
         let mut model = ModelServer::start(replies).await;
-        let (root, manager, url, server) = fixture(&model, api).await;
-        let mut client = Client::connect(&url).await;
+        let (root, manager) = manager_fixture(&model, api).await;
+        let mut events = manager.subscribe(); let mut seen = Vec::new();
         let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id, "Finish without waiting for me", "work").await.unwrap();
         model.request().await;
@@ -321,20 +344,21 @@ async fn transient_stream_errors_retry_both_apis_without_pausing_or_executing_pa
         assert!(!resumed.to_string().contains("must-not-exist"));
         if api == Api::Codex { assert_eq!(count_item(&resumed, "rs_transient"), 1); }
         model.request().await;
-        client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "idle").await;
-        assert!(!client.seen.iter().any(|m| m["type"] == "session_state" && m["status"] == "error"));
+        wait_status(&mut events, &mut seen, &id, SessionStatus::Idle).await;
+        assert!(!seen.iter().any(|m| matches!(m, ServerMessage::SessionState { status: SessionStatus::Error, .. })));
         assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
         assert_eq!(tokio::fs::read(root.path().join("effects")).await.unwrap(), b"x");
         assert!(!root.path().join("must-not-exist").exists());
         let history = manager.inner.state.context(&id, &manager.inner.settings.get().agent.model).await.unwrap();
         let failure = history.iter().find(|e| e["message"]["stopReason"] == "error").unwrap();
         assert!(failure["message"].get("errorMessage").is_none());
-        let display = client.page(&id, None).await.to_string();
+        let runtime = manager.runtime(&id).await.unwrap();
+        let display = serde_json::to_string(&runtime.content.lock().await.transcript.as_ref().unwrap().events().collect::<Vec<_>>()).unwrap();
         assert!(display.contains("Retrying automatically") && display.contains("temporary upstream failure"));
         assert!(!display.contains(if api == Api::Codex { "fixture-access" } else { "fixture-key" }));
         if api == Api::Codex { assert!(!display.contains("fixture-account")); }
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -343,15 +367,15 @@ async fn stream_errors_at_eof_keep_their_details_and_permanent_errors_do_not_ret
     for (api, code) in [(Api::Codex, "invalid_api_key"), (Api::ChatCompletions, "insufficient_quota")] {
         let bytes = format!("data: {}", json!({"type":"error","error":{"code":code,"message":"Deliberate permanent failure"}})).into_bytes();
         let mut model = ModelServer::start(vec![Reply { status: 200, bytes, gate: None, body_gate: None }]).await;
-        let (_root, manager, url, server) = fixture(&model, api).await;
-        let mut client = Client::connect(&url).await;
+        let (_root, manager) = manager_fixture(&model, api).await;
+        let mut events = manager.subscribe(); let mut seen = Vec::new();
         let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id, "Task", "work").await.unwrap(); model.request().await;
-        let error = client.until(|m| m["type"] == "session_state" && m["sessionId"] == id && m["status"] == "error").await;
-        assert!(error["detail"].as_str().unwrap().contains(code), "{error}");
-        assert!(error["detail"].as_str().unwrap().contains("Deliberate permanent failure"));
+        let detail = wait_status(&mut events, &mut seen, &id, SessionStatus::Error).await.unwrap();
+        assert!(detail.contains(code), "{detail}");
+        assert!(detail.contains("Deliberate permanent failure"));
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -362,23 +386,24 @@ async fn compaction_retries_a_transient_stream_error_without_changing_history_tw
         let checkpoint = if native { codex("",vec![json!({"type":"compaction","encrypted_content":"checkpoint"})]) }
             else {codex("Task summary",vec![])};
         let mut model = ModelServer::start(vec![codex("First answer",vec![]),failure,checkpoint]).await;
-        let (_root,manager,url,server) = fixture(&model,Api::Codex).await;
+        let (_root,manager) = manager_fixture(&model,Api::Codex).await;
         let mut settings = manager.inner.settings.get(); settings.agent.compaction.native_codex = native;
         manager.set_settings(settings.revision,settings).await.unwrap();
-        let mut client = Client::connect(&url).await;
+        let mut events = manager.subscribe(); let mut seen = Vec::new();
         let id = manager.create_session("general").await.unwrap();
         manager.prompt(&id,"Task","work").await.unwrap();model.request().await;
-        client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="running").await;
-        client.until(|m|m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
+        wait_status(&mut events,&mut seen,&id,SessionStatus::Running).await;
+        wait_status(&mut events,&mut seen,&id,SessionStatus::Idle).await;
         manager.prompt(&id,"/compact","compact").await.unwrap();
         let first = model.request().await; let retry = model.request().await;
         assert_eq!(first,retry);
-        let receipt = client.until(|m|m["type"]=="receipts" && m["reports"][0]["id"]=="compact" && m["reports"][0]["complete"]==true).await;
-        assert!(receipt["reports"][0]["error"].is_null(),"{receipt}");
+        let receipt = wait_event(&mut events,|m|matches!(m,ServerMessage::Receipts {reports,..} if reports.first().is_some_and(|r|r.id=="compact" && r.complete))).await;
+        let ServerMessage::Receipts {reports,..} = receipt else {panic!()};
+        assert!(reports[0].error.is_none(),"{reports:?}");
         let entries = manager.inner.state.context(&id,&manager.inner.settings.get().agent.model).await.unwrap();
         assert_eq!(entries.iter().filter(|e|e["type"]=="compaction").count(),1);
         assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await;server.abort();
+        manager.shutdown().await;
     }
 }

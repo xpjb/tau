@@ -11,25 +11,25 @@ async fn one_prompt_compacts_repeatedly_without_pausing_or_replaying_tools() {
             else {codex(&format!("Task summary {n}; previous tools completed, do not repeat them"),vec![])};
         let mut model = ModelServer::with_catalog(vec![tool(1,120),tool(2,15_000),checkpoint(1),tool(3,15_000),checkpoint(2),codex("Task finished",vec![])],
             Some(json!({"models":[{"slug":"gpt-6-astra","context_window":16_384}]}))).await;
-        let (root,manager,url,server) = fixture(&model,Api::Codex).await;
+        let (root,manager) = manager_fixture(&model,Api::Codex).await;
         let mut settings = manager.inner.settings.get();
         settings.agent.compaction.reserve_tokens = 2048;
         settings.agent.compaction.keep_recent_tokens = 64;
         settings.agent.compaction.native_codex = native;
         manager.set_settings(settings.revision,settings).await.unwrap();
         let id = manager.create_session("general").await.unwrap();
-        let mut client = Client::connect(&url).await;
+        let mut events = manager.subscribe();
         tokio::time::timeout(Duration::from_secs(5),async {
             while manager.context_window(&manager.inner.settings.get(),&manager.inner.settings.get().agent.model)!=Some(16_384) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
         manager.prompt(&id,&"Complete this long task without asking me to continue. ".repeat(10),"only-prompt").await.unwrap();
-        client.until(|m| m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="running").await;
-        let settled = client.until(|m| m["type"]=="session_state" && m["sessionId"]==id && matches!(m["status"].as_str(),Some("idle"|"error"))).await;
-        assert_eq!(settled["status"],"idle","A long single task must compact instead of requiring another user message: {settled}");
-        assert!(!manager.inner.state.queue(&id).await.unwrap().paused,"{settled}");
-        assert_eq!(tokio::fs::read_to_string(root.path().join("effects")).await.unwrap(),"123","Compaction must not reexecute side effects: {settled}");
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Running, .. } if session_id == &id)).await;
+        let settled = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle | tau_net::SessionStatus::Error, .. } if session_id == &id)).await;
+        assert!(matches!(settled, tau_net::ServerMessage::SessionState { status: tau_net::SessionStatus::Idle, .. }), "A long single task must compact instead of requiring another user message: {settled:?}");
+        assert!(!manager.inner.state.queue(&id).await.unwrap().paused,"{settled:?}");
+        assert_eq!(tokio::fs::read_to_string(root.path().join("effects")).await.unwrap(),"123","Compaction must not reexecute side effects: {settled:?}");
         let requests = std::iter::from_fn(||model.requests.try_recv().ok()).collect::<Vec<_>>();
         assert_eq!(requests.len(),6,"Two checkpoints and four chat responses, with no retries");
         for (checkpoint_index,next_index,old_call,kept_call) in [(2,3,"call-1","call-2"),(4,5,"call-2","call-3")] {
@@ -49,7 +49,7 @@ async fn one_prompt_compacts_repeatedly_without_pausing_or_replaying_tools() {
         assert!(replay.iter().any(|m|m["tool_call_id"]=="call-3"));
         assert!(!replay.iter().any(|m|matches!(m["tool_call_id"].as_str(),Some("call-1"|"call-2"))));
         assert!(!replay.iter().any(|m|m["content"].as_str().is_some_and(|s|s.contains("effects are unknown"))));
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -104,7 +104,7 @@ async fn interrupted_prefix_compacts_on_send_and_in_a_fork_without_replaying_too
             else {codex("Summary: interrupted calls have unknown effects; completed tools must not be repeated.",vec![])};
         let mut model = ModelServer::with_catalog(vec![checkpoint(),codex("Continued original",vec![]),checkpoint(),codex("Continued fork",vec![])],
             Some(json!({"models":[{"slug":"gpt-6-astra","context_window":16_384}]}))).await;
-        let (root,manager,url,server) = fixture(&model,Api::Codex).await;
+        let (root,manager) = manager_fixture(&model,Api::Codex).await;
         let mut settings = manager.inner.settings.get();
         settings.agent.compaction.native_codex = native;
         settings.agent.compaction.reserve_tokens = 2048;
@@ -135,9 +135,9 @@ async fn interrupted_prefix_compacts_on_send_and_in_a_fork_without_replaying_too
             }
         }).await.unwrap();
         // A new message must recover through automatic compaction after reload.
-        let mut client = Client::connect(&url).await;
+        let mut events = manager.subscribe();
         manager.prompt(&id,"Continue with new work","new-work").await.unwrap();
-        client.until(|m| m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="running").await;
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Running, .. } if session_id == &id)).await;
         let compact = model.request().await;
         let input = compact["input"].to_string();
         assert!(input.contains("orphan-1") && input.contains("orphan-2"));
@@ -145,21 +145,22 @@ async fn interrupted_prefix_compacts_on_send_and_in_a_fork_without_replaying_too
         assert!(input.contains("Earlier task context"));
         let continued = model.request().await;
         assert!(!continued["input"].to_string().contains("orphan-1"));
-        client.until(|m| m["type"]=="session_state" && m["sessionId"]==id && m["status"]=="idle").await;
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &id)).await;
         assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
         // The same poisoned prefix in an existing fork must also compact manually.
         manager.prompt(&fork,"/compact","compact-fork").await.unwrap();
         assert!(model.request().await["input"].to_string().contains("effects are unknown"));
-        let receipt = client.until(|m| m["type"]=="receipts" && m["reports"][0]["id"]=="compact-fork" && m["reports"][0]["complete"]==true).await;
-        assert!(receipt["reports"][0]["error"].is_null(),"{receipt}");
-        client.until(|m| m["type"]=="session_state" && m["sessionId"]==fork && m["status"]=="idle").await;
+        let receipt = wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::Receipts { reports, .. } if reports.first().is_some_and(|r| r.id == "compact-fork" && r.complete))).await;
+        let tau_net::ServerMessage::Receipts { reports, .. } = receipt else { panic!() };
+        assert!(reports[0].error.is_none(), "{reports:?}");
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &fork)).await;
         manager.close_session(&fork).await.unwrap();
         manager.prompt(&fork,"Continue the fork","fork-work").await.unwrap();
         assert!(!model.request().await["input"].to_string().contains("orphan-1"));
-        client.until(|m| m["type"]=="session_state" && m["sessionId"]==fork && m["status"]=="idle").await;
+        wait_event(&mut events, |m| matches!(m, tau_net::ServerMessage::SessionState { session_id, status: tau_net::SessionStatus::Idle, .. } if session_id == &fork)).await;
         assert!(!manager.inner.state.queue(&fork).await.unwrap().paused);
         assert!(!root.path().join("must-not-replay").exists());
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }

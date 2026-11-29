@@ -157,7 +157,7 @@ async fn resume_while_abort_is_settling_is_not_overwritten_by_old_cleanup() {
         let mut blocked = completion("Cancelled response", vec![]);
         blocked.gate = Some(Arc::new(Notify::new()));
         let mut model = ModelServer::start(vec![blocked, completion("Resumed once", vec![])]).await;
-        let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+        let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
         let id = manager.create_session("general").await.unwrap();
         let gate = Arc::new(Notify::new());
         *manager.inner.settle_gate.lock().unwrap() = Some(gate.clone());
@@ -190,7 +190,7 @@ async fn resume_while_abort_is_settling_is_not_overwritten_by_old_cleanup() {
         // work after a subsequent stop, or after the resumed turn has completed.
         manager.queue_control(&id, &generation, "resume", resume).await.unwrap();
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -247,7 +247,7 @@ async fn play_recovers_legacy_orphaned_controls_even_with_a_stopped_run_id() {
     use tau_net::{QueueControl, QueueOperation, QueueRef};
     for action in ["prefix", "pause"] {
         let mut model = ModelServer::start(vec![completion("Recovered held work", vec![])]).await;
-        let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+        let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
         let id = manager.create_session("general").await.unwrap();
         let runtime = manager.runtime(&id).await.unwrap();
         let generation = runtime.content.lock().await.transcript.as_ref().unwrap().generation.clone();
@@ -273,7 +273,7 @@ async fn play_recovers_legacy_orphaned_controls_even_with_a_stopped_run_id() {
         let queue = manager.inner.state.queue(&id).await.unwrap();
         assert!(!queue.paused && queue.control.is_none() && queue.requests.is_empty());
         assert!(model.requests.try_recv().is_err());
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -283,7 +283,7 @@ async fn newer_boundary_intents_replace_pending_ones_but_stale_inputs_do_not() {
     let response = Arc::new(Notify::new());
     let mut blocked = completion("Current response", vec![]); blocked.gate = Some(response.clone());
     let mut model = ModelServer::start(vec![blocked, completion("All queued work", vec![])]).await;
-    let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+    let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
     let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
     for text in ["one", "two"] { manager.prompt(&id, text, text).await.unwrap(); }
@@ -320,7 +320,7 @@ async fn newer_boundary_intents_replace_pending_ones_but_stale_inputs_do_not() {
     }).await.unwrap();
     assert!(manager.inner.state.queue(&id).await.unwrap().requests.is_empty());
     assert!(model.requests.try_recv().is_err());
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -329,7 +329,7 @@ async fn run_through_limits_the_queue_and_a_later_pause_wins_during_stop_cleanup
     for pause_again in [false, true] {
         let mut blocked = completion("Stopped response", vec![]); blocked.gate = Some(Arc::new(Notify::new()));
         let mut model = ModelServer::start(vec![blocked, completion("Selected work", vec![]), completion("Remaining work", vec![])]).await;
-        let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+        let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
         let id = manager.create_session("general").await.unwrap();
         let cleanup = Arc::new(Notify::new()); *manager.inner.settle_gate.lock().unwrap() = Some(cleanup.clone());
         manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
@@ -367,7 +367,7 @@ async fn run_through_limits_the_queue_and_a_later_pause_wins_during_stop_cleanup
             manager.queue_control(&id, &generation, "play-tail", QueueOperation::Resume {run_id:None}).await.unwrap();
             assert_eq!(model.request().await["messages"].as_array().unwrap().last().unwrap()["content"], "two");
         }
-        manager.shutdown().await; server.abort();
+        manager.shutdown().await;
     }
 }
 
@@ -377,7 +377,7 @@ async fn provider_failure_retires_a_waiting_limit_without_automatically_retrying
     let response = Arc::new(Notify::new());
     let failed = Reply {status:400, bytes:br#"{"error":{"message":"fixture provider failure"}}"#.to_vec(), gate:Some(response.clone()), body_gate:None};
     let mut model = ModelServer::start(vec![failed, completion("Explicitly recovered", vec![])]).await;
-    let (_root, manager, _, server) = fixture(&model, Api::ChatCompletions).await;
+    let (_root, manager) = manager_fixture(&model, Api::ChatCompletions).await;
     let id = manager.create_session("general").await.unwrap();
     manager.prompt(&id, "Work", "work").await.unwrap(); model.request().await;
     manager.prompt(&id, "one", "one").await.unwrap();
@@ -404,5 +404,5 @@ async fn provider_failure_retires_a_waiting_limit_without_automatically_retrying
         while runtime.content.lock().await.agent.as_ref().unwrap().running { tokio::time::sleep(Duration::from_millis(5)).await; }
     }).await.unwrap();
     assert!(!manager.inner.state.queue(&id).await.unwrap().paused);
-    manager.shutdown().await; server.abort();
+    manager.shutdown().await;
 }
