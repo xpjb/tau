@@ -52,7 +52,7 @@ impl ItemId {
             let m = &feed.messages[id];
             m.body.hash(&mut hash);
             if let Some(q) = m.queue.as_ref().and_then(|id| feed.queue.requests.iter().find(|q| &q.request_id == id)) {
-                q.hash(&mut hash); feed.queue.paused.hash(&mut hash); feed.queue_transitions.get(&q.request_id).hash(&mut hash);
+                q.hash(&mut hash); feed.queue.paused.hash(&mut hash);
             }
             if let Some(p) = m.intent.as_ref().and_then(|id| chat.local.pending.iter().find(|p| &p.request.id == id)) {
                 (&p.text, &p.detail, p.status.label(), p.started_at_ms).hash(&mut hash);
@@ -380,8 +380,7 @@ fn message_heading(chat: &Chat, id: &MessageId) -> (String, Option<String>, bool
     }
     if let Some(qid) = &m.queue {
         let q = chat.feed.queue.requests.iter().find(|q| &q.request_id == qid).unwrap();
-        let title = if chat.feed.queue_transitions.contains_key(qid) { "Synchronizing message".into() }
-            else if let Some(p) = pending.filter(|p| matches!(p.request.command, ClientCommand::QueueControl { .. })) {
+        let title = if let Some(p) = pending.filter(|p| matches!(p.request.command, ClientCommand::QueueControl { .. })) {
                 format!("{} · {}", if matches!(p.request.command, ClientCommand::QueueControl { operation: QueueOperation::Edit { .. }, .. }) { "Queue edit" } else { "Queue delete" },
                     if p.status == crate::store::Delivery::Unconfirmed { "unconfirmed · not resent" } else if p.status == crate::store::Delivery::Accepted { "accepted · synchronizing…" } else { "saving…" })
             } else { format!("Queued{}", if chat.feed.queue.paused { " · held" } else { "" }) };
@@ -409,11 +408,9 @@ fn message_actions(chat: &Chat, id: &MessageId, session: &str) -> Vec<(String, M
         let (index, q) = state.requests.iter().enumerate().find(|(_, q)| &q.request_id == qid).unwrap();
         let complete = !feed.incomplete.contains(&format!("queued:{qid}"));
         if !complete { actions.clear(); }
-        if state.available && !feed.queue_transitions.contains_key(qid) {
+        if state.available {
             if complete { actions.push(("Edit".into(), MenuChoice::EditQueue(qid.clone(), q.revision, q.text.clone()))); }
             actions.push(("Delete".into(), MenuChoice::Queue(QueueOperation::Delete { request_id: qid.clone(), revision: q.revision })));
-        }
-        if state.available && feed.queue_transitions.is_empty() {
             actions.push(("Run through here, then pause".into(), MenuChoice::Queue(QueueOperation::Prefix { run_id: state.run_id.clone(), requests: state.requests[..=index].iter().map(|q| QueueRef { request_id: q.request_id.clone(), revision: q.revision }).collect(), boundary: "turn".into() })));
         }
     } else if let Some(p) = m.intent.as_ref().and_then(|id| chat.local.pending.iter().find(|p| &p.request.id == id)) {

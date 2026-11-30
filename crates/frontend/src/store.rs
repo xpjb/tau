@@ -20,11 +20,13 @@ impl Settings {
         self
     }
     pub fn url(&self) -> Result<url::Url> {
-        let url = url::Url::parse(self.server_url.trim().trim_end_matches('/'))
-            .map_err(|_| anyhow::anyhow!("Enter the daemon URL, including http:// or https:// (for example http://vibe:8787)."))?;
+        let raw = self.server_url.trim().trim_end_matches('/');
+        let normalized = if raw.contains("://") { raw.to_owned() } else { format!("quic://{raw}") };
+        let url = url::Url::parse(&normalized)
+            .map_err(|_| anyhow::anyhow!("Enter the daemon address (for example vibe:8787 or http://vibe:8787)."))?;
         ensure!(
-            matches!(url.scheme(), "http" | "https") && url.host_str().is_some(),
-            "Use an http:// or https:// Tau URL"
+            matches!(url.scheme(), "http" | "https" | "quic") && url.host_str().is_some(),
+            "Use host:port or quic:// / http:// Tau address"
         );
         ensure!(
             url.username().is_empty()
@@ -34,6 +36,12 @@ impl Settings {
             "URL must not contain credentials, a query, or a fragment"
         );
         Ok(url)
+    }
+    pub fn host_port(&self) -> Result<(String, u16)> {
+        let url = self.url()?;
+        let host = url.host_str().context("Missing daemon host")?.trim_matches(['[', ']']).to_owned();
+        let port = url.port().unwrap_or(8787);
+        Ok((host, port))
     }
     pub fn identity(&self) -> String {
         hash(self.server_url.trim().trim_end_matches('/'))

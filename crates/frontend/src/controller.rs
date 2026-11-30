@@ -58,11 +58,6 @@ struct Catalog {
     sessions_done:bool,projects_done:bool,refresh:bool,
     sessions:Vec<SessionSummary>,projects:Vec<Project>,
 }
-struct Viewport {
-    scope: String,
-    window: std::collections::BTreeSet<String>,
-    visible: std::collections::BTreeSet<String>,
-}
 pub struct Controller {
     pub store: Store,
     pub settings: Settings,
@@ -82,7 +77,7 @@ pub struct Controller {
     pub daemon_settings: Option<tau_net::settings::Settings>,
     pub connection: String,
     pub health: crate::net::health::Health,
-    pub native_metrics:tau_net::native::Stats,
+    pub native_metrics: tau_net::quic::Stats,
     pub epoch: Option<u64>,
     pub notice: Option<crate::notice::Notice>,
     pub transport_error: Option<String>,
@@ -93,11 +88,9 @@ pub struct Controller {
     pub codex_login_result: Option<(String, std::result::Result<CodexLogin, String>)>,
     pub codex_login_required: Option<String>,
     remote: crate::replica::Cache,
-    block_plan: Vec<crate::replica::Plan>,
-    background_dirty: std::collections::HashSet<String>,
-    plan_dirty:std::cell::Cell<bool>,
-    viewport:Option<Viewport>,
-    copy:Option<(String,Vec<String>)>,
+    sync_plan: crate::replica::SyncPlan,
+    plan_dirty: std::cell::Cell<bool>,
+    copy: Option<(String, Vec<String>)>,
     pub copied:Option<String>,
     pub file_update:Option<std::sync::Arc<crate::net::files::FileUpdate>>,
     file_generation:u64,
@@ -116,6 +109,7 @@ pub struct Controller {
     wake: Wake,
 }
 impl Controller {
+    pub fn cache(&self) -> &crate::replica::Cache { &self.remote }
     #[cfg(test)]
     pub(crate) fn test_mailbox(&mut self, wake: Wake) -> net::test_mailbox::Mailbox {
         let (network, mailbox) = net::test_mailbox::Mailbox::new(wake);
@@ -155,9 +149,9 @@ impl Controller {
             sync_error_scope: None,
             codex_usage: UsageView::default(), antigravity_usage: UsageView::antigravity(), codex_login_result: None, codex_login_required: None,
             remote,
-            block_plan: vec![],background_dirty:Default::default(),plan_dirty:std::cell::Cell::new(true),
-            viewport:None,
-            copy:None, copied:None, file_update:None, file_generation:0, file_index:None,index_generation:0,index_plan:None,
+            sync_plan: Default::default(),
+            plan_dirty: std::cell::Cell::new(true),
+            copy: None, copied: None, file_update: None, file_generation: 0, file_index: None, index_generation: 0, index_plan: None,
             network: None,
             requests: HashMap::new(),
             project_deletions: HashMap::new(),
@@ -186,7 +180,8 @@ impl Controller {
         self.epoch = None;
         self.connection = "Connecting…".into();
         self.health = crate::net::health::Health::connecting();
-        self.block_plan.clear();self.plan_dirty.set(true);
+        self.sync_plan = Default::default();
+        self.plan_dirty.set(true);
         self.requests.clear();
         self.project_deletions.clear();
         self.codex_usage.offline();
@@ -204,8 +199,8 @@ impl Controller {
         self.settings = settings;
         self.identity = self.settings.identity();
         self.remote = self.store.block_cache(&self.identity)?;
-        self.block_plan.clear();self.plan_dirty.set(true);
-        self.viewport=None;
+        self.sync_plan = Default::default();
+        self.plan_dirty.set(true);
         self.copy=None;self.copied=None;
         self.account = self.store.get(&self.identity, "account")?;
         self.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
@@ -256,8 +251,7 @@ impl Controller {
         if self.chats[id].feed.generation.is_empty() {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("chat_load", "cached_view");
-            let resume = self.remote.resume_viewport(id,&self.chats[id].local)?;
-            if let Some(view) = self.remote.preview(id,resume.as_ref())? {
+            if let Some(view) = self.remote.snapshot(id)? {
                 let feed = &mut self.chats.get_mut(id).unwrap().feed;
                 feed.native_view(view)?;
                 feed.synchronized = false;
@@ -673,9 +667,9 @@ impl Controller {
         if connection { self.transport_error = Some(detail); }
         else { self.sync_error = Some(detail.clone());self.sync_error_scope=scope;self.notice = Some(detail.into()); }
     }
-    fn report_sync_error(&mut self, error:anyhow::Error, scope:Option<String>) {
-        let connection=tau_net::native::is_connection_error(&error);
-        self.record_sync_error(format!("{error:#}"),connection,scope);
+    fn report_sync_error(&mut self, error: anyhow::Error, scope: Option<String>) {
+        let connection = tau_net::quic::is_connection_error(&error);
+        self.record_sync_error(format!("{error:#}"), connection, scope);
     }
     fn restart_control_sync(&mut self)->Result<()> {
         self.catalog=None;self.receipt_inflight=None;
@@ -686,16 +680,37 @@ impl Controller {
         for id in self.chats.keys().cloned().collect::<Vec<_>>() {self.open(&id)?;}
         Ok(())
     }
-    pub fn diagnostics(&self)->String {
-        let n=&self.native_metrics;
-        format!("{}\nLast transport issue: {}\nLast sync issue: {}\nCatalogue: {} installed; revision {}; session pages {}; project pages {}; refresh pending {}.\n\nNative: {} connects / {} attempts; {} streams ({} active).\nSlots: metadata {}, foreground {}, bulk {}, descriptors {}.\nContent bytes ↑{} ↓{}; Tau frame bytes ↑{} ↓{}.\nResume offsets requested: {}; stream cancels: {}; integrity failures: {}.\nCurrent QUIC: UDP bytes ↑{} ↓{}; lost sent packets {}; RTT {} ms.\nControl RTT includes writer queue time; QUIC counters include retransmissions. Native samples update every five seconds.",self.health.details(&self.connection,std::time::Instant::now()),self.transport_error.as_deref().unwrap_or("No pending transport error"),self.sync_error.as_deref().unwrap_or("No pending sync error"),self.account.sessions.len(),self.catalog.as_ref().and_then(|c|c.revision).map_or_else(||"unavailable".into(),|r|r.to_string()),self.catalog.as_ref().is_some_and(|c|c.sessions_done),self.catalog.as_ref().is_some_and(|c|c.projects_done),self.catalog.as_ref().is_some_and(|c|c.refresh),n.connections,n.connection_attempts,n.streams,n.active_streams,n.metadata_slots,n.foreground_slots,n.bulk_slots,n.descriptor_slots,n.content_tx_bytes,n.content_rx_bytes,n.frame_tx_bytes,n.frame_rx_bytes,n.resumed_bytes,n.cancelled_streams,n.integrity_failures,n.quic_tx_bytes,n.quic_rx_bytes,n.quic_lost_packets,n.quic_rtt_ms)
+    pub fn diagnostics(&self) -> String {
+        let n = &self.native_metrics;
+        format!(
+            "{}\nLast transport issue: {}\nLast sync issue: {}\nCatalogue: {} installed; revision {}; session pages {}; project pages {}; refresh pending {}.\n\nQUIC: UDP bytes ↑{} ↓{}; lost sent packets {}; congestion events {}; RTT {} ms.",
+            self.health.details(&self.connection, std::time::Instant::now()),
+            self.transport_error.as_deref().unwrap_or("No pending transport error"),
+            self.sync_error.as_deref().unwrap_or("No pending sync error"),
+            self.account.sessions.len(),
+            self.catalog.as_ref().and_then(|c| c.revision).map_or_else(|| "unavailable".into(), |r| r.to_string()),
+            self.catalog.as_ref().is_some_and(|c| c.sessions_done),
+            self.catalog.as_ref().is_some_and(|c| c.projects_done),
+            self.catalog.as_ref().is_some_and(|c| c.refresh),
+            n.sent_bytes,
+            n.received_bytes,
+            n.lost_packets,
+            n.congestion_events,
+            n.rtt_ms,
+        )
     }
-    pub fn clear_replica(&mut self)->Result<()> {
-        self.sync_error=None;self.sync_error_scope=None;
-        self.remote.clear()?;self.block_plan.clear();self.plan_dirty.set(true);self.copy=None;
-        if let Some(network)=&self.network {network.reset_replica()?;}
-        for chat in self.chats.values_mut() {chat.feed=Feed::default();chat.reconcile();}
-        self.restart_control_sync()?;self.watch_blocks()?;Ok(())
+    pub fn clear_replica(&mut self) -> Result<()> {
+        self.sync_error = None;
+        self.sync_error_scope = None;
+        self.remote.clear()?;
+        self.sync_plan = Default::default();
+        self.plan_dirty.set(true);
+        self.copy = None;
+        if let Some(network) = &self.network { network.reset_replica()?; }
+        for chat in self.chats.values_mut() { chat.feed = Feed::default(); chat.reconcile(); }
+        self.restart_control_sync()?;
+        self.watch_blocks()?;
+        Ok(())
     }
     pub fn check_control(&mut self,id:&str)->Result<()> {
         ensure!(self.account.pending_controls.contains_key(id),"Saved action no longer exists");
@@ -757,7 +772,6 @@ impl Controller {
         });
         self.store.save_chat(&self.identity, &session, &local)?;
         chat.local = local;chat.reconcile();
-        self.remember_local_body(&session);
         self.requests.insert(request.id.clone(),request.command.clone());
         if let Err(error) = self.network.as_ref().unwrap().send(Command::Request {
             epoch,
@@ -894,7 +908,7 @@ impl Controller {
     fn draft_summary(id: &str, project: &str, model: Option<SessionModel>, at: u64) -> SessionSummary {
         SessionSummary { id:id.into(), project_id:project.into(), title:"New chat".into(), status:SessionStatus::Sleeping,
             detail:None, context_usage:None, model, thinking_level:None,
-            parent_id:None, created_at_ms:at, updated_at_ms:0 }
+            parent_id:None, created_at_ms:at, updated_at_ms:0, head_seq:0 }
     }
     pub fn delete_draft(&mut self, id: &str) -> Result<()> {
         ensure!(self.is_draft(id), "Chat is not a local draft");
@@ -978,7 +992,6 @@ impl Controller {
             }
             self.store.save_chat(&self.identity, session, &local)?;
             chat.local = local;chat.reconcile();
-            self.remember_local_body(session);
             let command = if p.files.is_empty() { Command::Request {epoch, request:p.request.clone()} }
                 else { Command::Upload {epoch, id:p.request.id.clone(), session:session.into(), text:p.text.clone(), files:p.files.clone()} };
             if let Err(error) = self.network.as_ref().unwrap().send(command) { self.not_sent(&p.request.id, &error.to_string(), true)?; }
@@ -1024,23 +1037,23 @@ impl Controller {
         if feed.loading || !feed.synchronized {
             return Ok(());
         }
-        if let Some(before) = self.remote.history_cursor(&id,feed.start.as_ref())? {
-            self.network.as_ref().ok_or_else(||anyhow::Error::from(net::ConnectionUnavailable))?.history(id.clone(),before)?;
+        if let Some(before) = feed.before {
+            self.network.as_ref().ok_or_else(|| anyhow::Error::from(net::ConnectionUnavailable))?.history(id.clone(), before)?;
             self.chats.get_mut(&id).unwrap().feed.loading = true;
         }
         Ok(())
     }
     pub fn latest(&mut self) -> Result<()> {
-        let Some(id)=self.account.selected.clone() else {return Ok(());};
-        let Some(view)=self.remote.preview(&id,None)? else {return Ok(());};
-        let chat=self.chats.get_mut(&id).context("Unknown cached chat")?;
-        let delivered=chat.feed.native_view(view)?;
-        chat.feed.synchronized=chat.feed.queue.available;
-        let before=chat.local.pending.len();
-        chat.local.reconcile_complete(&chat.feed.queue,&delivered,&chat.feed.incomplete);
+        let Some(id) = self.account.selected.clone() else { return Ok(()); };
+        let Some(view) = self.remote.snapshot(&id)? else { return Ok(()); };
+        let chat = self.chats.get_mut(&id).context("Unknown cached chat")?;
+        let delivered = chat.feed.native_view(view)?;
+        chat.feed.synchronized = chat.feed.queue.available;
+        let before = chat.local.pending.len();
+        chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
         chat.reconcile();
-        if chat.local.pending.len()!=before {self.store.save_chat(&self.identity,&id,&chat.local)?;}
-        self.viewport=None;self.plan_dirty.set(true);
+        if chat.local.pending.len() != before { self.store.save_chat(&self.identity, &id, &chat.local)?; }
+        self.plan_dirty.set(true);
         Ok(())
     }
     pub fn download_key(session: &str, entry: &str) -> String {
@@ -1081,18 +1094,21 @@ impl Controller {
         self.store.attachment_path(&format!("{}:{source}",self.identity),session,entry)
     }
     pub fn download(&mut self, session: &str, entry: &str, limit: u64) -> Result<PathBuf> {
-        let path = self.attachment_path(session,entry);
-        if self.remote.file_ready(session,&format!("file:{entry}"),&path,limit)? {
-            let key=Self::download_key(session,entry);
-            if let Some(download)=self.downloads.get_mut(&key)
-                && download.path==path && (!download.status.done || download.status.failure.is_some()) {
-                let size=path.metadata()?.len();
-                download.update(tau_net::TransferStatus {transferred:size,total:size,
-                    network_bytes:download.status.network_bytes,done:true,failure:None},path.clone());
+        let path = self.attachment_path(session, entry);
+        if path.is_file() && path.metadata().is_ok_and(|m| m.len() <= limit) {
+            let key = Self::download_key(session, entry);
+            if let Some(download) = self.downloads.get_mut(&key)
+                && download.path == path && (!download.status.done || download.status.failure.is_some())
+            {
+                let size = path.metadata()?.len();
+                download.update(
+                    tau_net::TransferStatus { transferred: size, total: size, network_bytes: download.status.network_bytes, done: true, failure: None },
+                    path.clone(),
+                );
             }
             return Ok(path);
         }
-        if !(self.network.is_some() && (self.remote.authorized() || self.remote.has_file(session,&format!("file:{entry}")))) {
+        if !(self.network.is_some() && self.remote.authorized()) {
             return Err(anyhow::Error::from(net::ConnectionUnavailable).context("Content connection is not authorized yet"));
         }
         let key = Self::download_key(session, entry);
@@ -1204,12 +1220,10 @@ impl Controller {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("controller_poll", "refresh_replicas");
             for scope in scopes {
-                // Disk-only chats still need their body interests advanced when
-                // headers arrive. Fetching does not require constructing a UI Feed.
                 self.plan_dirty.set(true);
-                self.background_dirty.insert(scope.clone());
                 if self.chats.get(&scope).is_some_and(|chat| !chat.feed.generation.is_empty() || !chat.local.pending.is_empty())
-                    || self.account.selected.as_ref()==Some(&scope) {
+                    || self.account.selected.as_ref() == Some(&scope)
+                {
                     if let Err(error) = self.refresh_blocks(&scope) { self.report_error(error); }
                 }
             }
@@ -1233,152 +1247,124 @@ impl Controller {
         }
         changed
     }
-    fn remember_local_body(&mut self, scope: &str) {
-        // An optimization in the disposable replica must never wedge a saved
-        // intent in Sending or prevent ordinary canonical body fetching.
-        if let (Some(chat), Some(lineage)) = (self.chats.get(scope), self.account.source_lineage.as_deref()) {
-            if let Err(error) = self.remote.remember_local(scope, &chat.local, lineage) {
-                self.notice = Some(format!("Local content reuse unavailable: {error}").into());
-            }
-        }
-    }
     fn refresh_blocks(&mut self, scope: &str) -> Result<()> {
-        #[cfg(not(target_os = "android"))]
-        let _scope = living_telemetry::scope!("replica", "refresh_blocks");
         self.plan_dirty.set(true);
-        self.remember_local_body(scope);
-        let full=self.chats.get(scope).is_none_or(|chat|chat.feed.generation.is_empty());
-        let loaded=self.chats.get(scope).map(|chat|chat.feed.root_ids()).unwrap_or_default();
-        let tail=self.chats.get(scope).is_none_or(|chat|chat.local.position.follow);
-        let viewport=self.viewport.as_ref().filter(|viewport|viewport.scope==scope);
-        let resume=if !tail && viewport.is_none_or(|viewport|viewport.window.is_empty()) {
-            self.chats.get(scope).map(|chat|self.remote.resume_viewport(scope,&chat.local)).transpose()?.flatten()
-        } else {None};
-        let anchor=viewport.and_then(|viewport|(!viewport.window.is_empty()).then_some(&viewport.window)).or(resume.as_ref());
-        let view = {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("replica", "read_window");
-            self.remote.changes_window(scope,viewport.map(|viewport|&viewport.visible),anchor,&loaded,tail,full)?
-        };
-        if let Some(view) = view {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("replica", "install_window");
+        let force = self.chats.get(scope).is_none_or(|chat| chat.feed.generation.is_empty());
+        if let Some(view) = self.remote.changes(scope, force)? {
             let chat = self.chats.get_mut(scope).context("Unknown cached chat")?;
-            let delivered=chat.feed.native_view(view)?;
+            let delivered = chat.feed.native_view(view)?;
             chat.feed.synchronized = chat.feed.queue.available;
             chat.feed.opening = false;
             let before = chat.local.pending.len();
-            chat.local.reconcile_complete(&chat.feed.queue, &delivered,&chat.feed.incomplete);
+            chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
             chat.reconcile();
-            if chat.local.pending.len() != before { self.store.save_chat(&self.identity,scope,&chat.local)?; }
+            if chat.local.pending.len() != before { self.store.save_chat(&self.identity, scope, &chat.local)?; }
         }
         Ok(())
     }
-    pub fn cancel_copy(&mut self) {self.copy=None;self.copied=None;self.plan_dirty.set(true);}
-    pub fn copy_details(&mut self, scope:&str, ids:Vec<String>) -> Result<()> {
+    pub fn cancel_copy(&mut self) { self.copy = None; self.copied = None; self.plan_dirty.set(true); }
+    pub fn copy_details(&mut self, scope: &str, ids: Vec<String>) -> Result<()> {
         self.cancel_copy();
-        ensure!(self.chats.contains_key(scope),"Unknown chat");
-        self.copy=Some((scope.into(),ids));self.notice=Some("Fetching details to copy…".into());
+        ensure!(self.chats.contains_key(scope), "Unknown chat");
+        self.copy = Some((scope.into(), ids));
+        self.notice = Some("Fetching details to copy…".into());
         self.watch_blocks()?;
         Ok(())
     }
-    pub fn viewport(&mut self, scope: &str, window: std::collections::BTreeSet<String>, visible: std::collections::BTreeSet<String>) {
-        if self.viewport.as_ref().is_some_and(|old|old.scope==scope && old.window==window && old.visible==visible) {return;}
-        let rewindow=self.chats.get(scope).is_some_and(|chat| {
-            let roots=chat.feed.events.values().filter(|event|!chat.feed.parents.contains_key(&event.id))
-                .map(|event|event.id.as_str()).collect::<Vec<_>>();
-            let mut positions=roots.iter().enumerate().filter(|(_,id)|window.contains::<str>(*id)).map(|(index,_)|index);
-            let Some(first)=positions.next() else {return false;};
-            let last=positions.last().unwrap_or(first);
-            let guard=(roots.len()/4).clamp(8,64);
-            (chat.feed.before.is_some() && first<guard)
-                || (chat.feed.after && roots.len().saturating_sub(last+1)<guard)
-        });
-        self.remote.viewport_changed(scope,visible.iter().cloned(),rewindow);
-        self.viewport=Some(Viewport {scope:scope.into(),window,visible});
-        self.plan_dirty.set(true);
-        if let Err(error)=self.refresh_blocks(scope) {self.report_error(error);}
-    }
+    pub fn viewport(&mut self, _scope: &str, _window: std::collections::BTreeSet<String>, _visible: std::collections::BTreeSet<String>) {}
     fn sync_scopes(&self) -> Vec<String> {
         let eligible = |id: &str| !self.is_draft(id) && !self.account.missing_chats.contains(id);
-        let now=crate::clock::now_ms().unwrap_or(0);
-        let recent=|at:u64| at>0 && now.saturating_sub(at)<=crate::store::RECENT_CHAT_MS;
+        let now = crate::clock::now_ms().unwrap_or(0);
+        let recent = |at: u64| at > 0 && now.saturating_sub(at) <= crate::store::RECENT_CHAT_MS;
         let mut scopes = Vec::new();
-        let mut seen=std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         let mut add = |id: &str| {
             if eligible(id) && seen.insert(id.to_owned()) { scopes.push(id.to_owned()); }
         };
         if let Some(id) = &self.account.selected { add(id); }
         for session in &self.account.sessions {
-            if session.status==SessionStatus::Running
+            if session.status == SessionStatus::Running
                 || recent(session.updated_at_ms)
-                || self.account.prefetch_at.get(&session.id).is_some_and(|at|recent(*at)) {
+                || self.account.prefetch_at.get(&session.id).is_some_and(|at| recent(*at))
+            {
                 add(&session.id);
             }
         }
         scopes
     }
-    pub(crate) fn trim_chat_views(&mut self, mut budget:usize) {
-        let mut order=self.chats.keys().cloned().collect::<Vec<_>>();
-        order.sort_by_key(|id| (self.account.selected.as_ref()!=Some(id),
-            self.account.recent_chats.iter().position(|recent|recent==id).unwrap_or(usize::MAX),id.clone()));
-        let mut cold=std::collections::HashSet::new();
+    pub(crate) fn trim_chat_views(&mut self, mut budget: usize) {
+        let mut order = self.chats.keys().cloned().collect::<Vec<_>>();
+        order.sort_by_key(|id| (
+            self.account.selected.as_ref() != Some(id),
+            self.account.recent_chats.iter().position(|recent| recent == id).unwrap_or(usize::MAX),
+            id.clone(),
+        ));
+        let mut cold = std::collections::HashSet::new();
         for id in order {
-            let chat=&self.chats[&id];
-            if chat.feed.generation.is_empty() || !self.remote.has_snapshot(&id).unwrap_or(false) {continue;}
-            let bytes=chat.feed.resident_bytes();
-            if self.account.selected.as_ref()==Some(&id) || bytes<=budget {budget=budget.saturating_sub(bytes);}
-            else {cold.insert(id);}
+            let chat = &self.chats[&id];
+            if chat.feed.generation.is_empty() || !self.remote.has_snapshot(&id).unwrap_or(false) { continue; }
+            let bytes = chat.feed.resident_bytes();
+            if self.account.selected.as_ref() == Some(&id) || bytes <= budget { budget = budget.saturating_sub(bytes); }
+            else { cold.insert(id); }
         }
-        self.chats.retain(|id,chat| !cold.contains(id) || chat.local.has_work());
-        for (id,chat) in &mut self.chats {
-            if cold.contains(id) { chat.feed=Feed::default(); }
+        self.chats.retain(|id, chat| !cold.contains(id) || chat.local.has_work());
+        for (id, chat) in &mut self.chats {
+            if cold.contains(id) { chat.feed = Feed::default(); }
         }
     }
     fn watch_blocks(&mut self) -> Result<()> {
-        #[cfg(not(target_os = "android"))]
-        let _scope = living_telemetry::scope!("controller_poll", "watch_blocks");
-        if !self.plan_dirty.replace(false) {return Ok(());}
-        if self.copy.as_ref().is_some_and(|(scope,_)|self.account.selected.as_ref()!=Some(scope)) {self.cancel_copy();}
-        if let Some((scope,ids))=&self.copy {
-            match self.remote.copy_ready(scope,ids) {
-                Ok(Some(text))=>{self.copied=Some(text);self.copy=None;self.notice=Some("Details copied".into());}
-                Ok(None)=>{},
-                Err(error)=>{self.copy=None;return Err(error);}
+        if !self.plan_dirty.replace(false) { return Ok(()); }
+        if self.copy.as_ref().is_some_and(|(scope, _)| self.account.selected.as_ref() != Some(scope)) { self.cancel_copy(); }
+        let mut bodies = Vec::new();
+        if let Some((scope, ids)) = &self.copy {
+            match self.remote.copy_ready(scope, ids) {
+                Ok(Ok(text)) => { self.copied = Some(text); self.copy = None; self.notice = Some("Details copied".into()); }
+                Ok(Err(missing)) => {
+                    for id in missing { bodies.push((scope.clone(), id)); }
+                }
+                Err(error) => { self.copy = None; return Err(error); }
             }
         }
+        self.trim_chat_views(32 * 1024 * 1024);
         let scopes = self.sync_scopes();
-        self.remote.retain_background(&scopes);
-        {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("block_plan", "trim_chat_views");
-            self.trim_chat_views(32*1024*1024);
-        }
-        let mut next = Vec::new();
-        let old_plans=self.block_plan.iter().enumerate().filter(|(_,plan)|plan.background)
-            .map(|(index,plan)|(plan.scope.clone(),index)).collect::<HashMap<_,_>>();
-        {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("block_plan", "build_plans");
-            for id in scopes {
-                let plan = if self.account.selected.as_ref() == Some(&id) {
-                    self.ensure_chat(&id)?;
-                    self.remote.plan_active(&id, &self.chats[&id].local,
-                        self.copy.as_ref().map_or(&[],|(_,ids)|ids.as_slice()),
-                        self.viewport.as_ref().filter(|viewport|viewport.scope==id).map(|viewport|&viewport.visible))?
-                } else if !self.background_dirty.contains(&id) && let Some(index)=old_plans.get(&id) {
-                    self.block_plan[*index].clone()
-                } else { self.remote.plan_background(&id)? };
-                next.push(plan);
+        let active_id = self.account.selected.clone().filter(|id| scopes.contains(id));
+        if let Some(id) = &active_id {
+            self.ensure_chat(id)?;
+            // If an expanded tool/event in the active chat is truncated >64 KiB, fetch its full body lazily.
+            if let Some(chat) = self.chats.get(id) {
+                let expanded = crate::feed::expanded_details(&chat.feed.events.values().cloned().collect::<Vec<_>>(), &chat.local);
+                for event_id in &chat.feed.incomplete {
+                    let is_detail = chat.feed.event(event_id).is_some_and(crate::feed::is_detail_event);
+                    if !is_detail || expanded.contains(event_id) {
+                        bodies.push((id.clone(), event_id.clone()));
+                    }
+                }
             }
         }
-        if next != self.block_plan && let Some(network) = &self.network {
-            if let Err(error)=network.plan(next.clone()) {
-                self.plan_dirty.set(true);return Err(error);
+        let scope_meta = |id: String| {
+            let session = self.account.sessions.iter().find(|s| s.id == id);
+            let seq = session.map_or(0, |s| s.head_seq);
+            let live = session.is_some_and(|s| s.status == SessionStatus::Running);
+            (id, seq, live)
+        };
+        let background: Vec<(String, u64, bool)> = scopes
+            .into_iter()
+            .filter(|id| active_id.as_deref() != Some(id.as_str()))
+            .map(&scope_meta)
+            .collect();
+        let active = active_id.map(|id| {
+            let needs_sync = self.chats.get(&id).is_none_or(|c| !c.feed.synchronized);
+            let (id, seq, live) = scope_meta(id);
+            (id, seq, live, needs_sync)
+        });
+        let next = crate::replica::SyncPlan { active, background, bodies };
+        if next != self.sync_plan && let Some(network) = &self.network {
+            if let Err(error) = network.sync_plan(next.clone()) {
+                self.plan_dirty.set(true);
+                return Err(error);
             }
-            self.block_plan = next;
+            self.sync_plan = next;
         }
-        self.background_dirty.clear();
         Ok(())
     }
     /// Source persistence and control admission are one transition. A failed
@@ -1425,6 +1411,7 @@ impl Controller {
                 self.connection = "Connected".into();
                 self.transport_error = None;
                 self.health.connected_at(at);
+                self.plan_dirty.set(true);
                 for id in self.store.work_chats(&self.identity, true)? { self.ensure_chat(&id)?; }
                 self.request(ClientCommand::ListSessions)?;
                 self.warm_model_catalog();
@@ -1441,6 +1428,7 @@ impl Controller {
                 self.antigravity_usage.offline();
                 self.connection = detail;
                 self.health.disconnected(fatal);
+                self.plan_dirty.set(true);
                 self.requests.clear();
                 self.project_deletions.clear();
                 for (session, chat) in &mut self.chats {
@@ -1501,7 +1489,6 @@ impl Controller {
                                 p.status = Delivery::Sending;
                                 let request = p.request.clone();
                                 self.save_chat(&session)?;
-                                self.remember_local_body(&session);
                                 if let Err(error) = self
                                     .network
                                     .as_ref()
@@ -1609,7 +1596,7 @@ impl Controller {
     }
     pub fn message(&mut self, message: ServerMessage) -> Result<()> {
         match message {
-            ServerMessage::BlockConnection { .. } | ServerMessage::Data {..} => {},
+            ServerMessage::LiveUpdate { .. } | ServerMessage::SessionSynced { .. } => {},
             ServerMessage::Operation {operation_id,registered,response} => {
                 if let Some(saved)=self.account.pending_controls.get(&operation_id).cloned() {
                     if registered && !saved.accepted {
@@ -1824,6 +1811,7 @@ impl Controller {
                 }
                 if ok && !uncertain && let Some(id) = session_id.as_deref().filter(|id| self.is_draft(id)) {
                     self.account.draft_chat = None;
+                    self.plan_dirty.set(true);
                     self.store.put(&self.identity, "account", &self.account)?;
                     if self.epoch.is_some() {
                         self.open(id)?;

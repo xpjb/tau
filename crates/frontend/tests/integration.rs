@@ -1,13 +1,7 @@
 #[path = "activity.rs"]
 mod activity;
-#[path = "connection_probe.rs"]
-mod connection_probe;
 #[path = "model_catalog.rs"]
 mod model_catalog;
-#[path = "native_link.rs"]
-mod native_link;
-#[path = "network_pressure.rs"]
-mod network_pressure;
 #[path = "recovery.rs"]
 mod recovery;
 #[path = "remote_files.rs"]

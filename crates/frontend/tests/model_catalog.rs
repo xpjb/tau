@@ -61,8 +61,8 @@ async fn manual_quick_model_refreshes_catalog_and_keeps_reported_tokens_visible(
         "identity":"6py8QlDovDWOSnihdSWKaqiDJZn5SFHLDIjeYXpi2RE","fetchedAtMs":now-300000,
         "windows":{"gpt-6-astra":200000}
     }]}).to_string()).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let daemon = tokio::spawn(taud::run(taud::Config {bind:port, transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None,
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let daemon = tokio::spawn(taud::run(taud::Config {bind:port, bind_v6:None,
         settings_path:root.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false,
         cwd:root.into(), database_path:root.join("tau.sqlite3"), telemetry_path:root.join("crash.jsonl"),
         attachment_root:root.join("outbox"), upload_root:root.join("uploads")}));

@@ -42,7 +42,7 @@ pub(in crate::app) struct Transcript {
     pub models: QuickModels,
     pub placed: Vec<Placed>,
     reading: Reading,
-    pub history_attempt: Option<(String, String, tau_net::blocks::FeedPosition, u64)>,
+    pub history_attempt: Option<(String, String, u64, u64)>,
     pub autoscroll: Option<Autoscroll>,
     pub interests: BTreeSet<String>,
     pub window: BTreeSet<String>,

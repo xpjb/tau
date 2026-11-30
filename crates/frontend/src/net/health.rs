@@ -155,11 +155,11 @@ impl Health {
         use crate::tooltip::{Content, INK, MUTED, WARNING, status_tint};
         let mut content = Content::default();
         let (title, state) = match self.phase {
-            Phase::Offline => ("No WebSocket", "not configured"),
-            Phase::Connecting => ("No WebSocket", "acquiring"),
-            Phase::Connected => ("WebSocket", "connected"),
-            Phase::Disconnected => ("No WebSocket", "disconnected"),
-            Phase::Blocked => ("No WebSocket", "needs attention"),
+            Phase::Offline => ("No QUIC", "not configured"),
+            Phase::Connecting => ("No QUIC", "acquiring"),
+            Phase::Connected => ("QUIC", "connected"),
+            Phase::Disconnected => ("No QUIC", "disconnected"),
+            Phase::Blocked => ("No QUIC", "needs attention"),
         };
         let tint = status_tint(self.color(now));
         content.strong(title, INK).dim(" · ").strong(state, tint);

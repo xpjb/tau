@@ -22,17 +22,16 @@ async fn remote_files_stream_live_updates_search_parent_traversal_and_cancel_wit
     let path=cwd.join("src/main.rs");std::fs::write(&path,&original).unwrap();
     std::fs::write(cwd.join(".gitignore"),"ignored/\n").unwrap();std::fs::create_dir(cwd.join("ignored")).unwrap();std::fs::write(cwd.join("ignored/hidden.txt"),"explicit browsing allowed").unwrap();
     std::fs::write(root.path().join("outside.txt"),"outside cwd").unwrap();
-    let tcp=std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let udp=std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let settings_path=root.path().join("settings.json");
     let mut settings=tau_net::settings::Settings::default();settings.agent.load_agents_files=false;settings.daemon.generate_titles=false;settings.daemon.idle_timeout_seconds=0;
     // No shell is executed, but this loopback daemon validates native absolute paths.
     #[cfg(windows)] { settings.agent.shell_path=std::env::current_exe().unwrap(); }
     std::fs::write(&settings_path,serde_json::to_vec(&settings).unwrap()).unwrap();
-    let config=taud::Config {bind:tcp,transfer_bind:match udp {std::net::SocketAddr::V4(a)=>a,_=>unreachable!()},transfer_bind_v6:None,settings_path, codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:cwd.clone(),database_path:root.path().join("tau.sqlite3"),telemetry_path:root.path().join("crashes.jsonl"),attachment_root:root.path().join("outbox"),upload_root:root.path().join("uploads")};
+    let config=taud::Config {bind:udp,bind_v6:None,settings_path, codex_auth_source:None,antigravity_bin:None,antigravity_home:None,antigravity_host_tools:false,cwd:cwd.clone(),database_path:root.path().join("tau.sqlite3"),telemetry_path:root.path().join("crashes.jsonl"),attachment_root:root.path().join("outbox"),upload_root:root.path().join("uploads")};
     let mut daemon=tokio::spawn(taud::run(config));
     let client_root=tempfile::tempdir().unwrap();let store=Store::open(client_root.path().into()).unwrap();
-    store.put("","settings",&Settings {server_url:format!("http://{tcp}"),}).unwrap();
+    store.put("","settings",&Settings {server_url:format!("http://{udp}"),}).unwrap();
     let mut c=Controller::new(store,Arc::new(||{})).unwrap();
     tokio::select! {
         result=&mut daemon=>panic!("Fixture daemon stopped during startup: {result:?}"),

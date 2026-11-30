@@ -1,25 +1,35 @@
-//! Bounded Tailnet WebSocket control + one shared native data connection. Requests carry a
-//! connection epoch: commands queued for a dead socket can never run on its successor.
+//! Single-connection `quinn` QUIC network worker: Stream 0 control/live push,
+//! independent 1-RTT chat sync, blob reads, uploads, and remote code-viewer files.
 use crate::{
+    replica::{Cache, SyncPlan},
     store::{LocalFile, Settings},
 };
-use anyhow::{Context, Result, bail, ensure};
-use futures_util::{SinkExt, StreamExt};
+use anyhow::{Context, Result, bail};
+use health::{CONNECT_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MIN_CONNECT_INTERVAL};
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tau_net::*;
-use health::{CONNECT_TIMEOUT, MIN_CONNECT_INTERVAL, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT};
-use tokio::sync::mpsc;
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest},
+use tau_net::{
+    ClientRequest, PROTOCOL_VERSION, ServerMessage,
+    quic::{Client, Connection},
+    sync::{
+        BlobHeader, BlobRequest, BlobTarget, CHUNK_BYTES, ChatCursor, ControlClient, ControlServer,
+        DEFAULT_TAIL_LIMIT, MAX_HISTORY_PAGE, StreamKind, SyncReply, SyncRequest,
+    },
 };
+use tokio::sync::{mpsc, watch};
 
-/// Routes temporary connection failures to status/diagnostics, not popups.
+pub mod files;
+pub mod health;
+mod mailbox;
+mod transfers;
+
+pub use mailbox::EventReceiver;
+use mailbox::EventSender;
+
 #[derive(Debug)]
 pub struct ConnectionUnavailable;
 impl std::fmt::Display for ConnectionUnavailable {
@@ -29,28 +39,21 @@ impl std::fmt::Display for ConnectionUnavailable {
 }
 impl std::error::Error for ConnectionUnavailable {}
 
+#[derive(Debug)]
+pub enum ReplicaNotice {
+    Changed(String),
+    Failed { scope: String, error: anyhow::Error },
+}
+
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 pub enum Command {
-    Request {
-        epoch: u64,
-        request: ClientRequest,
-    },
-    Upload {
-        epoch: u64,
-        id: String,
-        session: String,
-        text: String,
-        files: Vec<LocalFile>,
-    },
-    Download {
-        key: String,
-        session: String,
-        entry: String,
-        target: PathBuf,
-        limit: u64,
-    },
+    Request { epoch: u64, request: ClientRequest },
+    Upload { epoch: u64, id: String, session: String, text: String, files: Vec<LocalFile> },
+    Download { key: String, session: String, entry: String, target: PathBuf, limit: u64 },
     CancelDownload(String),
 }
+
 pub enum Event {
     Connecting { attempt: u64, at: Instant },
     RetryScheduled { at: Instant },
@@ -58,49 +61,54 @@ pub enum Event {
     HeartbeatSent { epoch: u64, at: Instant },
     HeartbeatReply { epoch: u64, at: Instant, rtt: Duration },
     Message(u64, Box<ServerMessage>),
-    Metrics(tau_net::native::Stats),
+    Metrics(tau_net::quic::Stats),
     Disconnected(String),
     Fatal(String),
     NotSent(String, String),
     ContentFailed { detail: String, connection: bool },
-    Prepared {
-        epoch: u64,
-        id: String,
-        result: Result<String, String>,
-        retryable: bool,
-    },
-    Download {
-        key: String,
-        status: tau_net::TransferStatus,
-        path: PathBuf,
-    },
+    Prepared { epoch: u64, id: String, result: Result<String, String>, retryable: bool },
+    Download { key: String, status: tau_net::TransferStatus, path: PathBuf },
 }
-pub mod health;
-pub mod files;
-mod mailbox;
-mod sync;
-mod transfers;
-use mailbox::EventSender;
-pub use mailbox::EventReceiver;
-pub use sync::ReplicaNotice;
+
+enum SyncCmd {
+    Reset,
+    History { scope: String, before_order: u64 },
+    FetchBody { scope: String, event_id: String },
+    RefreshChat { scope: String, head_seq: u64 },
+}
+
 pub struct Network {
     tx: mpsc::Sender<Command>,
-    subscriptions: sync::Subscriptions,
+    plan_tx: watch::Sender<SyncPlan>,
+    sync_tx: mpsc::Sender<SyncCmd>,
+    files_tx: watch::Sender<Option<files::FileInterest>>,
+    index_tx: watch::Sender<Option<files::IndexInterest>>,
     pub events: EventReceiver,
     pub replicas: mpsc::Receiver<ReplicaNotice>,
-    pub file_index: tokio::sync::watch::Receiver<Option<Arc<crate::net::files::IndexUpdate>>>,
-    pub files: tokio::sync::watch::Receiver<Option<Arc<crate::net::files::FileUpdate>>>,
+    pub file_index: watch::Receiver<Option<Arc<files::IndexUpdate>>>,
+    pub files: watch::Receiver<Option<Arc<files::FileUpdate>>>,
 }
+
 impl Network {
-    pub fn start(settings: Settings, wake: Wake) -> Self { Self::start_inner(settings,wake,None,None) }
-    pub fn start_cached(settings: Settings, wake: Wake, cache: crate::replica::Cache, crash_root: PathBuf) -> Self { Self::start_inner(settings,wake,Some(cache),Some(crash_root)) }
-    fn start_inner(settings: Settings, wake: Wake, cache: Option<crate::replica::Cache>, crash_root:Option<PathBuf>) -> Self {
-        let (block_notices,replicas) = mpsc::channel(32);
-        let (file_updates,files) = tokio::sync::watch::channel(None);
-        let (index_updates,file_index) = tokio::sync::watch::channel(None);
+    pub fn start(settings: Settings, wake: Wake) -> Self {
+        Self::start_inner(settings, wake, None, None)
+    }
+
+    pub fn start_cached(settings: Settings, wake: Wake, cache: Cache, crash_root: PathBuf) -> Self {
+        Self::start_inner(settings, wake, Some(cache), Some(crash_root))
+    }
+
+    fn start_inner(settings: Settings, wake: Wake, cache: Option<Cache>, crash_root: Option<PathBuf>) -> Self {
+        let (replica_tx, replicas) = mpsc::channel(64);
+        let (file_updates, files) = watch::channel(None);
+        let (index_updates, file_index) = watch::channel(None);
         let (tx, rx) = mpsc::channel(64);
+        let (plan_tx, plan_rx) = watch::channel(SyncPlan::default());
+        let (sync_tx, sync_rx) = mpsc::channel(32);
+        let (files_tx, files_rx) = watch::channel(None);
+        let (index_tx, index_rx) = watch::channel(None);
         let (sink, incoming) = mailbox::channel(wake);
-        let (subscriptions, interests) = sync::subscriptions();
+
         std::thread::Builder::new()
             .name("tau-network".into())
             .spawn(move || {
@@ -109,411 +117,639 @@ impl Network {
                     .enable_all()
                     .build()
                 {
-                    Ok(rt) => rt.block_on(run(settings, rx, sink, cache, block_notices, file_updates, index_updates, interests, crash_root)),
+                    Ok(rt) => rt.block_on(run(
+                        settings, rx, sink, cache, replica_tx, file_updates, index_updates,
+                        plan_rx, sync_rx, files_rx, index_rx, crash_root,
+                    )),
                     Err(_) => {
                         sink.send(Event::Fatal("Cannot start network runtime".into()));
                     }
                 }
             })
             .expect("start network thread");
-        Self {
-            tx, subscriptions,
-            events: incoming,
-            replicas, files, file_index,
-        }
+
+        Self { tx, plan_tx, sync_tx, files_tx, index_tx, events: incoming, replicas, files, file_index }
     }
+
     pub fn send(&self, command: Command) -> Result<()> {
-        self.tx
-            .try_send(command)
-            .map_err(|_| ConnectionUnavailable.into())
+        self.tx.try_send(command).map_err(|_| ConnectionUnavailable.into())
     }
-    pub fn plan(&self, plan: Vec<crate::replica::Plan>) -> Result<()> {
-        self.subscriptions.plans.send(plan).map_err(|_| ConnectionUnavailable.into())
+
+    pub fn sync_plan(&self, plan: SyncPlan) -> Result<()> {
+        self.plan_tx.send(plan).map_err(|_| ConnectionUnavailable.into())
     }
+
     pub fn view_files(&self, interest: Option<files::FileInterest>) -> Result<()> {
-        self.subscriptions.files.send(interest).map_err(|_| ConnectionUnavailable.into())
+        self.files_tx.send(interest).map_err(|_| ConnectionUnavailable.into())
     }
+
     pub fn index_files(&self, interest: Option<files::IndexInterest>) -> Result<()> {
-        self.subscriptions.index.send(interest).map_err(|_| ConnectionUnavailable.into())
+        self.index_tx.send(interest).map_err(|_| ConnectionUnavailable.into())
     }
+
     pub fn reset_replica(&self) -> Result<()> {
-        self.subscriptions.requests.try_send(sync::Request::Reset).map_err(|_| ConnectionUnavailable.into())
+        self.sync_tx.try_send(SyncCmd::Reset).map_err(|_| ConnectionUnavailable.into())
     }
-    pub fn history(&self, scope: String, before: blocks::FeedPosition) -> Result<()> {
-        self.subscriptions.requests.try_send(sync::Request::History {scope,before})
+
+    pub fn history(&self, scope: String, before_order: u64) -> Result<()> {
+        self.sync_tx
+            .try_send(SyncCmd::History { scope, before_order })
             .map_err(|_| anyhow::anyhow!("History queue is unavailable or busy; try again"))
     }
 
+    pub fn fetch_body(&self, scope: String, event_id: String) -> Result<()> {
+        self.sync_tx
+            .try_send(SyncCmd::FetchBody { scope, event_id })
+            .map_err(|_| ConnectionUnavailable.into())
+    }
 }
 
-pub fn endpoint(settings: &Settings, parts: &[&str]) -> Result<url::Url> {
-    let mut url = settings.url()?;
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid server URL"))?
-        .pop_if_empty()
-        .extend(parts.iter().copied());
-    Ok(url)
+#[cfg(test)]
+pub(crate) mod test_mailbox {
+    use super::*;
+    pub(crate) struct Mailbox {
+        events: EventSender,
+        _commands: mpsc::Receiver<Command>,
+        _plan: watch::Receiver<SyncPlan>,
+        _sync: mpsc::Receiver<SyncCmd>,
+        _replicas: mpsc::Sender<ReplicaNotice>,
+        _files: watch::Sender<Option<Arc<files::FileUpdate>>>,
+        _index: watch::Sender<Option<Arc<files::IndexUpdate>>>,
+        _files_rx: watch::Receiver<Option<files::FileInterest>>,
+        _index_rx: watch::Receiver<Option<files::IndexInterest>>,
+    }
+    impl Mailbox {
+        pub fn new(wake: Wake) -> (Network, Self) {
+            let (events, incoming) = mailbox::channel(wake);
+            let (tx, _commands) = mpsc::channel(64);
+            let (plan_tx, _plan) = watch::channel(SyncPlan::default());
+            let (sync_tx, _sync) = mpsc::channel(32);
+            let (_replicas, replicas) = mpsc::channel(32);
+            let (_files, files) = watch::channel(None);
+            let (_index, file_index) = watch::channel(None);
+            let (files_tx, _files_rx) = watch::channel(None);
+            let (index_tx, _index_rx) = watch::channel(None);
+            (
+                Network { tx, plan_tx, sync_tx, files_tx, index_tx, events: incoming, replicas, files, file_index },
+                Self { events, _commands, _plan, _sync, _replicas, _files, _index, _files_rx, _index_rx },
+            )
+        }
+        pub fn send(&self, event: Event) -> bool { self.events.send(event) }
+    }
 }
+
 #[derive(Debug)]
 struct HeartbeatTimeout;
 impl std::fmt::Display for HeartbeatTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WebSocket ping timed out")
+        f.write_str("QUIC ping timed out")
     }
 }
 impl std::error::Error for HeartbeatTimeout {}
 
-async fn run(settings: Settings, mut commands: mpsc::Receiver<Command>, events: EventSender, cache: Option<crate::replica::Cache>, block_notices:mpsc::Sender<ReplicaNotice>, file_updates:tokio::sync::watch::Sender<Option<Arc<crate::net::files::FileUpdate>>>, index_updates:tokio::sync::watch::Sender<Option<Arc<crate::net::files::IndexUpdate>>>, interests: sync::Interests, crash_root:Option<PathBuf>) {
-    let content_service = if let Some(cache)=cache {
-        match sync::Content::start(cache,events.clone(),block_notices.clone(),file_updates,index_updates,interests).await {
-            Ok(service)=>Some(service),
-            Err(error)=>{let _=block_notices.send(ReplicaNotice::Failed {scope:String::new(),error}).await;(events.wake)();None}
-        }
-    } else {None};
-    let setup = (|| -> Result<_> {
-        let mut url = endpoint(&settings, &["v1", "ws"])?;
-        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(scheme)
-            .map_err(|_| anyhow::anyhow!("Invalid WebSocket URL"))?;
-        Ok(url.as_str().into_client_request()?)
-    })();
-    let request = match setup {
-        Ok(setup) => setup,
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    settings: Settings,
+    mut commands: mpsc::Receiver<Command>,
+    events: EventSender,
+    cache: Option<Cache>,
+    replica_tx: mpsc::Sender<ReplicaNotice>,
+    file_updates: watch::Sender<Option<Arc<files::FileUpdate>>>,
+    index_updates: watch::Sender<Option<Arc<files::IndexUpdate>>>,
+    plan_rx: watch::Receiver<SyncPlan>,
+    sync_rx: mpsc::Receiver<SyncCmd>,
+    files_rx: watch::Receiver<Option<files::FileInterest>>,
+    index_rx: watch::Receiver<Option<files::IndexInterest>>,
+    crash_root: Option<PathBuf>,
+) {
+    let (host, port) = match settings.host_port() {
+        Ok(hp) => hp,
         Err(_) => {
-            events
-                .send(Event::Fatal("Invalid connection settings".into()));
+            events.send(Event::Fatal("Invalid connection settings".into()));
             return;
         }
     };
+    let client = match Client::bind() {
+        Ok(c) => c,
+        Err(err) => {
+            events.send(Event::Fatal(format!("Cannot bind QUIC client: {err}")));
+            return;
+        }
+    };
+
+    let (ready_tx, ready_rx) = watch::channel::<Option<files::ActivePeer>>(None);
+    let (push_sync_tx, mut push_sync_rx) = mpsc::channel::<SyncCmd>(32);
+
+    let mut bg = tokio::task::JoinSet::new();
+    bg.spawn(files::watch_files(ready_rx.clone(), file_updates, events.wake.clone(), files_rx));
+    bg.spawn(files::watch_index(ready_rx.clone(), index_updates, events.wake.clone(), index_rx));
+    if let Some(cache) = cache.clone() {
+        bg.spawn(run_sync_worker(cache, ready_rx.clone(), plan_rx, sync_rx, push_sync_rx, replica_tx.clone(), events.wake.clone()));
+    } else {
+        // Keep push_sync_rx drained when running without cache.
+        bg.spawn(async move { while push_sync_rx.recv().await.is_some() {} });
+    }
+
     let mut epoch = 0u64;
-    let mut attempt = 0;
+    let mut attempt = 0u64;
     let mut jobs = tokio::task::JoinSet::new();
-    let mut crash_upload = None;
-    let (prepared_tx,mut prepared_rx) = mpsc::channel::<(u64,Result<ClientRequest,(String,String)>)>(8);
-    let (resolved_tx,mut resolved_rx)=mpsc::channel::<(u64,String,u64,Result<ServerMessage>,tokio::sync::OwnedSemaphorePermit,usize)>(8);
-    let descriptor_budget=Arc::new(tokio::sync::Semaphore::new(128*1024*1024));
-    let mut generations=HashMap::<String,u64>::new();let mut generation=0u64;
-    let mut downloads = HashMap::<String, tokio::sync::watch::Sender<bool>>::new();
+    let mut downloads = HashMap::<String, watch::Sender<bool>>::new();
+    let mut crash_sent = false;
+
     loop {
         attempt += 1;
         let attempt_at = Instant::now();
         if !events.send(Event::Connecting { attempt, at: attempt_at }) { break; }
-        // One acquisition deadline includes DNS/TCP/TLS/upgrade AND Tau hello.
-        // No hidden second timeout after the WebSocket upgrade.
-        let connection = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let (mut socket, _) = connect_async_with_config(request.clone(),Some(tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                .max_message_size(Some(MAX_CONTROL_BYTES)).max_frame_size(Some(MAX_CONTROL_BYTES))),false).await.context("Cannot reach Tau")?;
-            let hello = socket.next().await.context("No hello")??;
-            let Message::Text(hello) = hello else { bail!("Expected Tau hello"); };
-            ensure!(hello.len() <= MAX_CONTROL_BYTES,"Tau hello exceeds the control limit");
-            let ServerMessage::Hello { protocol_version, lineage, .. } = serde_json::from_str(&hello)? else { bail!("Expected Tau hello"); };
-            Ok::<_,anyhow::Error>((socket,protocol_version,lineage))
+
+        let connect_fut = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let conn = client.connect_host(&host, port).await.context("Cannot reach Tau")?;
+            let ctrl = conn.open(StreamKind::Control).await.context("Open QUIC control stream")?;
+            let (send, mut recv) = ctrl.split();
+            let first = recv.recv_json::<ControlServer>().await?.context("No hello from daemon")?;
+            let ControlServer::Message(msg) = first else { bail!("Expected Tau hello"); };
+            let ServerMessage::Hello { protocol_version, lineage, .. } = *msg else { bail!("Expected Tau hello"); };
+            Ok::<_, anyhow::Error>((conn, send, recv, protocol_version, lineage))
         });
-        tokio::pin!(connection);
-        let socket = loop {
+        tokio::pin!(connect_fut);
+
+        let connected = loop {
             tokio::select! {
-                result = &mut connection => break result,
-                command = commands.recv() => match command {
-                    None => return,
+                res = &mut connect_fut => break res,
+                cmd = commands.recv() => match cmd {
+                    None => { client.shutdown().await; return; }
                     Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
-                    Some(Command::Download { key,session,entry,target,limit }) => {
-                        start_download(&mut jobs,&mut downloads,content_service.as_ref(),key,session,entry,target,limit,&events);
+                    Some(Command::Download { key, session, entry, target, limit }) => {
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        downloads.insert(key.clone(), cancel_tx);
+                        jobs.spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
                     }
-                    Some(command) => { reject_offline(command, &events); }
+                    Some(cmd) => reject_offline(cmd, &events),
                 },
                 _ = jobs.join_next(), if !jobs.is_empty() => {},
             }
         };
+
         let outcome: Result<()> = async {
-            let (socket, protocol_version, lineage) = socket.context("Connection timed out")??;
+            let (conn, mut send, mut recv, protocol_version, lineage) = connected.context("Connection timed out")??;
             if protocol_version != PROTOCOL_VERSION {
                 events.send(Event::Fatal(format!("Protocol {protocol_version} requires a matching client (this client uses {PROTOCOL_VERSION})")));
                 commands.close();
+                conn.close("protocol-mismatch");
                 return Ok(());
             }
-            let (mut writer,mut reader)=socket.split();
-            let (outgoing,mut writes)=mpsc::channel::<Message>(32);
-            let (health,mut probes)=mpsc::channel::<Message>(8);
-            // Owned by this connection epoch; dropping the scope aborts a stalled
-            // writer. No control reader/heartbeat waits for outbound socket IO.
-            let mut writer_task=tokio::task::JoinSet::new();
-            writer_task.spawn(async move {loop {
-                let message=tokio::select! {biased;message=probes.recv()=>message,message=writes.recv()=>message};
-                let Some(message)=message else {return Ok::<_,anyhow::Error>(());};
-                tokio::time::timeout(Duration::from_secs(5),writer.send(message)).await??;
-            }});
-            if let Some(service) = &content_service {
-                let node_id=service.node_id();
-                let request = ClientRequest { id:"block-connection".into(),command:ClientCommand::ConnectBlocks { node_id } };
-                outgoing.try_send(Message::Text(serde_json::to_string(&request)?.into())).context("Control writer is full")?;
+            let lineage = lineage.context("Missing source lineage")?;
+            if let Some(cache) = &cache {
+                cache.configure(&lineage)?;
             }
+            let (out_tx, mut out_rx) = mpsc::channel::<ControlClient>(64);
+            let (pri_tx, mut pri_rx) = mpsc::channel::<ControlClient>(16);
+            let mut writer_task = tokio::task::JoinSet::new();
+            writer_task.spawn(async move {
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        f = pri_rx.recv() => f,
+                        f = out_rx.recv() => f,
+                    };
+                    let Some(frame) = frame else { return Ok::<_, anyhow::Error>(()); };
+                    tokio::time::timeout(Duration::from_secs(5), send.send_json(&frame)).await??;
+                }
+            });
+
             epoch += 1;
-            generations.clear();
-            let connected_at=Instant::now();
-            if !events.send(Event::Ready {epoch,lineage:lineage.context("Missing source lineage")?,at:connected_at}) {return Ok(());}
-            if crash_upload.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
-                && let Some(root)=crash_root.clone()
-            {
-                let settings=settings.clone();
-                crash_upload=Some(tokio::spawn(async move { let _=crate::crash::upload_pending(&root,&settings).await; }));
+            let connected_at = Instant::now();
+            ready_tx.send_replace(Some(files::ActivePeer { conn: conn.clone(), lineage: lineage.clone() }));
+            if !events.send(Event::Ready { epoch, lineage, at: connected_at }) { return Ok(()); }
+
+            if !crash_sent && let Some(root) = &crash_root {
+                crash_sent = true;
+                if let Some((report, original)) = crate::crash::read_pending(root).await {
+                    let _ = out_tx.try_send(ControlClient::CrashReport(Box::new(report)));
+                    let root = root.clone();
+                    jobs.spawn(async move {
+                        let _ = crate::crash::clear_pending_if_matching(&root, &original).await;
+                    });
+                }
             }
+
             let mut next_ping = connected_at + HEARTBEAT_INTERVAL;
-            let mut waiting: Option<(Vec<u8>, Instant)> = None;
-            let mut metrics=tokio::time::interval_at(tokio::time::Instant::now()+Duration::from_secs(5),Duration::from_secs(5));
-            let mut renew_blocks=Instant::now()+Duration::from_secs(1800);
+            let mut ping_seq = 0u64;
+            let mut waiting: Option<(u64, Instant)> = None;
+            let mut metrics = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(5), Duration::from_secs(5));
+
             loop {
-                let deadline = waiting.as_ref().map(|(_, at)|
-                    tokio::time::Instant::from_std(*at + HEARTBEAT_TIMEOUT));
+                let deadline = waiting.map(|(_, at)| tokio::time::Instant::from_std(at + HEARTBEAT_TIMEOUT));
                 tokio::select! {
-                    result=writer_task.join_next()=>{result.context("Control writer stopped")???;bail!("Control writer stopped");}
+                    res = writer_task.join_next() => { res.context("Control writer stopped")???; bail!("Control writer stopped"); }
                     _ = async {
-                        if let Some(deadline) = deadline { tokio::time::sleep_until(deadline).await; }
+                        if let Some(d) = deadline { tokio::time::sleep_until(d).await; }
                         else { std::future::pending::<()>().await; }
                     } => return Err(HeartbeatTimeout.into()),
-                    _=metrics.tick()=>{if let Some(service)=&content_service && !events.send(Event::Metrics(service.stats())) {return Ok(());}}
-                    Some((requested,key,serial,result,_budget,bytes)) = resolved_rx.recv() => {
-                        if requested==epoch && generations.get(&key)==Some(&serial) {
-                            match result {
-                                Ok(message)=>{if !events.send_sized(Event::Message(epoch,Box::new(message)),bytes) {return Ok(());}}
-                                Err(error)=>{
-                                    let connection=tau_net::native::is_connection_error(&error);
-                                    events.send(Event::ContentFailed {detail:format!("{error:#}"),connection});
-                                }
-                            }
-                            if key.starts_with("receipt:") {generations.remove(&key);}
+                    _ = metrics.tick() => {
+                        if !events.send(Event::Metrics(conn.stats())) { return Ok(()); }
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping)), if waiting.is_none() => {
+                        ping_seq += 1;
+                        let now = Instant::now();
+                        if pri_tx.try_send(ControlClient::Ping { seq: ping_seq }).is_ok() {
+                            waiting = Some((ping_seq, now));
+                            next_ping = now + HEARTBEAT_INTERVAL;
+                            if !events.send(Event::HeartbeatSent { epoch, at: now }) { return Ok(()); }
                         }
                     }
-                    Some((requested,result)) = prepared_rx.recv() => {
-                        match result {
-                            Ok(request) if requested == epoch => {
-                                let encoded=serde_json::to_string(&request)?;
-                                ensure!(encoded.len()<=MAX_CONTROL_BYTES,"Input reference exceeds the control limit");
-                                if outgoing.try_send(Message::Text(encoded.into())).is_err() {events.send(Event::NotSent(request.id,"Control writer is full; intent was not sent".into()));}
-                            }
-                            Ok(request) => {events.send(Event::NotSent(request.id,"Connection changed before input submission; command was not sent".into()));}
-                            Err((id,error)) => {events.send(Event::NotSent(id,error));}
-                        }
-                    }
-                    command = commands.recv() => match command {
-                        None => return Ok(()),
-                        Some(Command::Request { epoch: requested, request }) => {
-                            if requested != epoch { events.send(Event::NotSent(request.id, "Connection changed; not sent".into())); continue; }
-                            let encoded = serde_json::to_string(&request)?;
-                            if encoded.len() > MAX_CONTROL_BYTES {
-                                let Some(service) = content_service.as_ref().filter(|_| jobs.len() < 8) else {
-                                    events.send(Event::NotSent(request.id,"Content service is unavailable or busy".into()));continue;
-                                };
-                                let data = service.transfers(); let tx = prepared_tx.clone();
-                                jobs.spawn(async move {
-                                    let id = request.id.clone();
-                                    let result = data.input(request).await.map_err(|e|(id,format!("Input upload failed; command was not sent: {e}")));
-                                    let _ = tx.send((requested,result)).await;
-                                });
+                    cmd = commands.recv() => match cmd {
+                        None => { conn.close("client-stop"); return Ok(()); }
+                        Some(Command::Request { epoch: req_epoch, request }) => {
+                            if req_epoch != epoch {
+                                events.send(Event::NotSent(request.id, "Connection changed; not sent".into()));
                                 continue;
                             }
-                            if outgoing.try_send(Message::Text(encoded.into())).is_err() {events.send(Event::NotSent(request.id,"Control writer is full; intent was not sent".into()));}
+                            if out_tx.try_send(ControlClient::Request(request.clone())).is_err() {
+                                events.send(Event::NotSent(request.id, "Control writer is full; intent was not sent".into()));
+                            }
                         }
-                        Some(Command::Upload { epoch: requested, id, session, text, files }) => {
-                            if requested != epoch { events.send(Event::NotSent(id, "Connection changed before upload".into())); continue; }
-                            if jobs.len() >= 4 { events.send(Event::NotSent(id, "Too many transfers; try again".into())); continue; }
-                            let Some(service) = &content_service else {events.send(Event::NotSent(id,"Content service unavailable".into()));continue;};
-                            let data=service.transfers();let events=events.clone();
+                        Some(Command::Upload { epoch: req_epoch, id, session, text, files }) => {
+                            if req_epoch != epoch {
+                                events.send(Event::NotSent(id, "Connection changed before upload".into()));
+                                continue;
+                            }
+                            let ready = ready_rx.clone();
+                            let events = events.clone();
                             jobs.spawn(async move {
-                                let result = data.upload(session, text, files).await;
-                                let retryable = result.as_ref().err().is_none_or(|e| !e.is::<transfers::InvalidAttachment>());
-                                let result = result.map_err(|e| format!("Attachment upload failed; prompt was not sent: {e:#}"));
-                                events.send(Event::Prepared { epoch: requested, id, result, retryable });
+                                let res = transfers::run_upload(ready, session, text, files).await;
+                                let (result, retryable) = match res {
+                                    Ok(text) => (Ok(text), false),
+                                    Err(err) => {
+                                        let retryable = !err.chain().any(|c| c.is::<transfers::InvalidAttachment>());
+                                        (Err(err.to_string()), retryable)
+                                    }
+                                };
+                                events.send(Event::Prepared { epoch: req_epoch, id, result, retryable });
                             });
                         }
-                    Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
                         Some(Command::Download { key, session, entry, target, limit }) => {
-                            start_download(&mut jobs,&mut downloads,content_service.as_ref(),key,session,entry,target,limit,&events);
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            downloads.insert(key.clone(), cancel_tx);
+                            jobs.spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
+                        }
+                        Some(Command::CancelDownload(key)) => {
+                            if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); }
                         }
                     },
-                    frame = reader.next() => {
-                        match frame.context("Connection closed")?? {
-                            Message::Text(text) => {
-                                ensure!(text.len() <= MAX_CONTROL_BYTES, "Tau control frame is too large");
-                                let message: ServerMessage = serde_json::from_str(&text).context("Invalid Tau message")?;
-                                if let ServerMessage::BlockConnection { offer } = message {
-                                    if let Some(service) = &content_service {
-                                        let host = settings.url()?.host_str().context("Missing host")?.to_owned();
-                                        service.configure(offer,host);
-                                    }
-                                    continue;
-                                }
-                                generation+=1;
-                                if let Some(key)=message.replication_key() {generations.insert(key,generation);}
-                                if let ServerMessage::Data {content,key,session_id,reports,operation_id,route} = message {
-                                    if let Some(operation_id)=operation_id {
-                                        if !events.send(Event::Message(epoch,Box::new(ServerMessage::Operation {operation_id,registered:true,response:None}))) {return Ok(());}
-                                    }
-                                    if let Some(session_id) = session_id && !reports.is_empty() {
-                                        if !events.send(Event::Message(epoch,Box::new(ServerMessage::Receipts {session_id,reports}))) {return Ok(());}
-                                    }
-                                    let service=content_service.as_ref().context("Native descriptor without content service")?;
-                                    // Descriptor fetches run away from the WebSocket reader/heartbeat.
-                                    ensure!(jobs.len() < 64,"Too many unresolved descriptors");
-                                    let data=service.transfers();let tx=resolved_tx.clone();let serial=generation;let budget=descriptor_budget.clone();
-                                    jobs.spawn(async move {
-                                        let Ok(permit)=budget.acquire_many_owned(content.length.min(tau_net::blocks::MAX_BLOCK_BYTES).max(1) as u32).await else {return;};
-                                        let length=content.length as usize;
-                                        let result=data.descriptor(content).await.and_then(|mut message| {
-                                            if let Some(route)=route {match &mut message {ServerMessage::SessionPage {catalog_id,..}|ServerMessage::ProjectPage {catalog_id,..}=>*catalog_id=route,_=>bail!("Unexpected descriptor route")}}
-                                            Ok(message)
-                                        });let _=tx.send((epoch,key,serial,result,permit,length)).await;
-                                    });
-                                    continue;
-                                }
-                                if !events.send(Event::Message(epoch, Box::new(message))) { return Ok(()); }
-                            }
-                            Message::Ping(payload) => {health.try_send(Message::Pong(payload)).context("Control health writer is full")?;}
-                            Message::Pong(payload) => {
-                                if waiting.as_ref().is_some_and(|(bytes, _)| bytes.as_slice() == payload.as_ref()) {
-                                    let (_, sent) = waiting.take().unwrap();
-                                    let at = Instant::now();
-                                    if !events.send(Event::HeartbeatReply { epoch, at, rtt: at.duration_since(sent) }) { return Ok(()); }
+                    frame = recv.recv_json::<ControlServer>() => match frame? {
+                        None => bail!("Connection closed by daemon"),
+                        Some(ControlServer::Pong { seq }) => {
+                            if let Some((expected, sent_at)) = waiting && expected == seq {
+                                waiting = None;
+                                let now = Instant::now();
+                                if !events.send(Event::HeartbeatReply { epoch, at: now, rtt: now.saturating_duration_since(sent_at) }) {
+                                    return Ok(());
                                 }
                             }
-                            Message::Close(_) => bail!("Connection closed"),
-                            _ => {},
                         }
-                    },
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping)), if waiting.is_none() => {
-                        let payload = uuid::Uuid::new_v4().as_bytes().to_vec();
-                        health.try_send(Message::Ping(payload.clone().into())).context("Control health writer is full")?;
-                        let sent = Instant::now();
-                        next_ping = sent + HEARTBEAT_INTERVAL;
-                        waiting = Some((payload, sent));
-                        if !events.send(Event::HeartbeatSent { epoch, at: sent }) { return Ok(()); }
-                        if sent>=renew_blocks {
-                            if let Some(service)=&content_service {
-                                let node_id=service.node_id();
-                                let request=ClientRequest {id:"block-connection".into(),command:ClientCommand::ConnectBlocks {node_id}};
-                                outgoing.try_send(Message::Text(serde_json::to_string(&request)?.into())).context("Control writer is full")?;
+                        Some(ControlServer::CrashAck { .. }) => {}
+                        Some(ControlServer::Message(msg)) => match *msg {
+                            ServerMessage::LiveUpdate { session_id, events: live_events, removed } => {
+                                if let Some(cache) = &cache {
+                                    cache.apply_live(&session_id, live_events, removed);
+                                    let _ = replica_tx.try_send(ReplicaNotice::Changed(session_id));
+                                    (events.wake)();
+                                }
                             }
-                            renew_blocks=sent+Duration::from_secs(1800);
+                            ServerMessage::SessionSynced { session_id, head_seq } => {
+                                let _ = push_sync_tx.try_send(SyncCmd::RefreshChat { scope: session_id, head_seq });
+                            }
+                            other => {
+                                if !events.send(Event::Message(epoch, Box::new(other))) { return Ok(()); }
+                            }
                         }
                     },
                     _ = jobs.join_next(), if !jobs.is_empty() => {},
                 }
             }
         }.await;
-        if outcome.is_ok() {
-            break;
-        }
-        // Classify without printing headers, request bodies, or credential-bearing URLs.
-        let error = outcome.unwrap_err();
-        let detail = if error.is::<HeartbeatTimeout>() {
-            "Ping timed out"
-        } else if let Some(error) = error.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
-            use tokio_tungstenite::tungstenite::Error;
-            match error {
-                Error::Http(response) => match response.status().as_u16() {
-                    401 | 403 => "Access denied. Check Tailnet permissions and the daemon URL.",
-                    404 => "Tau's WebSocket endpoint was not found. Check the daemon URL.",
-                    _ => {
-                        "The server refused the connection. Check the daemon URL and server status."
+
+        ready_tx.send_replace(None);
+        match outcome {
+            Ok(()) => break,
+            Err(err) => {
+                let reason = format!("{err:#}");
+                if !events.send(Event::Disconnected(reason)) { break; }
+                let delay = (attempt_at + MIN_CONNECT_INTERVAL).saturating_duration_since(Instant::now());
+                let retry_at = Instant::now() + delay;
+                if !events.send(Event::RetryScheduled { at: retry_at }) { break; }
+                if !delay.is_zero() {
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            cmd = commands.recv() => match cmd {
+                                None => { client.shutdown().await; return; }
+                                Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
+                                Some(cmd) => reject_offline(cmd, &events),
+                            },
+                        }
                     }
-                },
-                Error::Tls(_) => {
-                    "TLS connection failed. Check the server certificate and HTTPS URL."
                 }
-                Error::Io(_) => {
-                    "Cannot reach the daemon. Check the URL, port, and Tailscale connection."
-                }
-                _ => {
-                    "Connection to the daemon was lost or it returned an invalid response."
-                }
-            }
-        } else if error
-            .downcast_ref::<tokio::time::error::Elapsed>()
-            .is_some()
-        {
-            "Connection timed out. Check the daemon URL and Tailscale connection."
-        } else {
-            "The server did not return a valid Tau response. Check the URL and server version."
-        };
-        if !events.send(Event::Disconnected(detail.into())) {
-            break;
-        }
-        let retry_at = next_attempt(attempt_at, Instant::now());
-        if retry_at <= Instant::now() { continue; }
-        if !events.send(Event::RetryScheduled { at: retry_at }) { break; }
-        let wait = tokio::time::sleep_until(tokio::time::Instant::from_std(retry_at));
-        tokio::pin!(wait);
-        loop {
-            tokio::select! {
-                _ = &mut wait => break,
-                command = commands.recv() => match command {
-                    None => return,
-                    Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
-                    Some(Command::Download { key,session,entry,target,limit }) => {
-                        start_download(&mut jobs,&mut downloads,content_service.as_ref(),key,session,entry,target,limit,&events);
-                    }
-                    Some(command) => { reject_offline(command, &events); }
-                },
-                _ = jobs.join_next(), if !jobs.is_empty() => {},
             }
         }
     }
-    for cancel in downloads.values() { cancel.send_replace(true); }
+    bg.abort_all();
+    jobs.abort_all();
+    client.shutdown().await;
 }
-fn start_download(jobs:&mut tokio::task::JoinSet<()>, downloads:&mut HashMap<String,tokio::sync::watch::Sender<bool>>, service:Option<&sync::Content>, key:String, session:String, entry:String, target:PathBuf, limit:u64, events:&EventSender) {
-    downloads.retain(|_,cancel|cancel.receiver_count()>0);
-    if downloads.contains_key(&key) {return;}
-    let Some(service)=service.filter(|_|downloads.len()<2) else {
-        events.send(Event::Download {key,path:target,status:tau_net::TransferStatus {transferred:0,total:0,network_bytes:0,done:true,
-            failure:Some("Content service unavailable or two downloads are already active".into())}});
-        return;
-    };
-    let (cancel,cancellation)=tokio::sync::watch::channel(false); downloads.insert(key.clone(),cancel);
-    let context=service.transfers();
-    jobs.spawn(context.run(key,session,format!("file:{entry}"),target,limit,cancellation));
-}
+
 fn reject_offline(command: Command, events: &EventSender) {
     match command {
-        Command::Request { request, .. } => {
-            events
-                .send(Event::NotSent(
-                    request.id,
-                    "Not connected; request was not sent".into(),
-                ));
-        }
-        Command::Upload { id, .. } => {
-            events
-                .send(Event::NotSent(
-                    id,
-                    "Not connected; prompt was not sent".into(),
-                ));
-        }
+        Command::Request { request, .. } => { events.send(Event::NotSent(request.id, "Offline; not sent".into())); }
+        Command::Upload { id, .. } => { events.send(Event::NotSent(id, "Offline; upload not started".into())); }
         Command::Download { key, target, .. } => {
-            events
-                .send(Event::Download {
-                    key,
-                    path: target,
-                    status: tau_net::TransferStatus {
-                        transferred: 0,
-                        total: 0,
-                        network_bytes: 0,
-                        done: true,
-                        failure: Some("Connect to download this file".into()),
-                    },
-                });
+            events.send(Event::Download {
+                key,
+                path: target,
+                status: tau_net::TransferStatus { transferred: 0, total: 0, network_bytes: 0, done: true, failure: Some("Offline".into()) },
+            });
         }
         Command::CancelDownload(_) => {}
     }
 }
 
-/// Limit immediate-refusal loops, not recovery after a slow failure. In
-/// particular a five-second acquisition timeout incurs no additional delay.
-fn next_attempt(started: Instant, failed: Instant) -> Instant {
-    (started + MIN_CONNECT_INTERVAL).max(failed)
-}
-#[cfg(test)]
-#[path = "../../tests/unit/net.rs"]
-mod acquisition_tests;
+async fn run_sync_worker(
+    cache: Cache,
+    mut ready: watch::Receiver<Option<files::ActivePeer>>,
+    mut plan_rx: watch::Receiver<SyncPlan>,
+    mut sync_rx: mpsc::Receiver<SyncCmd>,
+    mut push_rx: mpsc::Receiver<SyncCmd>,
+    notices: mpsc::Sender<ReplicaNotice>,
+    wake: Wake,
+) {
+    enum TaskDone {
+        Chats(Vec<String>),
+        Body(String, String),
+        None,
+    }
+    let mut plan = SyncPlan::default();
+    let mut active_tasks = tokio::task::JoinSet::<TaskDone>::new();
+    let mut in_flight = std::collections::HashSet::<String>::new();
+    let mut bodies_in_flight = std::collections::HashSet::<(String, String)>::new();
+    let mut resync_needed = std::collections::HashSet::<String>::new();
+    let mut synced_live = std::collections::HashSet::<String>::new();
+    let mut latest_seq = HashMap::<String, u64>::new();
 
-#[cfg(test)]
-#[path = "../../tests/support/network_mailbox.rs"]
-pub(crate) mod test_mailbox;
+    let spawn_chat_sync = |tasks: &mut tokio::task::JoinSet<TaskDone>,
+                           in_flight: &mut std::collections::HashSet<String>,
+                           resync_needed: &mut std::collections::HashSet<String>,
+                           conn: Connection,
+                           cache: Cache,
+                           scope: String,
+                           notices: mpsc::Sender<ReplicaNotice>,
+                           wake: Wake| {
+        if !in_flight.insert(scope.clone()) {
+            resync_needed.insert(scope);
+            return;
+        }
+        tasks.spawn(async move {
+            let since = cache.head_seq(&scope);
+            let res = sync_one_chat(&conn, &cache, &scope, since).await;
+            match res {
+                Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await; (wake)(); }
+                Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
+            }
+            TaskDone::Chats(vec![scope])
+        });
+    };
+
+    loop {
+        let mut trigger_plan = false;
+        let mut cmd: Option<SyncCmd> = None;
+        let mut finished: Vec<String> = Vec::new();
+        tokio::select! {
+            r = ready.changed() => { if r.is_err() { break; } synced_live.clear(); in_flight.clear(); bodies_in_flight.clear(); resync_needed.clear(); active_tasks.abort_all(); trigger_plan = true; }
+            r = plan_rx.changed() => { if r.is_err() { break; } plan = plan_rx.borrow_and_update().clone(); trigger_plan = true; }
+            c = sync_rx.recv() => { match c { Some(c) => cmd = Some(c), None => break } }
+            c = push_rx.recv() => { match c { Some(c) => cmd = Some(c), None => break } }
+            res = active_tasks.join_next(), if !active_tasks.is_empty() => {
+                if let Some(Ok(done)) = res {
+                    match done {
+                        TaskDone::Chats(scopes) => finished = scopes,
+                        TaskDone::Body(scope, event_id) => { bodies_in_flight.remove(&(scope, event_id)); }
+                        TaskDone::None => {}
+                    }
+                }
+            }
+        }
+
+        for scope in &finished {
+            in_flight.remove(scope);
+        }
+
+        if let Some(SyncCmd::RefreshChat { scope, head_seq }) = &cmd {
+            let entry = latest_seq.entry(scope.clone()).or_insert(0);
+            *entry = (*entry).max(*head_seq);
+        }
+
+        let Some(peer) = ready.borrow().clone() else { continue; };
+
+        for scope in finished {
+            let needs_followup = resync_needed.remove(&scope)
+                || latest_seq.get(&scope).is_some_and(|&seq| seq > cache.head_seq(&scope));
+            let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
+                || plan.background.iter().any(|(id, _, _)| id == &scope);
+            if needs_followup && interested {
+                spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
+            }
+        }
+
+        if let Some(c) = cmd {
+            match c {
+                SyncCmd::Reset => {
+                    active_tasks.abort_all();
+                    in_flight.clear();
+                    bodies_in_flight.clear();
+                    resync_needed.clear();
+                    synced_live.clear();
+                    trigger_plan = true;
+                }
+                SyncCmd::RefreshChat { scope, .. } => {
+                    let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
+                        || plan.background.iter().any(|(id, _, _)| id == &scope);
+                    if interested {
+                        spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
+                    }
+                }
+                SyncCmd::History { scope, before_order } => {
+                    let conn = peer.conn.clone();
+                    let cache = cache.clone();
+                    let notices = notices.clone();
+                    let wake = wake.clone();
+                    active_tasks.spawn(async move {
+                        let res = async {
+                            let mut stream = conn.open(StreamKind::Sync).await?;
+                            stream.send_json(&SyncRequest::History { session_id: scope.clone(), before_order, limit: MAX_HISTORY_PAGE }).await?;
+                            stream.finish()?;
+                            match stream.recv_json::<SyncReply>().await?.context("Empty history reply")? {
+                                SyncReply::History { events, before_order, .. } => {
+                                    let c = cache.clone();
+                                    let s = scope.clone();
+                                    tokio::task::spawn_blocking(move || c.apply_history(&s, events, before_order)).await??;
+                                    Ok::<_, anyhow::Error>(())
+                                }
+                                SyncReply::Error { message } => bail!("{message}"),
+                                _ => bail!("Unexpected history reply"),
+                            }
+                        }.await;
+                        match res {
+                            Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope)).await; (wake)(); }
+                            Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope, error }).await; (wake)(); }
+                        }
+                        TaskDone::None
+                    });
+                }
+                SyncCmd::FetchBody { scope, event_id } => {
+                    if bodies_in_flight.insert((scope.clone(), event_id.clone())) {
+                        let conn = peer.conn.clone();
+                        let cache = cache.clone();
+                        let notices = notices.clone();
+                        let wake = wake.clone();
+                        active_tasks.spawn(async move {
+                            let res = fetch_event_body(&conn, &cache, &scope, &event_id).await;
+                            match res {
+                                Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await; (wake)(); }
+                                Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
+                            }
+                            TaskDone::Body(scope, event_id)
+                        });
+                    }
+                }
+            }
+        }
+
+        if trigger_plan {
+            synced_live.retain(|id| {
+                plan.active.as_ref().is_some_and(|(a, _, live, _)| a == id && *live)
+                    || plan.background.iter().any(|(b, _, live)| b == id && *live)
+            });
+            if let Some((active_id, server_seq, is_live, needs_sync)) = &plan.active {
+                let want_seq = (*server_seq).max(latest_seq.get(active_id).copied().unwrap_or(0));
+                let local_seq = cache.head_seq(active_id);
+                if *needs_sync || local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(active_id)) {
+                    if *is_live { synced_live.insert(active_id.clone()); }
+                    spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), active_id.clone(), notices.clone(), wake.clone());
+                }
+            }
+            for (scope, event_id) in &plan.bodies {
+                if !bodies_in_flight.insert((scope.clone(), event_id.clone())) {
+                    continue;
+                }
+                let conn = peer.conn.clone();
+                let cache = cache.clone();
+                let scope = scope.clone();
+                let event_id = event_id.clone();
+                let notices = notices.clone();
+                let wake = wake.clone();
+                active_tasks.spawn(async move {
+                    if fetch_event_body(&conn, &cache, &scope, &event_id).await.is_ok() {
+                        let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await;
+                        (wake)();
+                    }
+                    TaskDone::Body(scope, event_id)
+                });
+            }
+            let cursors: Vec<ChatCursor> = plan
+                .background
+                .iter()
+                .filter(|(id, server_seq, is_live)| {
+                    if plan.active.as_ref().is_some_and(|(a, _, _, _)| a == id) { return false; }
+                    if in_flight.contains(id) { return false; }
+                    let want_seq = (*server_seq).max(latest_seq.get(id).copied().unwrap_or(0));
+                    let local_seq = cache.head_seq(id);
+                    local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(id))
+                })
+                .map(|(id, _, _)| ChatCursor {
+                    session_id: id.clone(),
+                    since_seq: cache.head_seq(id),
+                    limit: DEFAULT_TAIL_LIMIT,
+                })
+                .collect();
+            if !cursors.is_empty() {
+                let batch_scopes: Vec<String> = cursors.iter().map(|c| c.session_id.clone()).collect();
+                for cursor in &cursors {
+                    in_flight.insert(cursor.session_id.clone());
+                    if plan.background.iter().any(|(id, _, is_live)| id == &cursor.session_id && *is_live) {
+                        synced_live.insert(cursor.session_id.clone());
+                    }
+                }
+                let conn = peer.conn.clone();
+                let cache = cache.clone();
+                let notices = notices.clone();
+                let wake = wake.clone();
+                active_tasks.spawn(async move {
+                    let res = async {
+                        let mut stream = conn.open(StreamKind::Sync).await?;
+                        stream.send_json(&SyncRequest::Batch { chats: cursors }).await?;
+                        stream.finish()?;
+                        if let Some(SyncReply::Batch { chats }) = stream.recv_json().await? {
+                            for chat in chats {
+                                let scope = chat.session_id.clone();
+                                let c = cache.clone();
+                                tokio::task::spawn_blocking(move || c.apply_sync(chat)).await??;
+                                let _ = notices.send(ReplicaNotice::Changed(scope)).await;
+                            }
+                            (wake)();
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }.await;
+                    if let Err(error) = res {
+                        let _ = notices.send(ReplicaNotice::Failed { scope: String::new(), error }).await;
+                        (wake)();
+                    }
+                    TaskDone::Chats(batch_scopes)
+                });
+            }
+        }
+    }
+    active_tasks.abort_all();
+}
+
+async fn sync_one_chat(conn: &Connection, cache: &Cache, scope: &str, since_seq: u64) -> Result<()> {
+    let mut stream = conn.open(StreamKind::Sync).await?;
+    stream.send_json(&SyncRequest::Chat { session_id: scope.into(), since_seq, limit: DEFAULT_TAIL_LIMIT }).await?;
+    stream.finish()?;
+    match stream.recv_json::<SyncReply>().await?.context("Sync stream closed")? {
+        SyncReply::Chat(chat) => {
+            let cache = cache.clone();
+            tokio::task::spawn_blocking(move || cache.apply_sync(chat)).await??;
+            Ok(())
+        }
+        SyncReply::Error { message } => bail!("{message}"),
+        _ => bail!("Unexpected sync reply"),
+    }
+}
+
+async fn fetch_event_body(conn: &Connection, cache: &Cache, scope: &str, event_id: &str) -> Result<()> {
+    let mut stream = conn.open(StreamKind::Blob).await?;
+    stream.send_json(&BlobRequest {
+        target: BlobTarget::EventBody { session_id: scope.into(), event_id: event_id.into() },
+        offset: 0,
+        limit: 0,
+    }).await?;
+    stream.finish()?;
+    let total = match stream.recv_json::<BlobHeader>().await?.context("Empty blob header")? {
+        BlobHeader::Ok { total_bytes, .. } => total_bytes,
+        BlobHeader::Error { message } => bail!("{message}"),
+    };
+    let mut bytes = Vec::with_capacity(total.min(8 * 1024 * 1024) as usize);
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 { break; }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8(bytes).context("Event body is not valid UTF-8")?;
+    let cache = cache.clone();
+    let scope = scope.to_owned();
+    let event_id = event_id.to_owned();
+    tokio::task::spawn_blocking(move || cache.store_full_body(&scope, &event_id, text)).await??;
+    Ok(())
+}

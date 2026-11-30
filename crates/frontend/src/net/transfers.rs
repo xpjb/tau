@@ -1,213 +1,228 @@
-//! Downloads, resumable input uploads and descriptor reads on the shared peer.
-use super::{Event, mailbox::EventSender};
-use crate::{replica::Cache, store::LocalFile};
-use anyhow::{Context, Result, ensure};
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
-use tau_net::{blocks::*, native::{Peer, Priority, Update}, TransferStatus, ClientCommand, ClientRequest, MAX_PROMPT_CHARS};
-use tokio::{sync::watch, io::AsyncReadExt};
-
-#[derive(Clone)]
-pub(super) struct Transfers {
-    pub cache: Cache,
-    pub ready: watch::Receiver<Option<Peer>>,
-    pub events: EventSender,
-}
-impl Transfers {
-    fn report(&self, key:&str, path:&Path, status:&TransferStatus) {
-        self.events.send(Event::Download {key:key.into(),path:path.into(),status:status.clone()});
-    }
-    pub async fn run(mut self, key:String, scope:String, id:String, path:PathBuf, limit:u64, mut cancel:watch::Receiver<bool>) {
-        let mut status=TransferStatus {transferred:0,total:0,network_bytes:0,done:false,failure:None};
-        let cancellation=cancel.clone();
-        let result=tokio::select! {
-            result=self.fetch(&key,&scope,&id,&path,limit,&cancellation,&mut status) => result,
-            _=async {while !*cancel.borrow() {if cancel.changed().await.is_err() {break;}}} => Err(anyhow::anyhow!("Download cancelled")),
-        };
-        status.done=true; status.failure=result.err().map(|e|e.to_string());
-        self.report(&key,&path,&status);
-    }
-    async fn fetch(&mut self, key:&str, scope:&str, id:&str, path:&Path, limit:u64, cancel:&watch::Receiver<bool>, status:&mut TransferStatus) -> Result<()> {
-        ensure!(limit<=MAX_BLOCK_BYTES,"Download limit exceeds the block limit");
-        let epoch=self.cache.epoch();
-        let original_lineage=self.cache.lineage()?;
-        let mut request=self.cache.block_request(scope,id)?;
-        let cached=self.cache.cached_header(scope,id)?;
-        let complete=cached.as_ref().is_some_and(|h|h.sealed && h.length==request.offset);
-        let (header,lineage)=if complete {
-            (cached.unwrap(),self.cache.lineage()?)
-        } else {
-            let lineage=self.connection().await?.lineage().to_owned();
-            ensure!(lineage==original_lineage,"Content source changed; retry the download");
-            let mut failures=0;
-            let mut delay=100;
-            let h=loop {
-                let peer=self.peer(&lineage)?;
-                ensure!(self.cache.epoch()==epoch,
-                    "Content source or replica changed; retry the download");
-                request=self.cache.block_request(scope,id)?; request.follow=false;
-                if let Some(h)=self.cache.cached_header(scope,id)? && h.sealed && h.length==request.offset {break h;}
-                let before=request.offset;
-                let result=async {
-                    let mut reader=peer.read(BlockWatch::Block(request.clone()),Priority::Background).await?;
-                    let mut head=None;let mut reported=Instant::now()-Duration::from_secs(1);
-                    let previous_network=status.network_bytes;
-                    status.transferred=request.offset;
-                    loop {
-                        let update=reader.next().await;
-                        status.network_bytes=previous_network+reader.received_bytes();
-                        let Some(update)=update? else {break;};
-                        match &update {
-                            Update::Block {block,..}=>{
-                                ensure!(matches!(block.kind,BlockKind::File|BlockKind::Image) && block.length<=limit,"Invalid file header or size");
-                                if request.version!=block.version {status.transferred=0;request.version=block.version;}
-                                status.total=block.length;head=Some(block.clone());
-                            }
-                            Update::Range {range,..}=>status.transferred=range.offset+range.bytes.len() as u64,
-                            Update::Absent {..}=>anyhow::bail!("Source file no longer exists"),
-                            Update::Page {..}=>unreachable!(),
-                        }
-                        self.cache.apply(&lineage,update,epoch).await?;
-                        if reported.elapsed()>=Duration::from_millis(100) {self.report(key,path,status);reported=Instant::now();}
-                    }
-                    let h=head.context("File response had no header")?;
-                    ensure!(h.sealed && status.transferred==h.length,"File transfer is incomplete");
-                    Ok::<_,anyhow::Error>(h)
-                }.await;
-                match result {
-                    Ok(h)=>break h,
-                    Err(error)=>{
-                        if !tau_net::native::is_connection_error(&error) {return Err(error);}
-                        if status.transferred>before {failures=0;delay=100;}
-                        failures+=1;
-                        if failures>=8 {return Err(error);}
-                        // Only a disposable read resumes. Never retry corrupt
-                        // content, local IO, changed sources or user actions.
-                        log::trace!(target:"tau_native_watch", "file reconnect scope={scope} id={id} verified={} failures={failures}",status.transferred);
-                        self.report(key,path,status);
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                        delay=(delay*2).min(1000);
-                    }
-                }
-            };
-            (h,lineage)
-        };
-        ensure!(header.length<=limit && matches!(header.kind,BlockKind::File|BlockKind::Image),"Invalid file or download limit");
-        status.total=header.length;status.transferred=header.length;
-        let (cache,scope,target,cancel)=(self.cache.clone(),scope.to_owned(),path.to_owned(),cancel.clone());
-        tokio::task::spawn_blocking(move ||cache.export(&lineage,&scope,&header,&target,&cancel)).await??;
-        Ok(())
-    }
-}
+//! Direct resumable downloads and uploads over independent QUIC streams.
+use super::{Event, files::ActivePeer, mailbox::EventSender};
+use crate::store::LocalFile;
+use anyhow::{Context, Result, bail, ensure};
+use sha2::Digest;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use tau_net::{
+    MAX_PROMPT_CHARS, TransferStatus,
+    sync::{BlobHeader, BlobRequest, BlobTarget, CHUNK_BYTES, StreamKind, UploadSpec, UploadStatus},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::watch,
+};
 
 #[derive(Debug)]
 pub(crate) struct InvalidAttachment;
 impl std::fmt::Display for InvalidAttachment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Attachment needs attention") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Attachment needs attention")
+    }
 }
 impl std::error::Error for InvalidAttachment {}
 
-impl Transfers {
-    async fn connection(&mut self)->Result<Peer> {
-        while self.ready.borrow().is_none() {self.ready.changed().await.context("Content service stopped")?;}
-        Ok(self.ready.borrow().clone().unwrap())
-    }
-    fn peer(&self,lineage:&str)->Result<Peer> {
-        self.ready.borrow().clone().filter(|p|p.lineage()==lineage).context("Content source changed; reconcile before retrying")
-    }
-    pub(crate) async fn input(mut self, request: ClientRequest) -> Result<ClientRequest> {
-        let bytes = serde_json::to_vec(&request)?;
-        ensure!(bytes.len() as u64 <= MAX_COMMAND_BYTES,"Command exceeds its content limit");
-        let lineage=self.connection().await?.lineage().to_owned();
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        let spec = UploadSpec {id:hash.clone(),length:bytes.len() as u64,hash:hash.clone(),purpose:UploadPurpose::Command};
-        for attempt in 0..4 {
-            let peer=self.peer(&lineage)?;
-            let result = async {
-                let mut upload = peer.uploader(spec.clone()).await?;
-                upload.copy_from(&mut std::io::Cursor::new(&bytes)).await?;
-                upload.finish().await?;
-                Ok::<_,anyhow::Error>(())
-            }.await;
-            if let Err(error) = result {
-                if attempt == 3 {return Err(error);}
-                tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
-                continue;
-            }
-            return Ok(ClientRequest {id:request.id,command:ClientCommand::Input {content:ContentRef {lineage,scope:UPLOAD_SCOPE.into(),id:hash.clone(),length:spec.length,hash}}});
-        }
-        unreachable!()
-    }
-    pub(crate) async fn upload(mut self, session:String, mut text:String, files:Vec<LocalFile>) -> Result<String> {
-        if text.trim().is_empty() {text = "Please inspect the attached files.".into();}
-        if !files.is_empty() {text.push_str("\n\nAttached files are available at:\n");}
-        let lineage=self.connection().await?.lineage().to_owned();
-        for file in files {
-            let (mut source, before, hash) = async {
-                let mut source = tokio::fs::File::open(&file.path).await?;
-                let before = source.metadata().await?;
-                ensure!(before.is_file() && before.len() == file.size && file.size <= tau_net::MAX_UPLOAD_BYTES as u64,"Attachment changed or exceeds 50 MB");
-                let mut hasher = blake3::Hasher::new();
-                let mut buffer = vec![0;BLOCK_CHUNK_BYTES];
-                loop {let n=source.read(&mut buffer).await?;if n==0 {break;}hasher.update(&buffer[..n]);}
-                ensure!(source.metadata().await?.modified()? == before.modified()?,"Attachment changed while hashing");
-                let hash=hasher.finalize().to_hex().to_string();
-                ensure!(file.hash.as_ref().is_none_or(|expected|expected==&hash),"Local attachment failed integrity verification; original intent was not sent");
-                Ok::<_,anyhow::Error>((source, before, hash))
-            }.await.context(InvalidAttachment)?;
-            let spec = UploadSpec {
-                id:blake3::hash(format!("file\0{session}\0{}",file.id).as_bytes()).to_hex().to_string(),
-                length:file.size,hash,
-                purpose:UploadPurpose::File {session_id:session.clone(),file_name:file.name.clone()},
-            };
-            let mut published = None;
-            for attempt in 0..4 {
-                let peer=self.peer(&lineage)?;
-                let result = async {
-                    let mut upload = peer.uploader(spec.clone()).await?;
-                    upload.copy_from(&mut source).await?;
-                    let after=source.metadata().await?;
-                    ensure!(before.len()==after.len() && before.modified()?==after.modified()?,"Attachment changed during upload");
-                    upload.finish().await?.file.context("Attachment was not published")
-                }.await;
-                match result {
-                    Ok(file) => {published=Some(file);break;}
-                    Err(error) if attempt == 3 => return Err(error),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(200 << attempt)).await,
-                }
-            }
-            let file = published.context("Attachment upload failed")?;
-            text.push_str(&format!("- {}: {}\n",file.name,file.path));
-        }
-        if text.chars().count() > MAX_PROMPT_CHARS {
-            return Err(anyhow::anyhow!("Prompt and attachment paths are too long")).context(InvalidAttachment);
-        }
-        Ok(text)
-    }
-
-    pub(crate) async fn descriptor(mut self, reference: ContentRef) -> Result<tau_net::ServerMessage> {
-        ensure!(reference.scope == CONTROL_SCOPE && reference.length <= MAX_BLOCK_BYTES,"Invalid data descriptor");
-        let peer=self.connection().await?;
-        ensure!(reference.lineage == peer.lineage(),"Descriptor belongs to an old data source");
-        let mut reader=peer.read(BlockWatch::Block(BlockRequest {scope:reference.scope.clone(),id:reference.id.clone(),version:0,offset:0,follow:false}),Priority::Descriptor).await?;
-        let mut bytes=Vec::with_capacity(reference.length as usize);
-        while let Some(update)=reader.next().await? {
-            match update {
-                Update::Block {scope,block}=>ensure!(scope==reference.scope && block.id==reference.id && block.length==reference.length && block.sealed && block.version==1,"Descriptor changed"),
-                Update::Range {scope,range}=>{
-                    ensure!(scope==reference.scope && range.header.id==reference.id && range.offset==bytes.len() as u64,"Descriptor range changed");
-                    bytes.extend_from_slice(&range.bytes);
-                }
-                Update::Absent {..}=>anyhow::bail!("Descriptor no longer exists"),
-                Update::Page {..}=>anyhow::bail!("Unexpected descriptor page"),
-            }
-        }
-        ensure!(bytes.len() as u64==reference.length && blake3::hash(&bytes).to_hex().as_str()==reference.hash,"Descriptor integrity check failed");
-        let message=serde_json::from_slice(&bytes)?;
-        ensure!(!matches!(message,tau_net::ServerMessage::Data {..}|tau_net::ServerMessage::BlockConnection {..}),"Recursive descriptor");
-        Ok(message)
-    }
+pub(super) async fn run_download(
+    ready: watch::Receiver<Option<ActivePeer>>,
+    events: EventSender,
+    key: String,
+    session: String,
+    entry: String,
+    target: PathBuf,
+    limit: u64,
+    mut cancel: watch::Receiver<bool>,
+) {
+    let mut status = TransferStatus { transferred: 0, total: 0, network_bytes: 0, done: false, failure: None };
+    let result = tokio::select! {
+        res = fetch_attachment(ready, &events, &key, &session, &entry, &target, limit, &mut status) => res,
+        _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { break; } } } => Err(anyhow::anyhow!("Download cancelled")),
+    };
+    status.done = true;
+    status.failure = result.err().map(|e| e.to_string());
+    events.send(Event::Download { key, path: target, status });
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/net/transfers.rs"]
-mod tests;
+async fn fetch_attachment(
+    mut ready: watch::Receiver<Option<ActivePeer>>,
+    events: &EventSender,
+    key: &str,
+    session: &str,
+    entry: &str,
+    target: &Path,
+    limit: u64,
+    status: &mut TransferStatus,
+) -> Result<()> {
+    let parent = target.parent().context("Download path has no parent")?;
+    tokio::fs::create_dir_all(parent).await?;
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut file = tokio::fs::File::from_std(temp.reopen()?);
+    let mut offset = 0u64;
+    let mut expected_sha: Option<String> = None;
+    let mut total_bytes = 0u64;
+    let mut failures = 0u32;
+    let mut delay = 100u64;
+
+    loop {
+        let peer = loop {
+            if let Some(p) = ready.borrow().clone() { break p; }
+            ready.changed().await.context("Network stopped")?;
+        };
+        let before = offset;
+        let attempt = async {
+            let mut stream = peer.conn.open(StreamKind::Blob).await?;
+            stream.send_json(&BlobRequest {
+                target: BlobTarget::Attachment { session_id: session.into(), entry_id: entry.into() },
+                offset,
+                limit,
+            }).await?;
+            stream.finish()?;
+            match stream.recv_json::<BlobHeader>().await?.context("Empty blob header")? {
+                BlobHeader::Error { message } => bail!("{message}"),
+                BlobHeader::Ok { total_bytes: total, sha256, .. } => {
+                    ensure!(total <= limit, "Attachment exceeds download limit");
+                    total_bytes = total;
+                    expected_sha = sha256;
+                    status.total = total;
+                }
+            }
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            let mut reported = Instant::now() - Duration::from_secs(1);
+            while offset < total_bytes {
+                let n = stream.read(&mut buf).await?;
+                if n == 0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Attachment stream ended early").into()); }
+                file.write_all(&buf[..n]).await?;
+                offset += n as u64;
+                status.transferred = offset;
+                status.network_bytes += n as u64;
+                if reported.elapsed() >= Duration::from_millis(100) {
+                    events.send(Event::Download { key: key.into(), path: target.into(), status: status.clone() });
+                    reported = Instant::now();
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        match attempt {
+            Ok(()) => break,
+            Err(err) if tau_net::quic::is_connection_error(&err) && failures < 8 => {
+                if offset > before { failures = 0; delay = 100; }
+                failures += 1;
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                delay = (delay * 2).min(1000);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    file.flush().await?;
+    if let Some(expected) = expected_sha {
+        file.seek(std::io::SeekFrom::Start(0)).await?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 { break; }
+            hasher.update(&buf[..n]);
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        ensure!(actual == expected, "Downloaded file failed SHA-256 verification");
+    }
+    drop(file);
+    let target_owned = target.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(root) = target_owned
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().is_some_and(|n| n == "downloads"))
+        {
+            crate::disk::collect_downloads(root, &target_owned, total_bytes, limit)?;
+        }
+        temp.persist(&target_owned)?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+pub(super) async fn run_upload(
+    mut ready: watch::Receiver<Option<ActivePeer>>,
+    session: String,
+    mut text: String,
+    files: Vec<LocalFile>,
+) -> Result<String> {
+    if text.trim().is_empty() { text = "Please inspect the attached files.".into(); }
+    if !files.is_empty() { text.push_str("\n\nAttached files are available at:\n"); }
+    for file in files {
+        let (mut source, before, hash) = async {
+            let mut source = tokio::fs::File::open(&file.path).await?;
+            let before = source.metadata().await?;
+            ensure!(before.is_file() && before.len() == file.size && file.size <= tau_net::MAX_UPLOAD_BYTES as u64,
+                "Attachment changed or exceeds 50 MB");
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = vec![0u8; CHUNK_BYTES];
+            loop {
+                let n = source.read(&mut buffer).await?;
+                if n == 0 { break; }
+                hasher.update(&buffer[..n]);
+            }
+            ensure!(source.metadata().await?.modified()? == before.modified()?, "Attachment changed while hashing");
+            let hash = hasher.finalize().to_hex().to_string();
+            ensure!(file.hash.as_ref().is_none_or(|expected| expected == &hash), "Local attachment failed integrity verification");
+            Ok::<_, anyhow::Error>((source, before, hash))
+        }.await.context(InvalidAttachment)?;
+
+        let spec = UploadSpec {
+            id: blake3::hash(format!("file\0{session}\0{}", file.id).as_bytes()).to_hex().to_string(),
+            session_id: session.clone(),
+            file_name: file.name.clone(),
+            length: file.size,
+            hash,
+        };
+        let mut published = None;
+        for attempt in 0..4u32 {
+            let peer = loop {
+                if let Some(p) = ready.borrow().clone() { break p; }
+                ready.changed().await.context("Network stopped")?;
+            };
+            let res = async {
+                let mut stream = peer.conn.open(StreamKind::Upload).await?;
+                stream.send_json(&spec).await?;
+                let initial: UploadStatus = stream.recv_json().await?.context("Upload stream closed")?;
+                if let Some(err) = initial.error { bail!("{err}"); }
+                if initial.sealed {
+                    return initial.file.context("Sealed upload missing file");
+                }
+                source.seek(std::io::SeekFrom::Start(initial.offset)).await?;
+                let mut remaining = spec.length.saturating_sub(initial.offset);
+                let mut buf = vec![0u8; CHUNK_BYTES];
+                while remaining > 0 {
+                    let want = (remaining as usize).min(buf.len());
+                    let n = source.read(&mut buf[..want]).await?;
+                    if n == 0 { bail!("Local file truncated during upload"); }
+                    stream.write_all(&buf[..n]).await?;
+                    remaining -= n as u64;
+                }
+                let after = source.metadata().await?;
+                ensure!(before.len() == after.len() && before.modified()? == after.modified()?, "Attachment changed during upload");
+                stream.finish()?;
+                let done: UploadStatus = stream.recv_json().await?.context("Upload completion missing")?;
+                if let Some(err) = done.error { bail!("{err}"); }
+                done.file.context("Attachment was not published")
+            }.await;
+            match res {
+                Ok(f) => { published = Some(f); break; }
+                Err(err) if attempt == 3 || !tau_net::quic::is_connection_error(&err) => return Err(err),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200 << attempt)).await,
+            }
+        }
+        let uploaded = published.context("Attachment upload failed")?;
+        text.push_str(&format!("- {}: {}\n", uploaded.name, uploaded.path));
+    }
+    if text.chars().count() > MAX_PROMPT_CHARS {
+        return Err(anyhow::anyhow!("Prompt and attachment paths are too long")).context(InvalidAttachment);
+    }
+    Ok(text)
+}

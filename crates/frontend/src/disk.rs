@@ -35,36 +35,3 @@ pub(crate) fn collect_downloads(root:&Path,target:&Path,size:u64,limit:u64)->Res
     }
     ensure!(bytes<=limit,"Active export exceeds the disposable download cache quota");Ok(())
 }
-
-fn lease(path:&Path)->Result<std::fs::File> {
-    let mut options=std::fs::OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW);}
-    let file=options.open(path)?;ensure!(file.metadata()?.is_file(),"Replica lease is not a regular file");Ok(file)
-}
-// Concurrent open/GC is a normal handoff, not a startup failure. Callers must
-// release this short directory lock before SQLite journal/schema setup.
-pub(crate) fn replica_directory_lease(root:&Path)->Result<std::fs::File> {let file=lease(&root.join(".replica-admin.lock"))?;file.lock()?;Ok(file)}
-pub(crate) fn replica_lease(path:&Path)->Result<std::fs::File> {lease(&path.with_extension("lock"))}
-pub(crate) fn collect_replicas(target:&Path)->Result<()> {
-    let managed=|p:&Path|p.extension().is_some_and(|e|e=="sqlite3") && p.file_stem().and_then(|s|s.to_str()).is_some_and(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit()));
-    if !managed(target) {return Ok(());}
-    let mut candidates=files(target.parent().unwrap())?.into_iter().filter(|(p,_,_)|managed(p) && p!=target).collect::<Vec<_>>();
-    candidates.sort_by_key(|(_,_,time)|*time);let mut count=candidates.len()+1;
-    for (path,_,time) in candidates {
-        if count<=4 && SystemTime::now().duration_since(time).unwrap_or_default()<=Duration::from_secs(7*24*3600) {continue;}
-        let guard=replica_lease(&path)?;if guard.try_lock().is_err() {continue;}
-        // Never unlink a live database or any authored store. The shared lease
-        // spans all handles/jobs; remove its sidecar last, under the admin lock.
-        for file in [path.clone(),PathBuf::from(format!("{}-wal",path.display())),PathBuf::from(format!("{}-shm",path.display()))] {
-            match std::fs::remove_file(file) {Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
-        }
-        std::fs::remove_file(path.with_extension("lock"))?;count-=1;
-    }
-    ensure!(count<=4,"Four replica databases are active; close another client/account before opening more");
-    if target.exists() {std::fs::OpenOptions::new().write(true).open(target)?.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now()))?;}
-    Ok(())
-}
-
-#[cfg(test)]
-#[path = "../tests/unit/disk.rs"]
-mod tests;

@@ -115,13 +115,13 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
         )
         .unwrap();
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let config = taud::Config {
         bind: port,
-        transfer_bind: "127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None,
+        bind_v6: None,
         settings_path: root.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false,
         cwd: root.into(),
         database_path: root.join("tau.sqlite3"),
@@ -171,7 +171,6 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     until(&mut c, |c| {
         let feed = &c.selected().unwrap().feed;
         feed.queue.requests.first().is_some_and(|q| q.request_id == queued_request)
-            && !feed.queue_transitions.contains_key(&queued_request)
             && !feed.incomplete.contains(&format!("queued:{queued_request}"))
     })
     .await;
@@ -410,91 +409,99 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn files_share_native_blocks_authorization_and_verified_offline_cache() {
-    use axum::{Router,extract::{State,WebSocketUpgrade},http::{HeaderMap,StatusCode},routing::get};
-    use futures_util::FutureExt;
-    use std::sync::{Mutex,atomic::{AtomicUsize,Ordering}};
-    use tau_net::native::{Backend,Server};
-    use tau_net::blocks::*;
-    struct Data {db:Arc<Mutex<rusqlite::Connection>>,changes:tokio::sync::watch::Sender<u64>,reads:AtomicUsize}
-    impl Backend for Data {
-        fn feed(&self, req:FeedRequest) -> futures_util::future::BoxFuture<'static,anyhow::Result<FeedPage>> {
-            let db=self.db.clone(); async move {tau_block_store::feed(&db.lock().unwrap(),&req)}.boxed()
-        }
-        fn read(&self, req:BlockRequest) -> futures_util::future::BoxFuture<'static,anyhow::Result<Option<ContentRange>>> {
-            self.reads.fetch_add(1,Ordering::SeqCst);
-            let db=self.db.clone(); async move {tau_block_store::read(&db.lock().unwrap(),&req)}.boxed()
-        }
-        fn changes(&self) -> tokio::sync::watch::Receiver<u64> {self.changes.subscribe()}
-    }
-    let root=tempfile::tempdir().unwrap();
-    let bytes=(0..150_000).map(|n|(n%251)as u8).collect::<Vec<_>>();
-    let mut db=rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();tau_block_store::initialize(&db).unwrap();
+async fn files_download_over_single_quic_connection_with_sha256_and_resume() {
     use sha2::Digest;
-    let tx=db.transaction().unwrap();
-    for entry in ["entry?escaped","second"] {
-        tau_block_store::put(&tx,"chat/escaped",BlockHeader {id:format!("file:{entry}"),parent:None,order:0,kind:BlockKind::File,
-            meta:serde_json::json!({"sha256":format!("{:x}",sha2::Sha256::digest(&bytes))}),version:0,length:0,sealed:true,revision:0},&bytes).unwrap();
-    }
-    tx.commit().unwrap();
-    let lineage=tau_block_store::cursor(&db).unwrap().lineage;
-    let data=Arc::new(Data {db:Arc::new(Mutex::new(db)),changes:tokio::sync::watch::channel(0).0,reads:AtomicUsize::new(0)});
-    let bulk=Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(),data.clone()).await.unwrap());
-    #[derive(Clone)] struct Peer {bulk:Arc<Server>,lineage:String,grants:Arc<AtomicUsize>,http:Arc<AtomicUsize>}
-    async fn ws(State(peer):State<Peer>, headers:HeaderMap, ws:WebSocketUpgrade) -> impl axum::response::IntoResponse {
-        assert!(headers.get("authorization").is_none());
-        ws.on_upgrade(move |mut ws|async move {
-            ws.send(axum::extract::ws::Message::Text(serde_json::to_string(&ServerMessage::Hello {protocol_version:PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into())}).unwrap().into())).await.unwrap();
-            while let Some(Ok(frame))=ws.recv().await {
-                let axum::extract::ws::Message::Text(text)=frame else {continue;};
-                let req:ClientRequest=serde_json::from_str(&text).unwrap();
-                if let ClientCommand::ConnectBlocks {node_id}=req.command {
-                    peer.grants.fetch_add(1,Ordering::SeqCst);
-                    let offer=peer.bulk.authorize(&node_id,peer.lineage.clone()).unwrap();
-                    ws.send(axum::extract::ws::Message::Text(serde_json::to_string(&ServerMessage::BlockConnection {offer}).unwrap().into())).await.unwrap();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tau_net::{
+        quic::Server,
+        sync::{BlobHeader, BlobRequest, BlobTarget, ControlServer, StreamKind},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let bytes = (0..150_000).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap());
+    let address = server.addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let blob_reads = Arc::new(AtomicUsize::new(0));
+    let conn_count = connections.clone();
+    let read_count = blob_reads.clone();
+    let payload = Arc::new(bytes.clone());
+    let expected_sha = Arc::new(sha);
+    let srv_handle = server.clone();
+    let task = tokio::spawn(async move {
+        while let Some(pending) = srv_handle.accept().await {
+            let conn_count = conn_count.clone();
+            let read_count = read_count.clone();
+            let payload = payload.clone();
+            let expected_sha = expected_sha.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = pending.finish().await else { return; };
+                conn_count.fetch_add(1, Ordering::SeqCst);
+                while let Ok((kind, mut stream)) = conn.accept().await {
+                    match kind {
+                        StreamKind::Control => {
+                            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                                protocol_version: PROTOCOL_VERSION,
+                                daemon_version: "fixture".into(),
+                                lineage: Some("fixture-lineage".into()),
+                            }))).await;
+                            tokio::spawn(async move { while let Ok(Some(_)) = stream.recv_json::<tau_net::sync::ControlClient>().await {} });
+                        }
+                        StreamKind::Blob => {
+                            let read_count = read_count.clone();
+                            let payload = payload.clone();
+                            let expected_sha = expected_sha.clone();
+                            tokio::spawn(async move {
+                                let Ok(Some(req)) = stream.recv_json::<BlobRequest>().await else { return; };
+                                let n = read_count.fetch_add(1, Ordering::SeqCst);
+                                let BlobTarget::Attachment { .. } = req.target else { return; };
+                                let _ = stream.send_json(&BlobHeader::Ok {
+                                    total_bytes: payload.len() as u64,
+                                    sha256: Some((*expected_sha).clone()),
+                                    mime_type: None,
+                                }).await;
+                                let start = (req.offset as usize).min(payload.len());
+                                // Truncate the very first blob stream mid-transfer to exercise resume-by-offset.
+                                if n == 0 && start == 0 {
+                                    let _ = stream.write_all(&payload[..32_768]).await;
+                                    let _ = stream.finish();
+                                    return;
+                                }
+                                let _ = stream.write_all(&payload[start..]).await;
+                                let _ = stream.finish();
+                            });
+                        }
+                        _ => {}
+                    }
                 }
-            }
-        })
+            });
+        }
+    });
+    let store = Store::open(root.path().join("local")).unwrap();
+    store.put("", "settings", &Settings { server_url: format!("http://{address}") }).unwrap();
+    let mut c = Controller::new(store, Arc::new(|| {})).unwrap();
+    until(&mut c, |c| c.epoch.is_some() && c.content_authorized()).await;
+    assert_eq!(blob_reads.load(Ordering::SeqCst), 0, "Connecting must not read any files");
+    for entry in ["entry?escaped", "second"] {
+        let target = c.download("chat/escaped", entry, 50_000_000).unwrap();
+        let key = Controller::download_key("chat/escaped", entry);
+        until(&mut c, |c| c.downloads.get(&key).is_some_and(|d| d.status.done)).await;
+        assert!(c.downloads[&key].status.failure.is_none(), "{:?}", c.downloads[&key].status.failure);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
     }
-    async fn forbidden(State(peer):State<Peer>) -> StatusCode {peer.http.fetch_add(1,Ordering::SeqCst);StatusCode::GONE}
-    let peer=Peer {bulk:bulk.clone(),lineage,grants:Arc::new(AtomicUsize::new(0)),http:Arc::new(AtomicUsize::new(0))};
-    let app=Router::new().route("/v1/ws",get(ws)).route("/v1/sessions/{session}/attachments/{entry}",get(forbidden)).with_state(peer.clone());
-    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
-    let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
-    let store=Store::open(root.path().join("local")).unwrap();
-    store.put("","settings",&Settings {server_url:format!("http://{address}"),}).unwrap();
-    let mut c=Controller::new(store,Arc::new(||{})).unwrap();
-    until(&mut c,|c|c.epoch.is_some() && c.content_authorized()).await;
-    assert_eq!(data.reads.load(Ordering::SeqCst),0,"Authorization alone must not read a file");
-    for entry in ["entry?escaped","second"] {
-        let target=c.download("chat/escaped",entry,50_000_000).unwrap();
-        let key=Controller::download_key("chat/escaped",entry);
-        until(&mut c,|c|c.downloads.get(&key).is_some_and(|d|d.status.done)).await;
-        assert!(c.downloads[&key].status.failure.is_none(),"{:?}",c.downloads[&key].status.failure);
-        assert_eq!(std::fs::read(&target).unwrap(),bytes);
-    }
-    assert_eq!(peer.grants.load(Ordering::SeqCst),1,"Both files reuse the authenticated endpoint");
-    assert_eq!(peer.http.load(Ordering::SeqCst),0,"Files do not use the old HTTP/per-file grant path");
-    let target=c.attachment_path("chat/escaped","entry?escaped");
-    c.epoch=None;
-    assert_eq!(c.download("chat/escaped","entry?escaped",50_000_000).unwrap(),target);
-    // An exported file is not trusted merely because its size is unchanged.
-    std::fs::write(&target,vec![0;bytes.len()]).unwrap();
-    let before=data.reads.load(Ordering::SeqCst);
-    c.download("chat/escaped","entry?escaped",50_000_000).unwrap();
-    until(&mut c,|c|c.downloads[&Controller::download_key("chat/escaped","entry?escaped")].status.done).await;
-    assert_eq!(std::fs::read(&target).unwrap(),bytes);
-    assert_eq!(data.reads.load(Ordering::SeqCst),before,"Repair an exported file from verified cache, without network reads");
-    drop(c);server.abort();bulk.shutdown().await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "Control and both blob streams share one QUIC connection");
+    assert_eq!(blob_reads.load(Ordering::SeqCst), 3, "First file resumed after mid-stream truncation, second completed in one stream");
+    drop(c);
+    task.abort();
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projects_sync_between_real_clients_preserve_drafts_and_recover_selection() {
     let server = tempfile::tempdir().unwrap();
     let root = server.path();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    let config = taud::Config { bind:port, transfer_bind:"127.0.0.1:0".parse().unwrap(), transfer_bind_v6:None, settings_path:root.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root.into(), database_path:root.join("tau.sqlite3"),
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let config = taud::Config { bind:port, bind_v6:None, settings_path:root.join("settings.json"), codex_auth_source:None, antigravity_bin:None, antigravity_home:None, antigravity_host_tools:false, cwd:root.into(), database_path:root.join("tau.sqlite3"),
         telemetry_path:root.join("crashes.jsonl"), attachment_root:root.join("outbox"), upload_root:root.join("uploads") };
     let task = tokio::spawn(taud::run(config));
     let a_root = tempfile::tempdir().unwrap(); let b_root = tempfile::tempdir().unwrap();

@@ -12,6 +12,7 @@ fn session(status: SessionStatus, updated_at_ms: u64) -> SessionSummary {
         parent_id: None,
         created_at_ms: 0,
         updated_at_ms,
+        head_seq: 0,
     }
 }
 

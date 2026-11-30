@@ -1,12 +1,11 @@
-use crate::store::Settings;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
 use std::{
     backtrace::Backtrace,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, atomic::{AtomicBool, Ordering}},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tau_net::{CrashFrame, CrashReport, MAX_CRASH_BYTES};
 
@@ -194,26 +193,16 @@ fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()>
     result
 }
 
-pub(crate) async fn upload_pending(root: &Path, settings: &Settings) -> Result<()> {
+pub(crate) async fn read_pending(root: &Path) -> Option<(CrashReport, Vec<u8>)> {
     let path = root.join(PENDING_REPORT);
-    let original = match tokio::fs::read(&path).await {
-        Ok(original) => original,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(!original.is_empty() && original.len() < MAX_CRASH_BYTES, "Invalid pending crash report size");
-    let report: CrashReport = serde_json::from_slice(&original).context("Invalid pending crash report")?;
-    let encoded = serde_json::to_vec(&report)?;
-    ensure!(encoded.len() < MAX_CRASH_BYTES, "Invalid pending crash report size");
-    let response = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()?
-        .post(crate::net::endpoint(settings, &["v1", "telemetry", "crash"])?)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(encoded)
-        .send().await?;
-    if !response.status().is_success() { bail!("Crash upload failed with HTTP {}", response.status()); }
+    let original = tokio::fs::read(&path).await.ok()?;
+    if original.is_empty() || original.len() >= MAX_CRASH_BYTES { return None; }
+    let report: CrashReport = serde_json::from_slice(&original).ok()?;
+    Some((report, original))
+}
+
+pub(crate) async fn clear_pending_if_matching(root: &Path, original: &[u8]) -> Result<()> {
+    let path = root.join(PENDING_REPORT);
     match tokio::fs::read(&path).await {
         Ok(current) if current == original => tokio::fs::remove_file(path).await?,
         Ok(_) => {},

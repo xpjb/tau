@@ -1,9 +1,13 @@
 use super::*;
-use axum::{Router, body::Bytes, http::{HeaderMap, StatusCode}, routing::post};
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::Arc;
+use tau_net::{
+    PROTOCOL_VERSION, ServerMessage,
+    quic::Server,
+    sync::{ControlClient, ControlServer, StreamKind},
+};
 
 #[tokio::test]
-async fn private_diagnostics_survive_bounded_restart_upload_retries() {
+async fn private_diagnostics_upload_over_quic_control_without_leaking_secrets() {
     let root = tempfile::tempdir().unwrap();
     let first_secret = "private chat and bearer token";
     record(root.path(), "rust.panic", first_secret, Some(("src/main.rs", 42)), false);
@@ -29,38 +33,42 @@ async fn private_diagnostics_survive_bounded_restart_upload_retries() {
     assert_eq!(parsed[0].file_name.as_deref(), Some("C:\\src\\ui.rs"));
     assert_eq!(parsed[0].line_number, 91);
 
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let received = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<u8>)>::new()));
-    let route_attempts = attempts.clone();
-    let route_received = received.clone();
-    let app = Router::new().route("/v1/telemetry/crash", post(move |headers: HeaderMap, body: Bytes| {
-        let attempts = route_attempts.clone();
-        let received = route_received.clone();
-        async move {
-            received.lock().unwrap().push((headers.get("authorization").and_then(|value| value.to_str().ok()).map(str::to_owned), body.to_vec()));
-            if attempts.fetch_add(1, Ordering::SeqCst) == 0 { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::NO_CONTENT }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap());
+    let address = server.addr().unwrap();
+    let srv = server.clone();
+    let task = tokio::spawn(async move {
+        if let Some(pending) = srv.accept().await {
+            let Ok(conn) = pending.finish().await else { return; };
+            if let Ok((StreamKind::Control, mut stream)) = conn.accept().await {
+                let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: "fixture".into(),
+                    lineage: Some("fixture".into()),
+                }))).await;
+                while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
+                    if let ControlClient::CrashReport(report) = frame {
+                        let _ = tx.send(*report);
+                        let _ = stream.send_json(&ControlServer::CrashAck { ok: true, error: None }).await;
+                        break;
+                    }
+                }
+            }
         }
-    }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let settings = Settings { server_url:format!("http://{address}"), };
-
-    assert!(upload_pending(root.path(), &settings).await.is_err());
-    assert_eq!(std::fs::read(&pending).unwrap(), first, "A failed upload must remain pending");
-    upload_pending(root.path(), &settings).await.unwrap();
-    assert!(!pending.exists());
+    });
+    let cache = crate::replica::Cache::open(&root.path().join("cache.sqlite3")).unwrap();
+    let settings = crate::store::Settings { server_url: format!("http://{address}") };
+    let net = crate::net::Network::start_cached(settings, Arc::new(|| {}), cache, root.path().to_path_buf());
+    let uploaded = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(uploaded.report_id, report.report_id);
+    assert!(!serde_json::to_string(&uploaded).unwrap().contains(first_secret));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while pending.exists() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.unwrap();
     assert!(local.exists(), "Uploading telemetry must not erase the private local trace");
-    let received = received.lock().unwrap();
-    assert_eq!(received.len(), 2);
-    for (authorization, body) in received.iter() {
-        assert!(authorization.is_none());
-        let uploaded: CrashReport = serde_json::from_slice(body).unwrap();
-        assert_eq!(uploaded.report_id, report.report_id);
-        assert!(!String::from_utf8_lossy(body).contains(first_secret));
-    }
-    drop(received);
-    server.abort();
+    drop(net);
+    task.abort();
+    server.shutdown().await;
 
     let hook_root = tempfile::tempdir().unwrap();
     install(hook_root.path().to_owned());

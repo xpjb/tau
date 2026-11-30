@@ -1,11 +1,3 @@
-use axum::{
-    Router,
-    extract::{State, WebSocketUpgrade},
-    response::IntoResponse,
-    routing::get,
-};
-use futures_util::SinkExt;
-use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
@@ -18,7 +10,37 @@ use tau_frontend::{
     store::{Delivery, Settings, Store},
     net::{Command, Event as NetworkEvent, Network},
 };
-use tau_net::*;
+use tau_net::{
+    *,
+    quic::{Connection, Server, Stream},
+    sync::{ControlClient, ControlServer, StreamKind},
+};
+
+fn spawn_control_peer<F, Fut>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(Connection, Stream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), None, None).unwrap());
+    let address = server.addr().unwrap();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        while let Some(pending) = server.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = pending.finish().await else { return; };
+                while let Ok((kind, stream)) = conn.accept().await {
+                    if kind == StreamKind::Control {
+                        let handler = handler.clone();
+                        let conn = conn.clone();
+                        tokio::spawn(async move { handler(conn, stream).await });
+                    }
+                }
+            });
+        }
+    });
+    (address, task)
+}
 
 
 fn chat_model(c: &Controller, id: &str) -> Option<SessionModel> {
@@ -72,7 +94,7 @@ fn offline_draft_model_topic_and_send_survive_restart() {
         id: id.clone(), project_id: topic.clone(), title: "Work chat".into(),
         status: SessionStatus::Idle, detail: None, context_usage: None,
         model: Some(chosen.clone()), thinking_level: None,
-        parent_id: None, created_at_ms: 1, updated_at_ms: 1,
+        parent_id: None, created_at_ms: 1, updated_at_ms: 1, head_seq: 0,
     }]).unwrap();
     assert!(c.account.draft_chat.is_none());
     assert_eq!(c.account.selected_project, GENERAL_PROJECT_ID, "Server confirmation cannot switch the current topic");
@@ -94,39 +116,44 @@ async fn lost_ack_survives_restart_without_replay_and_reconciles_by_id() {
         id: Arc<Mutex<Option<String>>>,
         deliver: Arc<std::sync::atomic::AtomicBool>,
     }
-    async fn ws(State(peer): State<Peer>, ws: WebSocketUpgrade) -> impl IntoResponse {
-        ws.on_upgrade(move|mut socket|async move {
-        socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&tau_net::ServerMessage::Hello { protocol_version:tau_net::PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into()) }).unwrap().into())).await.unwrap();
-        while let Some(Ok(axum::extract::ws::Message::Text(text)))=socket.recv().await {
-            let request:Value=serde_json::from_str(&text).unwrap();
-            match request["type"].as_str().unwrap() {
-                "prompt"=>{peer.prompts.fetch_add(1,Ordering::SeqCst);*peer.id.lock().unwrap()=Some(request["id"].as_str().unwrap().into());let _=socket.close().await;return;}
-                "get_session"=>{
-                    socket.send(axum::extract::ws::Message::Text(json!({"type":"response","requestId":request["id"],"ok":true,"uncertain":false}).to_string().into())).await.unwrap();
-                }
-                "get_receipts"=>{
-                    if peer.deliver.load(Ordering::SeqCst) {
-                        socket.send(axum::extract::ws::Message::Text(json!({"type":"receipts","sessionId":"chat","reports":[{
-                            "id":peer.id.lock().unwrap().clone().unwrap(),"accepted":true,"complete":true,"error":null,"notice":null
-                        }]}).to_string().into())).await.unwrap();
-                    }
-                }
-                _=>{},
-            }
-        }
-    })
-    }
     let peer = Peer {
         prompts: Arc::new(AtomicUsize::new(0)),
         id: Arc::new(Mutex::new(None)),
         deliver: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new()
-        .route("/v1/ws", get(ws))
-        .with_state(peer.clone());
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let handler_peer = peer.clone();
+    let (address, task) = spawn_control_peer(move |conn, mut stream| {
+        let peer = handler_peer.clone();
+        async move {
+            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+            }))).await;
+            while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
+                let ControlClient::Request(req) = frame else { continue; };
+                match req.command {
+                    ClientCommand::Prompt { .. } => {
+                        peer.prompts.fetch_add(1, Ordering::SeqCst);
+                        *peer.id.lock().unwrap() = Some(req.id);
+                        conn.close("drop-ack");
+                        return;
+                    }
+                    ClientCommand::GetSession { .. } => {
+                        let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::success(req.id, Some("chat".into()), None)))).await;
+                    }
+                    ClientCommand::GetReceipts { .. } => {
+                        if peer.deliver.load(Ordering::SeqCst) {
+                            let id = peer.id.lock().unwrap().clone().unwrap();
+                            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Receipts {
+                                session_id: "chat".into(),
+                                reports: vec![OperationReceipt { id, accepted: true, complete: true, error: None, notice: None }],
+                            }))).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().into()).unwrap();
     store
@@ -177,18 +204,18 @@ async fn lost_ack_survives_restart_without_replay_and_reconciles_by_id() {
 
 #[tokio::test]
 async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
-    use futures_util::StreamExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let count = seen.clone();
-    let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            r#"{"type":"hello","protocolVersion":999,"daemonVersion":"future"}"#.into(),
-        )).await.unwrap();
-        while let Some(Ok(_)) = ws.next().await { count.fetch_add(1, Ordering::SeqCst); }
+    let (address, server) = spawn_control_peer(move |_conn, mut stream| {
+        let count = count.clone();
+        async move {
+            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                protocol_version: 999, daemon_version: "future".into(), lineage: None,
+            }))).await;
+            while let Ok(Some(_)) = stream.recv_json::<ControlClient>().await {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     });
     let mut n = Network::start(Settings { server_url: format!("http://{address}") }, Arc::new(|| {}));
     n.send(Command::Request {
@@ -203,17 +230,17 @@ async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     drop(n); server.abort();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&tau_net::ServerMessage::Hello {
-            protocol_version: tau_net::PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
-        }).unwrap().into())).await.unwrap();
-        let request: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-        assert_eq!(request["type"], "list_sessions");
-        assert_eq!(request["id"], "current");
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (address, server) = spawn_control_peer(move |_conn, mut stream| {
+        let done_tx = done_tx.clone();
+        async move {
+            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+            }))).await;
+            if let Ok(Some(ControlClient::Request(req))) = stream.recv_json::<ControlClient>().await {
+                let _ = done_tx.send(req);
+            }
+        }
     });
     let mut n = Network::start(Settings { server_url: format!("http://{address}") }, Arc::new(|| {}));
     assert!(matches!(tokio::time::timeout(Duration::from_secs(3), n.events.recv()).await.unwrap(), Some(NetworkEvent::Connecting { attempt: 1, .. })));
@@ -225,7 +252,10 @@ async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
         n.send(Command::Request { epoch, request: ClientRequest { id: id.into(), command } }).unwrap();
     }
     assert!(matches!(tokio::time::timeout(Duration::from_secs(3), n.events.recv()).await.unwrap().unwrap(), NetworkEvent::NotSent(id, _) if id == "stale"));
-    tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+    let req = tokio::time::timeout(Duration::from_secs(3), done_rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(req.command, ClientCommand::ListSessions));
+    assert_eq!(req.id, "current");
+    drop(n); server.abort();
 }
 
 #[test]
@@ -260,24 +290,31 @@ async fn generic_control_outbox_recovers_original_outcome_without_reexecuting_af
     struct Peer {request:Arc<Mutex<Option<ClientRequest>>>,mutations:Arc<AtomicUsize>}
     let peer=Peer {request:Arc::new(Mutex::new(None)),mutations:Arc::new(AtomicUsize::new(0))};
     let counted=peer.clone();
-    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
-    let app=Router::new().route("/v1/ws",get(move |ws:WebSocketUpgrade| {let peer=peer.clone();async move {ws.on_upgrade(move |mut socket|async move {
-        socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&ServerMessage::Hello {protocol_version:PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into())}).unwrap().into())).await.unwrap();
-        while let Some(Ok(frame))=socket.recv().await {
-            let axum::extract::ws::Message::Text(text)=frame else {continue;};
-            let request:ClientRequest=serde_json::from_str(&text).unwrap();
-            match &request.command {
-                ClientCommand::RenameSession {..}=>{peer.mutations.fetch_add(1,Ordering::SeqCst);*peer.request.lock().unwrap()=Some(request);let _=socket.close().await;return;}
-                ClientCommand::GetOperation {operation_id}=>{
-                    let saved=peer.request.lock().unwrap().clone().unwrap();assert_eq!(&saved.id,operation_id);
-                    let response=ServerMessage::Operation {operation_id:operation_id.clone(),registered:true,response:Some(Box::new(ServerMessage::success(saved.id,Some("chat".into()),None)))};
-                    socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&response).unwrap().into())).await.unwrap();
+    let (address,server)=spawn_control_peer(move |conn,mut stream| {
+        let peer=peer.clone();
+        async move {
+            let _=stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                protocol_version:PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into()),
+            }))).await;
+            while let Ok(Some(frame))=stream.recv_json::<ControlClient>().await {
+                let ControlClient::Request(request)=frame else {continue;};
+                match &request.command {
+                    ClientCommand::RenameSession {..}=>{
+                        peer.mutations.fetch_add(1,Ordering::SeqCst);
+                        *peer.request.lock().unwrap()=Some(request);
+                        conn.close("drop-ack");
+                        return;
+                    }
+                    ClientCommand::GetOperation {operation_id}=>{
+                        let saved=peer.request.lock().unwrap().clone().unwrap();assert_eq!(&saved.id,operation_id);
+                        let response=ServerMessage::Operation {operation_id:operation_id.clone(),registered:true,response:Some(Box::new(ServerMessage::success(saved.id,Some("chat".into()),None)))};
+                        let _=stream.send_json(&ControlServer::Message(Box::new(response))).await;
+                    }
+                    _=>{},
                 }
-                _=>{},
             }
         }
-    })}}));
-    let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+    });
     let root=tempfile::tempdir().unwrap();let store=Store::open(root.path().into()).unwrap();
     store.put("","settings",&Settings {server_url:format!("http://{address}"),}).unwrap();
     let mut c=Controller::new(store,Arc::new(||{})).unwrap();
@@ -305,21 +342,18 @@ fn failed_attachment_commit_is_clean_and_explicit_remove_frees_only_unreferenced
 async fn missing_receipt_retries_original_intent_in_order_after_restart_in_another_chat() {
     let attempts = Arc::new(Mutex::new(Vec::<ClientRequest>::new()));
     let seen = attempts.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new().route("/v1/ws", get(move |ws: WebSocketUpgrade| {
+    let (address, server) = spawn_control_peer(move |conn, mut stream| {
         let seen = seen.clone();
-        async move { ws.on_upgrade(move |mut socket| async move {
-            socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&ServerMessage::Hello {
+        async move {
+            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
                 protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
-            }).unwrap().into())).await.unwrap();
-            while let Some(Ok(frame)) = socket.recv().await {
-                let axum::extract::ws::Message::Text(text) = frame else { continue; };
-                let request: ClientRequest = serde_json::from_str(&text).unwrap();
+            }))).await;
+            while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
+                let ControlClient::Request(request) = frame else { continue; };
                 let response = match request.command.clone() {
                     ClientCommand::Prompt { session_id, .. } => {
                         let first = { let mut seen = seen.lock().unwrap(); seen.push(request.clone()); seen.len() == 1 };
-                        if first { let _ = socket.close().await; return; }
+                        if first { conn.close("drop-first"); return; }
                         ServerMessage::Receipts { session_id, reports: vec![OperationReceipt {
                             id: request.id, accepted: true, complete: true, error: None, notice: None,
                         }] }
@@ -332,11 +366,10 @@ async fn missing_receipt_retries_original_intent_in_order_after_restart_in_anoth
                     ClientCommand::GetSession { session_id } => ServerMessage::success(request.id, Some(session_id), None),
                     _ => continue,
                 };
-                if socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&response).unwrap().into())).await.is_err() { return; }
+                if stream.send_json(&ControlServer::Message(Box::new(response))).await.is_err() { return; }
             }
-        }) }
-    }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        }
+    });
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path().into()).unwrap();
     store.put("", "settings", &Settings { server_url: format!("http://{address}"), }).unwrap();
@@ -372,24 +405,21 @@ async fn missing_receipt_retries_original_intent_in_order_after_restart_in_anoth
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_prompt_and_local_selection_do_not_wait_for_any_create_or_catalog_response() {
     let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new().route("/v1/ws", get(move |ws: WebSocketUpgrade| {
+    let (address, server) = spawn_control_peer(move |_conn, mut stream| {
         let sent = sent.clone();
-        async move { ws.on_upgrade(move |mut socket| async move {
-            socket.send(axum::extract::ws::Message::Text(serde_json::to_string(&ServerMessage::Hello {
+        async move {
+            let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
                 protocol_version: PROTOCOL_VERSION, daemon_version: "gated-fixture".into(), lineage: Some("same-source".into()),
-            }).unwrap().into())).await.unwrap();
+            }))).await;
             // Deliberately send no catalogue, create receipt, session list or
             // prompt response. Everything below must work on the local first frame.
-            while let Some(Ok(frame)) = socket.recv().await {
-                if let axum::extract::ws::Message::Text(text) = frame {
-                    let _ = sent.send(serde_json::from_str::<ClientRequest>(&text).unwrap());
+            while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
+                if let ControlClient::Request(req) = frame {
+                    let _ = sent.send(req);
                 }
             }
-        }) }
-    }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        }
+    });
     let root = tempfile::tempdir().unwrap(); let store = Store::open(root.path().into()).unwrap();
     store.put("", "settings", &Settings { server_url: format!("http://{address}"), }).unwrap();
     let mut c = Controller::new(store, Arc::new(|| {})).unwrap();

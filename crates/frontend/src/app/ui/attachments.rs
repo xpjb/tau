@@ -362,7 +362,7 @@ pub(in crate::app) struct AttachmentBrowser {
     form: super::controls::Controls<BrowserChoice>,
     bounds: Rect,
     binding: Option<(String, Option<String>, String)>,
-    history_attempt: Option<(String, String, tau_net::blocks::FeedPosition, u64)>,
+    history_attempt: Option<(String, String, u64, u64)>,
     pub interests: BTreeSet<String>,
 }
 impl AttachmentBrowser {
