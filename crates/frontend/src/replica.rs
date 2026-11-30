@@ -14,7 +14,7 @@ use tau_net::{
 };
 
 const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const CACHE_SCHEMA: u32 = 2;
+const CACHE_SCHEMA: u32 = 3;
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct View {
@@ -79,13 +79,29 @@ impl Cache {
         let lease = lease_opts.open(path.with_extension("cache.lock"))?;
         let db = open_conn(path, false)?;
         let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != CACHE_SCHEMA {
-            // Disposable cache: drop any pre-QUIC block-store tables cleanly.
+        let has_cache_meta: bool = db
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cache_meta'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if version != CACHE_SCHEMA || !has_cache_meta {
+            // Disposable cache: drop any pre-QUIC block-store tables in FK-safe order.
             db.execute_batch(
-                "DROP TABLE IF EXISTS block_chunks;
+                "DROP TABLE IF EXISTS block_parts;
+                 DROP TABLE IF EXISTS block_cache_access;
+                 DROP TABLE IF EXISTS block_cache_tombstones;
+                 DROP TABLE IF EXISTS block_cache_feeds;
                  DROP TABLE IF EXISTS block_changes;
+                 DROP TABLE IF EXISTS block_chunks;
                  DROP TABLE IF EXISTS blocks;
+                 DROP TABLE IF EXISTS block_usage;
+                 DROP TABLE IF EXISTS block_metadata_usage;
+                 DROP TABLE IF EXISTS block_limits;
                  DROP TABLE IF EXISTS block_state;
+                 DROP TABLE IF EXISTS replica_epoch;
                  DROP TABLE IF EXISTS cache_meta;
                  DROP TABLE IF EXISTS cached_sessions;
                  DROP TABLE IF EXISTS cached_events;
@@ -93,7 +109,7 @@ impl Cache {
                  CREATE TABLE cached_sessions(session_id TEXT PRIMARY KEY, head_seq INTEGER NOT NULL, queue TEXT NOT NULL, before_order INTEGER);
                  CREATE TABLE cached_events(session_id TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id, position));
                  CREATE INDEX cached_events_id ON cached_events(session_id, id);
-                 PRAGMA user_version = 2;",
+                 PRAGMA user_version = 3;",
             )?;
         }
         let reader = open_conn(path, true)?;

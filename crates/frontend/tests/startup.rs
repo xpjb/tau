@@ -91,3 +91,38 @@ fn authored_migration_preserves_work_and_rejects_a_future_version() {
     assert_eq!(db.query_row("SELECT value FROM local WHERE key='draft'", [], |r| r.get::<_, String>(0)).unwrap(), "\"keep this through migration\"");
     assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).unwrap(), 999);
 }
+
+
+#[test]
+fn pre_quic_v2_block_cache_migrates_cleanly_to_domain_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("legacy.sqlite3");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE block_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), lineage TEXT NOT NULL);
+             CREATE TABLE blocks(scope TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(scope, id));
+             CREATE TABLE block_chunks(hash TEXT PRIMARY KEY, data BLOB NOT NULL);
+             CREATE TABLE block_parts(
+                 scope TEXT NOT NULL, id TEXT NOT NULL, hash TEXT NOT NULL REFERENCES block_chunks(hash),
+                 FOREIGN KEY(scope, id) REFERENCES blocks(scope, id) ON DELETE CASCADE
+             );
+             CREATE TABLE block_cache_access(
+                 scope TEXT NOT NULL, id TEXT NOT NULL,
+                 FOREIGN KEY(scope, id) REFERENCES blocks(scope, id) ON DELETE CASCADE
+             );
+             CREATE TABLE replica_epoch(singleton INTEGER PRIMARY KEY, epoch INTEGER NOT NULL);
+             INSERT INTO blocks VALUES('chat', 'b1');
+             INSERT INTO block_chunks VALUES('h1', X'01');
+             INSERT INTO block_parts VALUES('chat', 'b1', 'h1');
+             INSERT INTO block_cache_access VALUES('chat', 'b1');
+             PRAGMA user_version = 2;",
+        ).unwrap();
+    }
+    let cache = Cache::open(&path).unwrap();
+    cache.configure("lin-1").unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).unwrap(), 3);
+    assert_eq!(db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get::<_, String>(0)).unwrap(), "lin-1");
+}

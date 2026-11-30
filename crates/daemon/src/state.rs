@@ -121,23 +121,37 @@ impl StateStore {
                 if !has_head_seq {
                     tx.execute_batch("ALTER TABLE sessions ADD COLUMN head_seq INTEGER NOT NULL DEFAULT 0;")?;
                 }
-                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_seq ON events(session_id,seq);
-                    DROP TABLE IF EXISTS block_chunks;
+                // Drop legacy block-store tables in FK-safe order (children before parents).
+                tx.execute_batch("DROP TABLE IF EXISTS block_parts;
+                    DROP TABLE IF EXISTS block_cache_access;
+                    DROP TABLE IF EXISTS block_cache_tombstones;
+                    DROP TABLE IF EXISTS block_cache_feeds;
                     DROP TABLE IF EXISTS block_changes;
+                    DROP TABLE IF EXISTS block_chunks;
                     DROP TABLE IF EXISTS blocks;
-                    DROP TABLE IF EXISTS block_state;
-                    PRAGMA user_version=6;")?;
+                    DROP TABLE IF EXISTS block_usage;
+                    DROP TABLE IF EXISTS block_metadata_usage;
+                    DROP TABLE IF EXISTS block_limits;
+                    DROP TABLE IF EXISTS block_state;")?;
                 // Seed monotonic seq for any pre-v6 events so since_seq sync works immediately.
                 let mut seq: u64 = tx.query_row("SELECT sequence FROM sync_state WHERE singleton=1", [], |r| r.get(0))?;
                 let rows: Vec<(String, u64)> = tx.prepare("SELECT session_id,position FROM events WHERE seq=0 ORDER BY session_id,position")?
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
-                for (session_id, pos) in rows {
-                    seq += 1;
-                    tx.execute("UPDATE events SET seq=?3 WHERE session_id=?1 AND position=?2", params![session_id, pos, seq])?;
-                    tx.execute("UPDATE sessions SET head_seq=?2 WHERE id=?1 AND head_seq<?2", params![session_id, seq])?;
+                {
+                    let mut update_event = tx.prepare("UPDATE events SET seq=?3 WHERE session_id=?1 AND position=?2")?;
+                    for (session_id, pos) in rows {
+                        seq += 1;
+                        update_event.execute(params![session_id, pos, seq])?;
+                    }
                 }
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_seq ON events(session_id,seq);")?;
+                tx.execute(
+                    "UPDATE sessions SET head_seq=MAX(head_seq, COALESCE((SELECT MAX(seq) FROM events WHERE events.session_id=sessions.id), 0))",
+                    [],
+                )?;
                 tx.execute("UPDATE sync_state SET sequence=?1 WHERE singleton=1", [seq])?;
+                tx.execute_batch("PRAGMA user_version=6;")?;
                 tx.commit()?;
             }
             #[cfg(all(unix, not(test)))] if let Some(parent) = location.parent() { std::fs::File::open(parent)?.sync_all()?; }
