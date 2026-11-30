@@ -73,7 +73,7 @@ def bump(version):
 
 
 def fingerprint(stage):
-    common = ['Cargo.toml', 'Cargo.lock', '.cargo/', 'rust-toolchain', 'crates/block-store/', 'crates/net/', 'crates/code-viewer/', 'scripts/beta-release.py']
+    common = ['Cargo.toml', 'Cargo.lock', '.cargo/', 'rust-toolchain', 'crates/net/', 'crates/code-viewer/', 'scripts/beta-release.py']
     paths = {
         'windows': common + ['crates/frontend/', 'crates/windows/', 'scripts/build-windows.sh'],
         'android': common + ['crates/frontend/', 'assets/android-signing.sha256', 'scripts/build-android.sh'],

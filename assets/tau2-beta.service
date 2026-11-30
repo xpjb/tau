@@ -10,8 +10,7 @@ Group=root
 WorkingDirectory=/root
 Environment=HOME=/root
 Environment=PATH=/usr/local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/bin
-Environment=TAU_BIND=127.0.0.1:8791
-Environment=TAU_TRANSFER_BIND=127.0.0.1:8792
+Environment=TAU_BIND=127.0.0.1:8789
 Environment=RUST_LOG=info
 Environment=TOKIO_WORKER_THREADS=2
 Environment=CARGO_BUILD_JOBS=1

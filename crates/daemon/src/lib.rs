@@ -81,4 +81,20 @@ pub async fn export_history(config: Config, session: &str, destination: &std::pa
         .await
 }
 
+pub async fn probe_health(address: &str) -> Result<String> {
+    let addr: std::net::SocketAddr = address.parse().context("Probe address must be IP:port")?;
+    let client = tau_net::quic::Client::bind()?;
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let conn = client.connect(addr).await?;
+        let mut ctrl = conn.open(tau_net::sync::StreamKind::Control).await?;
+        let frame = ctrl.recv_json::<tau_net::sync::ControlServer>().await?.context("No hello from daemon")?;
+        conn.close("probe");
+        let tau_net::sync::ControlServer::Message(msg) = frame else { bail!("Unexpected hello frame"); };
+        let tau_net::ServerMessage::Hello { protocol_version, daemon_version, .. } = *msg else { bail!("Expected Hello"); };
+        Ok::<_, anyhow::Error>(serde_json::json!({ "version": daemon_version, "protocolVersion": protocol_version }).to_string())
+    }).await.context("Health probe timed out")?;
+    client.shutdown().await;
+    res
+}
+
 pub mod maintenance;

@@ -60,7 +60,7 @@ print(v4 if v4 in local else '127.0.0.1', v6 if v6 in local else '::1')
 PY
 )
 install -d -m 0755 /etc/systemd/system/tau2-beta.service.d
-printf '[Service]\nEnvironment=TAU_TRANSFER_BIND=%s:8792\nEnvironment=TAU_TRANSFER_BIND_V6=[%s]:8792\n' "$bind4" "$bind6" > /etc/systemd/system/tau2-beta.service.d/native-bind.conf.new
+printf '[Service]\nEnvironment=TAU_BIND=%s:8789\nEnvironment=TAU_BIND_V6=[%s]:8789\n' "$bind4" "$bind6" > /etc/systemd/system/tau2-beta.service.d/native-bind.conf.new
 chmod 0644 /etc/systemd/system/tau2-beta.service.d/native-bind.conf.new
 mv /etc/systemd/system/tau2-beta.service.d/native-bind.conf.new /etc/systemd/system/tau2-beta.service.d/native-bind.conf
 systemctl stop tau2-beta.service
@@ -72,7 +72,7 @@ systemctl enable tau2-beta.service
 systemctl restart tau2-beta.service
 health=
 for _ in $(seq 1 100); do
-    if health=$(curl --fail --silent --max-time 2 http://127.0.0.1:8791/v1/health); then break; fi
+    if health=$("$artifact" --probe "$bind4:8789" 2>/dev/null); then break; fi
     sleep 0.1
 done
 HEALTH="$health" VERSION="$version" PROTOCOL="$protocol" python3 - <<'PY'
@@ -83,10 +83,10 @@ assert health['protocolVersion'] == int(os.environ['PROTOCOL'])
 PY
 pid=$(systemctl show tau2-beta.service -p MainPID --value)
 cmp -s "$artifact" "/proc/$pid/exe" || { echo 'Running daemon binary does not match the release artifact.' >&2; exit 1; }
-tailscale serve --bg --yes --http=8789 http://127.0.0.1:8791 >/dev/null
+tailscale serve --http=8789 off >/dev/null 2>&1 || true
 stable_after=$(systemctl show tau.service -p MainPID -p ActiveState -p ExecMainStartTimestampMonotonic; sha256sum /usr/local/bin/taud)
 [[ "$stable_after" == "$stable_before" ]] || { echo 'Stable Tau identity changed during deployment.' >&2; exit 1; }
 systemctl --no-pager --full status tau2-beta.service | sed -n '1,12p'
 name=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
-echo "Tau daemon $version / protocol $protocol deployed at http://$name:8789."
+echo "Tau QUIC daemon $version / protocol $protocol deployed at quic://$name:8789."
 echo 'Stable Tau was not modified.'

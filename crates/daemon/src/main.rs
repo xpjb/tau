@@ -28,7 +28,13 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS, Err(error) => { error!(%error,"History export failed"); ExitCode::FAILURE }
         };
     }
-    if !args.is_empty() { error!("Usage: taud [--login-codex | --export-session ID PATH | --rotate-lineage DATABASE]"); return ExitCode::FAILURE; }
+    if args.len() == 2 && args[0] == "--probe" {
+        return match taud::probe_health(&args[1]).await {
+            Ok(json) => { println!("{json}"); ExitCode::SUCCESS }
+            Err(error) => { error!(%error, "Health probe failed"); ExitCode::FAILURE }
+        };
+    }
+    if !args.is_empty() { error!("Usage: taud [--login-codex | --export-session ID PATH | --rotate-lineage DATABASE | --probe ADDR]"); return ExitCode::FAILURE; }
 
     let config = match taud::Config::from_env() {
         Ok(config) => config,

@@ -88,6 +88,7 @@ pub async fn serve(config: Config, manager: AgentManager, server: Server) -> Res
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
+            _ = connections.join_next(), if !connections.is_empty() => {}
             incoming = server.accept() => {
                 let Some(pending) = incoming else { break };
                 let state = state.clone();
@@ -110,23 +111,26 @@ pub async fn serve(config: Config, manager: AgentManager, server: Server) -> Res
 async fn serve_connection(conn: Connection, state: ServerState) {
     let mut streams = tokio::task::JoinSet::new();
     loop {
-        match conn.accept().await {
-            Ok((kind, stream)) => {
-                let state = state.clone();
-                streams.spawn(async move {
-                    let result = match kind {
-                        StreamKind::Control => handle_control(stream, state).await,
-                        StreamKind::Sync => handle_sync(stream, state).await,
-                        StreamKind::Blob => handle_blob(stream, state).await,
-                        StreamKind::Upload => handle_upload(stream, state).await,
-                        StreamKind::Files => handle_files(stream, state).await,
-                    };
-                    if let Err(error) = result && !tau_net::quic::is_connection_error(&error) {
-                        warn!(?kind, %error, "QUIC stream ended with error");
-                    }
-                });
+        tokio::select! {
+            _ = streams.join_next(), if !streams.is_empty() => {}
+            accepted = conn.accept() => match accepted {
+                Ok((kind, stream)) => {
+                    let state = state.clone();
+                    streams.spawn(async move {
+                        let result = match kind {
+                            StreamKind::Control => handle_control(stream, state).await,
+                            StreamKind::Sync => handle_sync(stream, state).await,
+                            StreamKind::Blob => handle_blob(stream, state).await,
+                            StreamKind::Upload => handle_upload(stream, state).await,
+                            StreamKind::Files => handle_files(stream, state).await,
+                        };
+                        if let Err(error) = result && !tau_net::quic::is_connection_error(&error) {
+                            warn!(?kind, %error, "QUIC stream ended with error");
+                        }
+                    });
+                }
+                Err(_) => break,
             }
-            Err(_) => break,
         }
     }
     streams.abort_all();
@@ -189,6 +193,7 @@ async fn handle_control(stream: Stream, state: ServerState) -> Result<()> {
 
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(frame) = recv.recv_json::<ControlClient>().await? {
+        while tasks.try_join_next().is_some() {}
         match frame {
             ControlClient::Ping { seq } => {
                 if priority_tx.send(ControlServer::Pong { seq }).await.is_err() {
@@ -427,7 +432,7 @@ async fn save_crash_report(state: &ServerState, report: CrashReport) -> Result<(
     let valid_id = !report.report_id.is_empty()
         && report.report_id.len() <= 128
         && report.report_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    ensure!(valid_id && report.schema == 1 && !report.platform.is_empty() && !report.exception_class.is_empty(),
+    ensure!(valid_id && matches!(report.schema, 1 | 2) && !report.platform.is_empty() && !report.exception_class.is_empty(),
         "Invalid crash report");
     let mut line = serde_json::to_vec(&json!({
         "receivedAtMs": crate::agent::now_ms(),

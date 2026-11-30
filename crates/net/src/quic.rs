@@ -123,7 +123,22 @@ pub fn is_connection_error(error: &anyhow::Error) -> bool {
         cause.is::<quinn::ConnectionError>()
             || cause.is::<quinn::ReadError>()
             || cause.is::<quinn::WriteError>()
-            || cause.is::<std::io::Error>()
+            || cause.is::<tokio::time::error::Elapsed>()
+            || cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::NotConnected
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable
+                )
+            })
     })
 }
 
@@ -202,7 +217,8 @@ impl Server {
 
 #[derive(Clone)]
 pub struct Client {
-    endpoint: quinn::Endpoint,
+    endpoint_v4: quinn::Endpoint,
+    endpoint_v6: Option<quinn::Endpoint>,
 }
 
 impl Client {
@@ -225,17 +241,22 @@ impl Client {
         let mut client_config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         client_config.transport_config(transport_config()?);
 
-        let bind_addr: SocketAddr = "[::]:0".parse().unwrap();
-        let mut endpoint = quinn::Endpoint::client(bind_addr)
-            .or_else(|_| quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()))?;
-        endpoint.set_default_client_config(client_config);
-        Ok(Self { endpoint })
+        let mut endpoint_v4 = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())
+            .context("Bind IPv4 QUIC client socket")?;
+        endpoint_v4.set_default_client_config(client_config.clone());
+        let endpoint_v6 = quinn::Endpoint::client("[::]:0".parse().unwrap()).ok().map(|mut ep| {
+            ep.set_default_client_config(client_config);
+            ep
+        });
+        Ok(Self { endpoint_v4, endpoint_v6 })
     }
 
     pub async fn connect(&self, addr: SocketAddr) -> Result<Connection> {
-        // If our client endpoint bound IPv4-only or IPv6-only mismatched with addr, bind a matching socket if needed.
-        let inner = self
-            .endpoint
+        let endpoint = match addr {
+            SocketAddr::V4(_) => &self.endpoint_v4,
+            SocketAddr::V6(_) => self.endpoint_v6.as_ref().context("IPv6 QUIC client socket unavailable")?,
+        };
+        let inner = endpoint
             .connect(addr, "tau")?
             .await
             .with_context(|| format!("Connect QUIC to {addr}"))?;
@@ -261,8 +282,14 @@ impl Client {
     }
 
     pub async fn shutdown(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
-        let _ = tokio::time::timeout(SHUTDOWN_DRAIN, self.endpoint.wait_idle()).await;
+        self.endpoint_v4.close(0u32.into(), b"shutdown");
+        if let Some(v6) = &self.endpoint_v6 {
+            v6.close(0u32.into(), b"shutdown");
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_DRAIN, self.endpoint_v4.wait_idle()).await;
+        if let Some(v6) = &self.endpoint_v6 {
+            let _ = tokio::time::timeout(SHUTDOWN_DRAIN, v6.wait_idle()).await;
+        }
     }
 }
 
@@ -311,8 +338,8 @@ impl Connection {
 }
 
 pub struct Stream {
-    pub send: quinn::SendStream,
-    pub recv: quinn::RecvStream,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
 }
 
 pub struct SendHalf(quinn::SendStream);

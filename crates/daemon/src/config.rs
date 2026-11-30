@@ -27,7 +27,6 @@ impl Config {
             .parse()
             .context("TAU_BIND must be an IP address and UDP port")?;
         let bind_v6 = std::env::var("TAU_BIND_V6")
-            .or_else(|_| std::env::var("TAU_TRANSFER_BIND_V6"))
             .ok()
             .map(|value| value.parse())
             .transpose()

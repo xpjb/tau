@@ -212,7 +212,17 @@ impl StateStore {
             let mut q = db.prepare("SELECT data FROM queue WHERE session_id=?1 ORDER BY position")?;
             queue.requests = q.query_map([&id], |r| r.get::<_, String>(0))?
                 .map(|raw| Ok(serde_json::from_str(&raw?)?)).collect::<Result<_>>()?;
-            let (full, events, before_order) = if since_seq == 0 {
+            let delta = if since_seq > 0 {
+                let mut stmt = db.prepare("SELECT data FROM events WHERE session_id=?1 AND seq>?2 ORDER BY position ASC LIMIT ?3")?;
+                let rows: Vec<String> = stmt.query_map(params![id, since_seq, (limit + 1) as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                (rows.len() <= limit).then_some(rows)
+            } else {
+                None
+            };
+            let (full, events, before_order) = if let Some(rows) = delta {
+                let events = rows.into_iter().map(|s| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
+                (false, events, None)
+            } else {
                 let mut stmt = db.prepare("SELECT position,data FROM events WHERE session_id=?1 ORDER BY position DESC LIMIT ?2")?;
                 let mut rows: Vec<(u64, String)> = stmt.query_map(params![id, (limit + 1) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?;
@@ -222,11 +232,6 @@ impl StateStore {
                 let before_order = has_more.then(|| rows.first().map(|(pos, _)| *pos)).flatten();
                 let events = rows.into_iter().map(|(_, s)| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
                 (true, events, before_order)
-            } else {
-                let mut stmt = db.prepare("SELECT data FROM events WHERE session_id=?1 AND seq>?2 ORDER BY position ASC")?;
-                let rows: Vec<String> = stmt.query_map(params![id, since_seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-                let events = rows.into_iter().map(|s| Ok(serde_json::from_str::<Event>(&s)?.truncated_for_wire())).collect::<Result<Vec<_>>>()?;
-                (false, events, None)
             };
             Ok(tau_net::sync::ChatSync { session_id: id, lineage, head_seq, full, events, queue, before_order })
         }).await
