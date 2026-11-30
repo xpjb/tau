@@ -71,7 +71,7 @@ systemctl daemon-reload
 systemctl enable tau2-beta.service
 systemctl restart tau2-beta.service
 health=
-for _ in $(seq 1 100); do
+for _ in $(seq 1 600); do
     if health=$("$artifact" --probe "$bind4:8789" 2>/dev/null); then break; fi
     sleep 0.1
 done
