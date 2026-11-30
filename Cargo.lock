@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "tau-frontend"
-version = "0.7.28"
+version = "0.7.29"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "taud"
-version = "0.7.28"
+version = "0.7.29"
 dependencies = [
  "anyhow",
  "axum",
