@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 import urllib.request
@@ -127,6 +128,16 @@ for line in sys.stdin:
     else:
         raise AssertionError(request)
     if (method == "session/prompt" and host_tools) or call == "permission":
+        if text == "silent turn":
+            time.sleep(1.2)
+            update("agent_message_chunk", content={"type": "text", "text": "Finished silent turn"})
+            send(id=prompt_id, result={"stopReason": "end_turn"})
+            continue
+        if text == "exit with leaked stdout":
+            subprocess.Popen(["sleep", "30"], stdout=sys.stdout)
+            sys.stderr.write("boom\n")
+            sys.stderr.flush()
+            os._exit(1)
         if host_tools:
             update("tool_call_update", toolCallId="fixture", status="completed", rawOutput={"exit_code": 0, "output": "Fixture shell output\nExit code: 0"})
         else:

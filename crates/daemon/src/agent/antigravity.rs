@@ -173,7 +173,6 @@ pub(crate) struct Client {
     next_id: u64,
     resume: bool,
     close: bool,
-    idle: Duration,
 }
 
 #[derive(Debug)]
@@ -190,7 +189,7 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 impl Client {
-    pub(crate) async fn connect(config: &Config, idle: Duration, cancel: &CancellationToken) -> Result<Self> {
+    pub(crate) async fn connect(config: &Config, cancel: &CancellationToken) -> Result<Self> {
         ensure!(!cancel.is_cancelled(), "Antigravity run stopped");
         let bin = config.antigravity_bin.as_ref().context("Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon")?;
         let mut command = Command::new(bin);
@@ -241,7 +240,7 @@ impl Client {
             group: super::ProcessGroup(child.id()),
             stdin: Some(child.stdin.take().context("Antigravity has no stdin")?),
             stdout: FramedRead::new(child.stdout.take().context("Antigravity has no stdout")?, LinesCodec::new_with_max_length(FRAME_LIMIT)),
-            stderr, child, next_id: 0, resume: false, close: false, idle,
+            stderr, child, next_id: 0, resume: false, close: false,
         };
         let init = client.rpc("initialize", json!({"protocolVersion":1,"clientCapabilities":{},
             "clientInfo":{"name":"tau","version":env!("CARGO_PKG_VERSION")}}), cancel, None).await?;
@@ -296,20 +295,23 @@ impl Client {
         self.next_id += 1;
         let id = self.next_id;
         let session = params["sessionId"].as_str().map(str::to_owned);
-        let mut deadline = Instant::now() + if turn.is_some() { self.idle } else { SETUP_TIMEOUT };
+        let send_deadline = Instant::now() + SETUP_TIMEOUT;
+        let mut deadline = if turn.is_some() { None } else { Some(send_deadline) };
         tokio::select! { biased;
             _ = cancel.cancelled() => bail!("Antigravity run stopped"),
-            result = self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}), deadline) => result?,
+            result = self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}), send_deadline) => result?,
         }
         let mut stopping = false;
+        let mut child_exited = false;
         let mut paint = Instant::now();
         loop {
             let line = tokio::select! { biased;
                 _ = cancel.cancelled(), if !stopping => {
                     if turn.is_none() { bail!("Antigravity run stopped"); }
                     stopping = true;
-                    deadline = Instant::now() + STOP_TIMEOUT;
-                    self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}), deadline).await?;
+                    let stop_deadline = Instant::now() + STOP_TIMEOUT;
+                    deadline = Some(stop_deadline);
+                    self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}), stop_deadline).await?;
                     continue;
                 }
                 _ = sleep_until(paint), if !stopping && turn.as_ref().is_some_and(|turn| turn.dirty) => {
@@ -319,10 +321,15 @@ impl Client {
                     paint = Instant::now() + Duration::from_millis(50);
                     continue;
                 }
-                result = timeout_at(deadline, self.stdout.next()) => {
+                result = async {
+                    match deadline {
+                        Some(at) => timeout_at(at, self.stdout.next()).await,
+                        None => Ok(self.stdout.next().await),
+                    }
+                } => {
                     match result {
-                        Err(_) => bail!("{}", if stopping { "Antigravity did not confirm Stop" } else { "Antigravity stopped responding" }),
-                        Ok(None) => {
+                        Err(_) if !child_exited => bail!("{}", if stopping { "Antigravity did not confirm Stop" } else { "Antigravity stopped responding" }),
+                        Ok(None) | Err(_) => {
                             let tail = String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|e| e.into_inner())).trim().to_owned();
                             if tail.is_empty() { bail!("Antigravity exited before its ACP reply"); }
                             bail!("Antigravity exited before its ACP reply: {}", bounded(&tail, 512));
@@ -330,6 +337,12 @@ impl Client {
                         Ok(Some(Err(_))) => bail!("Invalid or oversized Antigravity ACP frame"),
                         Ok(Some(Ok(line))) => line,
                     }
+                }
+                _ = self.child.wait(), if !child_exited => {
+                    child_exited = true;
+                    let drain = Instant::now() + Duration::from_millis(50);
+                    deadline = Some(deadline.map_or(drain, |at| at.min(drain)));
+                    continue;
                 }
             };
             let frame: Value = serde_json::from_str(&line).map_err(|_| anyhow::anyhow!("Invalid Antigravity ACP JSON"))?;
@@ -352,7 +365,7 @@ impl Client {
                     };
                     let mut response = response;
                     response["jsonrpc"] = json!("2.0"); response["id"] = request_id.clone();
-                    self.send(response, deadline).await?;
+                    self.send(response, deadline.unwrap_or_else(|| Instant::now() + SETUP_TIMEOUT)).await?;
                 } else if incoming == "session/update" && !stopping && let Some(turn) = &mut turn
                     && frame["params"]["sessionId"].as_str() == session.as_deref() {
                     let update = &frame["params"]["update"];
@@ -458,7 +471,6 @@ impl Client {
                             turn.manager.set_runtime_state(turn.id, turn.runtime, tau_net::SessionStatus::Running, None, Some(usage));
                         }
                     }
-                    deadline = Instant::now() + self.idle;
                 }
                 continue;
             }
@@ -530,19 +542,17 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
                 marker["sessionId"].as_str().filter(|id| valid_session(id)).map(str::to_owned)
             } else { None }
         } else { None };
-        let idle = Duration::from_secs(settings.agent.http_idle_timeout_seconds);
         let mut existing = runtime.content.lock().await.agent.as_mut().and_then(|agent| agent.antigravity.take());
         let reusable = existing.as_mut().is_some_and(|live| !start.pending && live.scope == scope
             && previous.as_deref() == Some(live.session_id.as_str())
             && matches!(live.client.child.try_wait(), Ok(None)));
         let (mut client, mcp, session, resumed) = if reusable {
-            let mut live = existing.unwrap();
-            live.client.idle = idle;
+            let live = existing.unwrap();
             (live.client, live.mcp, live.session_id, true)
         } else {
             if let Some(old) = existing { old.close().await; }
             let mcp = McpBridge::start(config).await?;
-            let mut client = Client::connect(config, idle, cancel).await?;
+            let mut client = Client::connect(config, cancel).await?;
             let (session, mut options, resumed) = client.session(config, previous.as_deref(), &append_system, Some(mcp.acp_entry()), cancel).await?;
             manager.publish_antigravity_models(&options);
             for (category, desired, required) in [("model", selected.model_id.as_str(), selected.model_id != "default"),

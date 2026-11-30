@@ -183,3 +183,23 @@ async fn login_and_unconfirmed_stop_pause_without_retrying_or_reusing_an_uncommi
     assert!(prompts[1]["params"]["prompt"][0]["text"].as_str().unwrap().contains("external effects"));
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn silent_turn_ignores_http_idle_timeout_and_detects_exit_with_inherited_stdout() {
+    let (_root, _config, manager) = fixture(true).await;
+    let mut settings = manager.inner.settings.get();
+    settings.agent.http_idle_timeout_seconds = 1;
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    let model: tau_net::SessionModel = "antigravity/default".parse().unwrap();
+    let id = manager.create_session_with_model("general", &model, None).await.unwrap();
+    manager.prompt(&id, "silent turn", "silent").await.unwrap();
+    assert_eq!(state(&manager, &id, SessionStatus::Idle).await, None);
+    let runtime = manager.runtime(&id).await.unwrap();
+    assert!(runtime.content.lock().await.transcript.as_ref().unwrap().events()
+        .any(|e| e.phase == crate::transcript::EventPhase::Saved && e.text == "Finished silent turn"));
+
+    manager.prompt(&id, "exit with leaked stdout", "crash").await.unwrap();
+    let detail = state(&manager, &id, SessionStatus::Error).await.unwrap();
+    assert!(detail.contains("Antigravity exited before its ACP reply: boom"), "{detail}");
+    manager.shutdown().await;
+}
