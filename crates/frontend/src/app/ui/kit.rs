@@ -24,9 +24,7 @@ pub(in crate::app) enum Field {
     SettingsModelSearch,
     SettingsCatalogProvider,
     SettingsDaemon(usize),
-    TopicName,
-    TopicPrompt,
-    OperationValue,
+    ModalField(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

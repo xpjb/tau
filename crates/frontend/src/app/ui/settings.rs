@@ -84,8 +84,6 @@ pub(in crate::app) struct SettingsModal {
     pub daemon_editors: Vec<Editor>,
     pub daemon_waiting: bool,
     pub daemon_saving: Option<String>,
-    pub identity: String,
-    pub lineage: Option<String>,
 }
 
 impl SettingsModal {
@@ -124,8 +122,6 @@ impl SettingsModal {
             daemon_editors: vec![],
             daemon_waiting: false,
             daemon_saving: None,
-            identity: model.identity.clone(),
-            lineage: model.account.source_lineage.clone(),
         };
         if tab == SettingsTab::Models {
             model.warm_model_catalog();
@@ -301,14 +297,25 @@ impl SettingsModal {
             || self.daemon_editors.iter().any(Editor::composing)
     }
 
+    pub fn reset_source(&mut self, model: &Controller, interact: &mut UiInteract) {
+        if self.connect_attempt.as_deref() != Some(model.identity.as_str()) {
+            self.connect_attempt = None;
+        }
+        self.codex = CodexFlow::default();
+        self.daemon_draft = None;
+        self.daemon_editors.clear();
+        self.daemon_waiting = false;
+        self.daemon_saving = None;
+        self.models = Editor::new(model.model_preferences.text());
+        interact.dirty = true;
+    }
+
     pub fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
         ui.interact.dirty |= self.scroll.update(dt, ui.scale);
         // Track connection attempt completion.
         if let Some(identity) = &self.connect_attempt {
             if identity != &model.identity {
                 self.connect_attempt = None;
-                self.identity = model.identity.clone();
-                self.lineage = model.account.source_lineage.clone();
             } else if model.epoch.is_some() {
                 self.connect_attempt = None;
                 if self.tab == SettingsTab::Connection && !self.codex.active {
@@ -320,18 +327,6 @@ impl SettingsModal {
             if self.connect_attempt.is_none() {
                 ui.interact.dirty = true;
             }
-        }
-        // Reset source-bound Codex / Daemon state if identity or lineage changed.
-        if self.identity != model.identity || self.lineage != model.account.source_lineage {
-            self.identity = model.identity.clone();
-            self.lineage = model.account.source_lineage.clone();
-            self.codex = CodexFlow::default();
-            self.daemon_draft = None;
-            self.daemon_editors.clear();
-            self.daemon_waiting = false;
-            self.daemon_saving = None;
-            self.models = Editor::new(model.model_preferences.text());
-            ui.interact.dirty = true;
         }
         // Poll Codex login state.
         if self.codex.active {

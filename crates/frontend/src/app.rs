@@ -161,17 +161,24 @@ impl App {
         if source_changed || session_changed {
             self.ui.navigation_changed();
             self.tooltips.dismiss();
-            if self.modal.as_ref().is_some_and(ui::Modal::is_menu) {
-                self.modal = None;
-            }
             if source_changed {
+                if let Some(ui::Modal::Settings(s)) = &mut self.modal {
+                    s.reset_source(&self.controller, &mut self.ui.interact);
+                } else {
+                    self.close_modal();
+                }
+                self.close_code();
                 self.sidebar.reset();
                 self.attachments.show = false;
                 self.attachments.reset();
                 self.show_chats = self.controller.account.selected.is_none();
+            } else {
+                if self.modal.as_ref().is_some_and(ui::Modal::is_menu) {
+                    self.close_modal();
+                }
+                self.close_code();
             }
             self.nav = ui::workspace::Navigation::from_model(&self.controller);
-            self.code_tick(0.);
         }
         self.bind_transcript();
         self.composer.bind(&self.controller, &mut self.ui);
