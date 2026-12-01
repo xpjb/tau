@@ -1,6 +1,8 @@
 //! Stateless paint + route helpers, plain Scroll, and centralized ripple/interaction state.
+use super::{Services, Ui};
 use crate::{
     app::{Info, PlatformAction, Ripple},
+    controller::Controller,
     editor::Editor,
     icons::Icon,
     render::{Layer, Renderer, color, contains, contains_rounded, intersect},
@@ -621,6 +623,16 @@ pub(in crate::app) fn context_hit<A: Clone>(
     items.iter().rev().find(|b| b.contains(point)).map(|b| (b.action.clone(), point))
 }
 
+pub(in crate::app) fn paint_field_box(layer: &mut Layer, rect: Rect, focused: bool, scale: f32) {
+    let edge = if focused { 2. * scale } else { scale };
+    layer.rounded_rect(rect, 4. * scale, color(if focused { 0x67d4ff } else { 0x526170 }));
+    layer.rounded_rect(
+        Rect::new(rect.x + edge, rect.y + edge, rect.width - 2. * edge, rect.height - 2. * edge),
+        3. * scale,
+        color(0x0e141b),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn paint_editor(
     layer: &mut Layer,
@@ -653,32 +665,31 @@ pub(in crate::app) fn update_editor(
     field: Field,
     enabled: bool,
     dt: f32,
-    scale: f32,
-    mobile: bool,
-    interact: &mut UiInteract,
-    renderer: &mut Renderer,
-    platform: &mut Vec<PlatformAction>,
-) -> bool {
-    let mut native_focus = false;
+    model: &Controller,
+    ui: &mut Ui,
+    services: &mut Services,
+) {
+    let interact = &mut ui.interact;
+    let renderer = &mut services.renderer;
     let key = key_of(&field);
     let press = interact.pressed.filter(|p| p.key == key);
     if press.is_none() || interact.selection_drag.is_some_and(|(id, _)| id != editor.native_id()) {
         interact.selection_drag = None;
     }
-    if let Some(p) = press.filter(|p| mobile && p.touch && !p.dragged && !p.claimed && p.started.elapsed().as_millis() >= 450 && enabled) {
+    if let Some(p) = press.filter(|p| ui.mobile && p.touch && !p.dragged && !p.claimed && p.started.elapsed().as_millis() >= 450 && enabled) {
         editor.hit(&mut renderer.text, renderer.faces.prose[0], p.point, false);
         editor.select_word();
         if let Some(caret) = editor.ime_rect(&renderer.text) {
             interact.selection_drag = Some((editor.native_id(), Vec2::new(p.point.x - caret.x, p.point.y - caret.y - caret.height / 2.)));
             interact.focus = Some(field);
-            native_focus = true;
             if let Some(pr) = interact.pressed.as_mut() {
                 pr.claimed = true;
                 pr.dragged = true;
             }
-            platform.push(PlatformAction::Haptic);
+            services.platform.push(PlatformAction::Haptic);
             interact.dirty = true;
-            return native_focus;
+            ui.focus_native(model, field, editor.native_id());
+            return;
         }
     }
     if let Some(p) = press.filter(|p| p.dragged && (!p.touch || interact.selection_drag.is_some())) {
@@ -686,20 +697,13 @@ pub(in crate::app) fn update_editor(
         interact.dirty |= editor.drag_scroll(&mut renderer.text, renderer.faces.prose[0], point, dt);
     }
     if enabled {
-        interact.dirty |= editor.update_scroll(&mut renderer.text, renderer.faces.prose[0], dt, scale);
+        interact.dirty |= editor.update_scroll(&mut renderer.text, renderer.faces.prose[0], dt, ui.scale);
     } else {
         editor.stop_scrolling();
     }
-    native_focus
 }
 
-pub(in crate::app) struct EditorOutcome {
-    pub handled: bool,
-    pub edited: bool,
-    pub focus_native: Option<(Field, u64)>,
-    pub request_paste: Option<Field>,
-}
-
+/// Returns `(handled, edited)`.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn route_editor(
     editor: &mut Editor,
@@ -708,15 +712,16 @@ pub(in crate::app) fn route_editor(
     clip: Rect,
     enabled: bool,
     event: &super::Event<'_>,
-    scale: f32,
-    mobile: bool,
-    pointer_shift: bool,
-    input_serial: u64,
-    interact: &mut UiInteract,
-    renderer: &mut Renderer,
-    platform: &mut Vec<PlatformAction>,
-) -> EditorOutcome {
-    let mut out = EditorOutcome { handled: false, edited: false, focus_native: None, request_paste: None };
+    model: &Controller,
+    ui: &mut Ui,
+    services: &mut Services,
+) -> (bool, bool) {
+    let scale = ui.scale;
+    let mobile = ui.mobile;
+    let pointer_shift = ui.pointer_shift;
+    let input_serial = ui.input_serial;
+    let interact = &mut ui.interact;
+    let renderer = &mut services.renderer;
     let key = key_of(&field);
     let inside = |p: Vec2| contains(clip, p) && contains(rect, p);
     let press = interact.pressed.filter(|p| p.key == key);
@@ -725,10 +730,7 @@ pub(in crate::app) fn route_editor(
         interact.selection_drag = None;
     }
     let now = Instant::now();
-    if let super::Event::Down { point, .. } = *event
-        && enabled
-        && inside(point)
-    {
+    if let super::Event::Down { point, .. } = *event && enabled && inside(point) {
         editor.begin_scroll(point, now);
     }
     if matches!(*event, super::Event::Up { pointer, .. } if press.is_some_and(|p| p.pointer == pointer && p.touch && p.dragged))
@@ -740,11 +742,8 @@ pub(in crate::app) fn route_editor(
     let before = editor.value.clone();
     match *event {
         super::Event::Hover(Some(point)) if inside(point) => {
-            if enabled {
-                interact.hovered = Some((key, Cursor::Text));
-            }
-            out.handled = true;
-            return out;
+            if enabled { interact.hovered = Some((key, Cursor::Text)); }
+            return (true, false);
         }
         super::Event::Down { pointer, point, touch: true }
             if mobile && focused && enabled && inside(point) && interact.pressed.is_none() =>
@@ -752,27 +751,18 @@ pub(in crate::app) fn route_editor(
             if let Some(offset) = editor.grab_selection_handle(&renderer.text, point) {
                 interact.selection_drag = Some((editor.native_id(), offset));
                 interact.pressed = Some(PointerPress {
-                    key,
-                    pointer,
-                    start: point,
-                    point,
-                    touch: true,
-                    dragged: true,
-                    claimed: true,
-                    started: now,
+                    key, pointer, start: point, point, touch: true, dragged: true, claimed: true, started: now,
                 });
                 interact.dirty = true;
-                out.handled = true;
-                return out;
+                return (true, false);
             }
         }
         super::Event::Up { pointer, .. } if press.is_some_and(|p| p.pointer == pointer) && interact.selection_drag.is_some() => {
             interact.selection_drag = None;
             interact.pressed = None;
-            platform.push(PlatformAction::InputMenu);
+            services.platform.push(PlatformAction::InputMenu);
             interact.dirty = true;
-            out.handled = true;
-            return out;
+            return (true, false);
         }
         super::Event::Down { pointer, point, touch } if inside(point) => {
             if enabled && interact.pressed.is_none() {
@@ -787,19 +777,11 @@ pub(in crate::app) fn route_editor(
                     interact.focus = Some(field);
                 }
                 interact.pressed = Some(PointerPress {
-                    key,
-                    pointer,
-                    start: point,
-                    point,
-                    touch,
-                    dragged: false,
-                    claimed: !touch,
-                    started: now,
+                    key, pointer, start: point, point, touch, dragged: false, claimed: !touch, started: now,
                 });
             }
             interact.dirty = true;
-            out.handled = true;
-            return out;
+            return (true, false);
         }
         super::Event::Move { pointer, point } if press.is_some_and(|p| p.pointer == pointer) => {
             let p = press.unwrap();
@@ -807,8 +789,7 @@ pub(in crate::app) fn route_editor(
                 editor.hit(&mut renderer.text, renderer.faces.prose[0], Vec2::new(point.x - offset.x, point.y - offset.y), true);
             } else if p.touch {
                 editor.sample_scroll(point, scale, now);
-                let moved = (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale;
-                if p.dragged || moved {
+                if p.dragged || (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale {
                     if let Some(pr) = interact.pressed.as_mut() {
                         pr.dragged = true;
                         pr.claimed = true;
@@ -818,89 +799,78 @@ pub(in crate::app) fn route_editor(
                     editor.wheel(&mut renderer.text, renderer.faces.prose[0], amount, false);
                 }
             } else {
-                let moved = (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale;
-                if p.dragged || moved {
+                if p.dragged || (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale {
                     interact.clicks.last = None;
-                    if let Some(pr) = interact.pressed.as_mut() {
-                        pr.dragged = true;
-                    }
+                    if let Some(pr) = interact.pressed.as_mut() { pr.dragged = true; }
                 }
-                if let Some(pr) = interact.pressed.as_mut() {
-                    pr.point = point;
-                }
+                if let Some(pr) = interact.pressed.as_mut() { pr.point = point; }
                 editor.mouse_drag(&mut renderer.text, renderer.faces.prose[0], point);
             }
             interact.dirty = true;
-            out.handled = true;
-            return out;
+            return (true, false);
         }
         super::Event::Up { pointer, point } if press.is_some_and(|p| p.pointer == pointer) => {
             let p = interact.pressed.take().unwrap();
+            let mut focus_native = false;
             if enabled && !p.dragged && inside(point) && mobile {
                 interact.focus = Some(field);
                 editor.hit(&mut renderer.text, renderer.faces.prose[0], point, false);
                 if p.started.elapsed().as_millis() >= 450 {
                     editor.select_word();
-                    platform.push(PlatformAction::InputMenu);
+                    services.platform.push(PlatformAction::InputMenu);
                 }
-                out.focus_native = Some((field, editor.native_id()));
+                focus_native = true;
             }
             interact.dirty = true;
-            out.handled = true;
-            return out;
+            if focus_native {
+                ui.focus_native(model, field, editor.native_id());
+            }
+            return (true, false);
         }
         super::Event::Wheel { amount, horizontal, point, precise } if inside(point) => {
             if !editor.single_line || horizontal {
                 let scrolled = editor.scroll_input(&mut renderer.text, renderer.faces.prose[0], amount, horizontal, precise);
                 interact.dirty |= scrolled;
-                out.handled = scrolled;
-                return out;
+                return (scrolled, false);
             }
-            return out;
+            return (false, false);
         }
         super::Event::Preedit(text, cursor) if focused => {
             editor.preedit(text.into(), cursor);
             interact.dirty = true;
-            out.handled = true;
-            return out;
+            return (true, false);
         }
         super::Event::Text(text) if focused && enabled => {
             editor.replace(text);
             interact.dirty = true;
-            out.handled = true;
-            out.edited = editor.value != before;
-            return out;
+            return (true, editor.value != before);
         }
         super::Event::PasteField { field: owner, text } if owner == field && enabled => {
             editor.replace(text);
             interact.dirty = true;
-            out.handled = true;
-            out.edited = editor.value != before;
-            return out;
+            return (true, editor.value != before);
         }
         super::Event::Key { key: k, ctrl, shift } if focused && enabled => {
+            let mut want_paste = false;
             if editor.composing() {
-                if k == "Escape" {
-                    editor.preedit(String::new(), None);
-                }
+                if k == "Escape" { editor.preedit(String::new(), None); }
             } else if ctrl && k.eq_ignore_ascii_case("v") {
-                out.request_paste = Some(field);
+                want_paste = true;
             } else if ctrl && (k.eq_ignore_ascii_case("c") || k.eq_ignore_ascii_case("x")) {
-                platform.push(PlatformAction::Copy(editor.selected().into()));
-                if k.eq_ignore_ascii_case("x") {
-                    editor.replace("");
-                }
+                services.platform.push(PlatformAction::Copy(editor.selected().into()));
+                if k.eq_ignore_ascii_case("x") { editor.replace(""); }
             } else {
                 editor.key(&mut renderer.text, renderer.faces.prose[0], k, ctrl, shift);
             }
             interact.dirty = true;
-            out.handled = true;
-            out.edited = editor.value != before;
-            return out;
+            if want_paste {
+                ui.request_paste(model, field, &mut services.platform);
+            }
+            return (true, editor.value != before);
         }
         _ => {}
     }
-    out
+    (false, false)
 }
 
 pub(in crate::app) fn route_tab(fields: &[Field], shift: bool, composing: bool, interact: &mut UiInteract) -> bool {

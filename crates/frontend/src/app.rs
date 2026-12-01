@@ -241,12 +241,6 @@ impl App {
                 let result = self.open_modal(ui::ModalSpec::Operation(op));
                 self.report(result);
             }
-            ui::ModalAction::FocusNative(field, id) => {
-                self.ui.focus_native(&self.controller, field, id);
-            }
-            ui::ModalAction::RequestPaste(field) => {
-                self.ui.request_paste(&self.controller, field, &mut self.services.platform);
-            }
             ui::ModalAction::SaveImage { session, entry, path, name } => {
                 self.begin_save(&session, &entry, path, name);
             }
@@ -296,15 +290,7 @@ impl App {
         self.ui.dirty |= self.tooltips.update();
         self.sync_notice();
         if let Some(mut modal) = self.modal.take() {
-            let action = modal.update(
-                dt,
-                self.ui.scale,
-                self.ui.mobile,
-                &mut self.controller,
-                &mut self.ui.interact,
-                &mut self.services.renderer,
-                &mut self.services.platform,
-            );
+            let action = modal.update(dt, &mut self.controller, &mut self.ui, &mut self.services);
             self.modal = Some(modal);
             self.apply_modal_action(action);
         }
@@ -512,15 +498,7 @@ impl App {
 
         // 4. Active modal or context menu
         if let Some(modal) = &mut self.modal {
-            modal.paint(
-                &self.controller,
-                &mut self.services.renderer,
-                &mut self.ui.interact,
-                &mut layer,
-                bounds,
-                self.ui.scale,
-                self.ui.mobile,
-            );
+            modal.paint(&self.controller, &mut self.ui, &mut self.services, &mut layer, bounds);
         }
         if self.ui.interact.dirty {
             self.ui.dirty = true;
@@ -560,18 +538,7 @@ impl App {
 
         // 1. Opaque modal gate: when a modal or menu is open, workspace never sees the event.
         if let Some(mut modal) = self.modal.take() {
-            let action = modal.route(
-                &mut self.controller,
-                &mut self.services.renderer,
-                &mut self.ui.interact,
-                &mut self.services.platform,
-                bounds,
-                self.ui.scale,
-                self.ui.mobile,
-                self.ui.pointer_shift,
-                self.ui.input_serial,
-                &event,
-            );
+            let action = modal.route(&mut self.controller, &mut self.ui, &mut self.services, bounds, &event);
             self.modal = Some(modal);
             if old_focus != self.ui.interact.focus {
                 if let Some(old) = old_focus

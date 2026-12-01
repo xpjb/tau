@@ -4,7 +4,7 @@ use super::kit::{
     ButtonHit, ButtonStyle, Field, Scroll, UiInteract, key_pair, paint_button, paint_editor,
     route_buttons, route_editor, route_tab, update_editor,
 };
-use super::{Event, ModalAction};
+use super::{Event, ModalAction, Services, Ui};
 use crate::{
     app::PlatformAction,
     controller::Controller,
@@ -301,17 +301,8 @@ impl SettingsModal {
             || self.daemon_editors.iter().any(Editor::composing)
     }
 
-    pub fn update(
-        &mut self,
-        dt: f32,
-        scale: f32,
-        mobile: bool,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-        renderer: &mut Renderer,
-        platform: &mut Vec<PlatformAction>,
-    ) -> ModalAction {
-        interact.dirty |= self.scroll.update(dt, scale);
+    pub fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
+        ui.interact.dirty |= self.scroll.update(dt, ui.scale);
         // Track connection attempt completion.
         if let Some(identity) = &self.connect_attempt {
             if identity != &model.identity {
@@ -327,7 +318,7 @@ impl SettingsModal {
                 self.connect_attempt = None;
             }
             if self.connect_attempt.is_none() {
-                interact.dirty = true;
+                ui.interact.dirty = true;
             }
         }
         // Reset source-bound Codex / Daemon state if identity or lineage changed.
@@ -340,7 +331,7 @@ impl SettingsModal {
             self.daemon_waiting = false;
             self.daemon_saving = None;
             self.models = Editor::new(model.model_preferences.text());
-            interact.dirty = true;
+            ui.interact.dirty = true;
         }
         // Poll Codex login state.
         if self.codex.active {
@@ -357,28 +348,28 @@ impl SettingsModal {
                     self.codex.login_id = Some(login_id.clone());
                 }
                 self.codex.next_poll = Instant::now() + Duration::from_secs(2);
-                interact.dirty = true;
+                ui.interact.dirty = true;
             }
             if self.codex.request.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(35)) {
                 self.codex.request = None;
                 self.codex.state = Some(CodexLogin::Failed {
                     message: "The sign-in request timed out. Check your connection and try again.".into(),
                 });
-                interact.dirty = true;
+                ui.interact.dirty = true;
             }
             if model.epoch.is_none() {
                 if self.codex.request.take().is_some() && self.codex.state.is_none() {
                     self.codex.state = Some(CodexLogin::Failed {
                         message: "Connect to Tau, then try again.".into(),
                     });
-                    interact.dirty = true;
+                    ui.interact.dirty = true;
                 }
             } else if self.codex.request.is_none()
                 && matches!(self.codex.state, Some(CodexLogin::Pending { .. }))
                 && Instant::now() >= self.codex.next_poll
             {
                 let login_id = self.codex.login_id.clone().unwrap();
-                self.send_codex(ClientCommand::GetCodexLogin { login_id }, model, interact);
+                self.send_codex(ClientCommand::GetCodexLogin { login_id }, model, &mut ui.interact);
             }
         }
         // Poll Daemon settings load & save results.
@@ -393,7 +384,7 @@ impl SettingsModal {
             if let Err(error) = result {
                 model.notice = Some(error.to_string().into());
             }
-            interact.dirty = true;
+            ui.interact.dirty = true;
         }
         if let Some(request) = &self.daemon_saving {
             if model.settings_result.as_ref().is_some_and(|(id, _)| id == request) {
@@ -403,22 +394,19 @@ impl SettingsModal {
                     d.revision = doc.revision;
                     model.notice = Some("Settings saved".into());
                 }
-                interact.dirty = true;
+                ui.interact.dirty = true;
             } else if model.epoch.is_none() {
                 self.daemon_saving = None;
                 model.notice = Some("Save unconfirmed. Reload before saving again; it was not resent.".into());
-                interact.dirty = true;
+                ui.interact.dirty = true;
             }
         }
         // Update active tab's editors (scroll inertia & mobile long-press).
         let busy_connect = self.connect_attempt.is_some();
         let busy_daemon = self.daemon_saving.is_some();
-        let mut focus_native = None;
         match self.tab {
             SettingsTab::Connection => {
-                if update_editor(&mut self.url, Field::SettingsUrl, !busy_connect, dt, scale, mobile, interact, renderer, platform) {
-                    focus_native = Some((Field::SettingsUrl, self.url.native_id()));
-                }
+                update_editor(&mut self.url, Field::SettingsUrl, !busy_connect, dt, model, ui, services);
             }
             SettingsTab::Models => {
                 for (field, ed) in [
@@ -426,9 +414,7 @@ impl SettingsModal {
                     (Field::SettingsModelSearch, &mut self.model_search),
                     (Field::SettingsCatalogProvider, &mut self.catalog_provider),
                 ] {
-                    if update_editor(ed, field, true, dt, scale, mobile, interact, renderer, platform) {
-                        focus_native = Some((field, ed.native_id()));
-                    }
+                    update_editor(ed, field, true, dt, model, ui, services);
                 }
             }
             SettingsTab::Daemon => {
@@ -438,15 +424,10 @@ impl SettingsModal {
                         let enabled = !busy_daemon
                             && def.kind != Kind::Bool
                             && !(def.kind == Kind::PromptOverride && draft.inherit);
-                        if update_editor(ed, Field::SettingsDaemon(i), enabled, dt, scale, mobile, interact, renderer, platform) {
-                            focus_native = Some((Field::SettingsDaemon(i), ed.native_id()));
-                        }
+                        update_editor(ed, Field::SettingsDaemon(i), enabled, dt, model, ui, services);
                     }
                 }
             }
-        }
-        if let Some((field, id)) = focus_native {
-            return ModalAction::FocusNative(field, id);
         }
         ModalAction::None
     }
@@ -1064,13 +1045,14 @@ fn layout_settings(
 pub(in crate::app) fn paint_settings(
     modal: &mut SettingsModal,
     model: &Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
+    ui: &mut Ui,
+    services: &mut Services,
     layer: &mut Layer,
     bounds: Rect,
-    scale: f32,
-    mobile: bool,
 ) {
+    let scale = ui.scale;
+    let renderer = &mut services.renderer;
+    let interact = &mut ui.interact;
     layer.above();
     layer.rect(bounds, color(0x0e141b));
     let mut layout = layout_settings(modal, model, renderer, bounds, scale);
@@ -1104,41 +1086,26 @@ pub(in crate::app) fn paint_settings(
     for slot in &layout.editors {
         if let Some(editor) = modal.editor(slot.field) {
             paint_editor(
-                layer,
-                renderer,
-                editor,
-                slot.rect,
-                slot.clip,
-                slot.size,
-                slot.enabled && interact.focus == Some(slot.field),
-                false,
-                slot.placeholder,
-                true,
-                mobile,
+                layer, renderer, editor, slot.rect, slot.clip, slot.size,
+                slot.enabled && interact.focus == Some(slot.field), false, slot.placeholder, true, ui.mobile,
             );
         }
     }
     modal.scroll.paint(layer, layout.body, scale, interact, key_pair(&"settings-scroll", &modal.tab));
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn route_settings(
     modal: &mut SettingsModal,
     model: &mut Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    platform: &mut Vec<PlatformAction>,
+    ui: &mut Ui,
+    services: &mut Services,
     bounds: Rect,
-    scale: f32,
-    mobile: bool,
-    pointer_shift: bool,
-    input_serial: u64,
     event: &Event<'_>,
 ) -> ModalAction {
     let composing = modal.composing();
     if matches!(event, Event::Back) && composing {
         modal.for_each_editor(|e| e.preedit(String::new(), None));
-        interact.dirty = true;
+        ui.interact.dirty = true;
         return ModalAction::None;
     }
     if matches!(event, Event::Back | Event::Key { key: "Escape", .. }) && !composing {
@@ -1147,69 +1114,49 @@ pub(in crate::app) fn route_settings(
     if matches!(event, Event::Key { key: "Enter", shift: false, .. })
         && !composing
         && modal.tab == SettingsTab::Connection
-        && interact.focus == Some(Field::SettingsUrl)
+        && ui.interact.focus == Some(Field::SettingsUrl)
     {
-        let result = submit_connect(modal, model, interact);
-        report_inline(result, model, interact);
+        let result = submit_connect(modal, model, &mut ui.interact);
+        report_inline(result, model, &mut ui.interact);
         return ModalAction::None;
     }
 
-    let layout = layout_settings(modal, model, renderer, bounds, scale);
+    let scale = ui.scale;
+    let layout = layout_settings(modal, model, &mut services.renderer, bounds, scale);
     modal.scroll.clamp_max((layout.content_height - layout.body.height).max(0.));
     let scroll_key = key_pair(&"settings-scroll", &modal.tab);
 
     if let Event::Key { key: "Tab", ctrl: false, shift } = *event {
         let fields: Vec<Field> = layout.editors.iter().filter(|e| e.enabled).map(|e| e.field).collect();
-        route_tab(&fields, shift, composing, interact);
+        route_tab(&fields, shift, composing, &mut ui.interact);
         return ModalAction::None;
     }
 
-    if modal.scroll.bar_event(layout.body, scale, scroll_key, event, interact) {
+    if modal.scroll.bar_event(layout.body, scale, scroll_key, event, &mut ui.interact) {
         return ModalAction::None;
     }
 
     // Route editors first when focused for key/text/paste/preedit, or on pointer hit.
     let mut editor_handled = false;
-    let mut editor_action = ModalAction::None;
     for slot in &layout.editors {
-        if let Some(editor) = modal.editor(slot.field) {
-            let out = route_editor(
-                editor,
-                slot.field,
-                slot.rect,
-                slot.clip,
-                slot.enabled,
-                event,
-                scale,
-                mobile,
-                pointer_shift,
-                input_serial,
-                interact,
-                renderer,
-                platform,
-            );
-            if let Some((field, id)) = out.focus_native {
-                editor_action = ModalAction::FocusNative(field, id);
-            } else if let Some(field) = out.request_paste {
-                editor_action = ModalAction::RequestPaste(field);
-            }
-            if out.handled {
-                editor_handled = true;
-                break;
-            }
+        if let Some(editor) = modal.editor(slot.field)
+            && route_editor(editor, slot.field, slot.rect, slot.clip, slot.enabled, event, model, ui, services).0
+        {
+            editor_handled = true;
+            break;
         }
     }
     if editor_handled {
-        modal.scroll.event(layout.body, scale, scroll_key, event, true, interact);
-        return editor_action;
+        modal.scroll.event(layout.body, scale, scroll_key, event, true, &mut ui.interact);
+        return ModalAction::None;
     }
 
     let hits: Vec<ButtonHit<Action>> = layout.buttons.into_iter().map(|(h, _, _)| h).collect();
-    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, interact);
-    modal.scroll.event(layout.body, scale, scroll_key, event, btn_handled, interact);
+    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, &mut ui.interact);
+    modal.scroll.event(layout.body, scale, scroll_key, event, btn_handled, &mut ui.interact);
 
     if let Some(action) = clicked {
-        return handle_settings_action(modal, action, model, interact, platform);
+        return handle_settings_action(modal, action, model, &mut ui.interact, &mut services.platform);
     }
     ModalAction::None
 }

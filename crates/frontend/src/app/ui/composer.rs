@@ -1,6 +1,6 @@
 use super::kit::{
-    ButtonHit, ButtonStyle, Field, key_pair, paint_button, paint_editor, route_buttons,
-    route_editor, update_editor,
+    ButtonHit, ButtonStyle, Field, key_pair, paint_button, paint_editor, paint_field_box,
+    route_buttons, route_editor, update_editor,
 };
 use super::{Event, ModalSpec, SettingsTab};
 use crate::{
@@ -189,20 +189,7 @@ impl App {
     }
     pub(super) fn update_composer(&mut self, dt: f32) {
         let Self { controller, ui, services, composer, .. } = self;
-        if update_editor(
-            &mut composer.editor,
-            Field::Composer,
-            true,
-            dt,
-            ui.scale,
-            ui.mobile,
-            &mut ui.interact,
-            &mut services.renderer,
-            &mut services.platform,
-        ) {
-            let id = composer.editor.native_id();
-            ui.focus_native(controller, Field::Composer, id);
-        }
+        update_editor(&mut composer.editor, Field::Composer, true, dt, controller, ui, services);
     }
     pub(super) fn paint_composer(&mut self, layer: &mut Layer, bounds: Rect) {
         let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
@@ -218,13 +205,7 @@ impl App {
         }
         layer.rect(Rect::new(bounds.x, layout.composer_top, bounds.width, s), color(0x2a3541));
         let focused = self.ui.interact.focus == Some(Field::Composer);
-        let edge = if focused { 2. * s } else { s };
-        layer.rounded_rect(layout.field_box, 4. * s, color(if focused { 0x67d4ff } else { 0x526170 }));
-        layer.rounded_rect(
-            Rect::new(layout.field_box.x + edge, layout.field_box.y + edge, layout.field_box.width - 2. * edge, layout.field_box.height - 2. * edge),
-            3. * s,
-            color(0x0e141b),
-        );
+        paint_field_box(layer, layout.field_box, focused, s);
         paint_editor(
             layer,
             &mut self.services.renderer,
@@ -291,32 +272,9 @@ impl App {
             && !self.composer.editor.composing();
         if !global {
             let Self { controller, ui, services, composer, .. } = self;
-            let out = route_editor(
-                &mut composer.editor,
-                Field::Composer,
-                layout.editor_rect,
-                bounds,
-                true,
-                event,
-                ui.scale,
-                ui.mobile,
-                ui.pointer_shift,
-                ui.input_serial,
-                &mut ui.interact,
-                &mut services.renderer,
-                &mut services.platform,
-            );
-            if let Some((f, id)) = out.focus_native {
-                ui.focus_native(controller, f, id);
-            } else if let Some(f) = out.request_paste {
-                ui.request_paste(controller, f, &mut services.platform);
-            }
-            if out.edited {
-                self.composer_edited();
-            }
-            if out.handled {
-                return true;
-            }
+            let (handled, edited) = route_editor(&mut composer.editor, Field::Composer, layout.editor_rect, bounds, true, event, controller, ui, services);
+            if edited { self.composer_edited(); }
+            if handled { return true; }
         }
         let hits: Vec<_> = layout.buttons.into_iter().map(|(h, ..)| h).collect();
         let (handled, clicked, _) = route_buttons(&hits, event, self.ui.scale, &mut self.ui.interact);

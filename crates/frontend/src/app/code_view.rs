@@ -10,7 +10,7 @@ use ui::{
     Event as InputEvent,
     kit::{
         ButtonHit, ButtonStyle, Field, PointerPress, Scroll, key_of, key_pair, paint_button,
-        paint_editor, route_buttons, route_editor, update_editor,
+        paint_editor, paint_field_box, route_buttons, route_editor, update_editor,
     },
 };
 
@@ -1130,20 +1130,7 @@ impl App {
             ui.dirty |= v.preview_scroll.update(dt, ui.scale);
             ui.dirty |= v.preview_horizontal.update(dt, ui.scale);
             if let Some(search) = &mut v.search {
-                if update_editor(
-                    search,
-                    Field::CodeSearch,
-                    true,
-                    dt,
-                    ui.scale,
-                    ui.mobile,
-                    &mut ui.interact,
-                    &mut services.renderer,
-                    &mut services.platform,
-                ) {
-                    let id = search.native_id();
-                    ui.focus_native(controller, Field::CodeSearch, id);
-                }
+                update_editor(search, Field::CodeSearch, true, dt, controller, ui, services);
             }
         }
     }
@@ -1420,18 +1407,7 @@ impl App {
 
         if let Some(search_rect) = layout.search_rect {
             let focused = self.ui.interact.focus == Some(Field::CodeSearch);
-            let edge = if focused { 2. * s } else { s };
-            layer.rounded_rect(search_rect, 4. * s, color(if focused { 0x67d4ff } else { 0x526170 }));
-            layer.rounded_rect(
-                Rect::new(
-                    search_rect.x + edge,
-                    search_rect.y + edge,
-                    search_rect.width - 2. * edge,
-                    search_rect.height - 2. * edge,
-                ),
-                3. * s,
-                color(0x0e141b),
-            );
+            paint_field_box(layer, search_rect, focused, s);
             let inner = Rect::new(
                 search_rect.x + 12. * s,
                 search_rect.y + 10. * s,
@@ -1691,7 +1667,7 @@ impl App {
         let layout = layout_code(code, self.ui.interact.focus, self.code.composer_bottom, b, s);
 
         if let Some(search_rect) = layout.search_rect
-            && let Some(search) = self.code.view.as_mut().and_then(|v| v.search.as_mut())
+            && self.code.view.as_ref().is_some_and(|v| v.search.is_some())
         {
             let inner = Rect::new(
                 search_rect.x + 12. * s,
@@ -1699,35 +1675,11 @@ impl App {
                 (search_rect.width - 24. * s).max(1.),
                 (search_rect.height - 20. * s).max(1.),
             );
-            let old = search.value.clone();
-            let ev = route_editor(
-                search,
-                Field::CodeSearch,
-                search_rect,
-                inner,
-                true,
-                event,
-                16. * s,
-                self.ui.mobile,
-                self.ui.pointer_shift,
-                self.ui.input_serial,
-                &mut self.ui.interact,
-                &mut self.services.renderer,
-                &mut self.services.platform,
-            );
-            let changed = old != search.value;
-            if let Some((field, native_id)) = ev.focus_native {
-                self.ui.focus_native(&self.controller, field, native_id);
-            }
-            if let Some(field) = ev.request_paste {
-                self.ui.request_paste(&self.controller, field, &mut self.services.platform);
-            }
-            if changed {
-                self.code_query();
-            }
-            if ev.handled {
-                return true;
-            }
+            let Self { controller, ui, services, code, .. } = self;
+            let search = code.view.as_mut().unwrap().search.as_mut().unwrap();
+            let (handled, edited) = route_editor(search, Field::CodeSearch, search_rect, inner, true, event, controller, ui, services);
+            if edited { self.code_query(); }
+            if handled { return true; }
         }
 
         if let Some(code) = &mut self.code.view {

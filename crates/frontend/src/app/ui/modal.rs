@@ -5,7 +5,7 @@ use super::kit::{
     route_buttons, route_editor, route_tab, update_editor,
 };
 use super::settings::{SettingsModal, SettingsTab, paint_settings, route_settings};
-use super::Event;
+use super::{Event, Services, Ui};
 use crate::{
     app::PlatformAction,
     controller::Controller,
@@ -89,8 +89,6 @@ pub(in crate::app) enum ModalAction {
     Close,
     Open(ModalSpec),
     OpenOperation(Operation),
-    FocusNative(Field, u64),
-    RequestPaste(Field),
     SaveImage { session: String, entry: String, path: PathBuf, name: String },
 }
 
@@ -192,21 +190,11 @@ impl Modal {
             }
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
-        &mut self,
-        dt: f32,
-        scale: f32,
-        mobile: bool,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-        renderer: &mut Renderer,
-        platform: &mut Vec<PlatformAction>,
-    ) -> ModalAction {
+    pub fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
         match self {
-            Self::Settings(s) => s.update(dt, scale, mobile, model, interact, renderer, platform),
-            Self::Topic(t) => t.update(dt, scale, mobile, model, interact, renderer, platform),
-            Self::Operation(o) => o.update(dt, scale, mobile, model, interact, renderer, platform),
+            Self::Settings(s) => s.update(dt, model, ui, services),
+            Self::Topic(t) => t.update(dt, model, ui, services),
+            Self::Operation(o) => o.update(dt, model, ui, services),
             Self::Image(v) => {
                 if !v.spec.target.matches_source(&model.identity, model.account.source_lineage.as_deref()) {
                     return ModalAction::Close;
@@ -220,59 +208,30 @@ impl Modal {
                 {
                     return ModalAction::Close;
                 }
-                interact.dirty |= m.scroll.update(dt, scale);
+                ui.interact.dirty |= m.scroll.update(dt, ui.scale);
                 if let Some(p) = &mut m.parent {
-                    interact.dirty |= p.scroll.update(dt, scale);
+                    ui.interact.dirty |= p.scroll.update(dt, ui.scale);
                 }
                 ModalAction::None
             }
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
-        &mut self,
-        model: &Controller,
-        renderer: &mut Renderer,
-        interact: &mut UiInteract,
-        layer: &mut Layer,
-        bounds: Rect,
-        scale: f32,
-        mobile: bool,
-    ) {
+    pub fn paint(&mut self, model: &Controller, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
         match self {
-            Self::Settings(s) => paint_settings(s, model, renderer, interact, layer, bounds, scale, mobile),
-            Self::Topic(t) => paint_topic(t, model, renderer, interact, layer, bounds, scale, mobile),
-            Self::Operation(o) => paint_operation(o, model, renderer, interact, layer, bounds, scale, mobile),
-            Self::Image(v) => paint_viewer(v, renderer, interact, layer, bounds, scale),
-            Self::Menu(m) => paint_menu(m, renderer, interact, layer, bounds, scale),
+            Self::Settings(s) => paint_settings(s, model, ui, services, layer, bounds),
+            Self::Topic(t) => paint_topic(t, model, ui, services, layer, bounds),
+            Self::Operation(o) => paint_operation(o, model, ui, services, layer, bounds),
+            Self::Image(v) => paint_viewer(v, ui, services, layer, bounds),
+            Self::Menu(m) => paint_menu(m, ui, services, layer, bounds),
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn route(
-        &mut self,
-        model: &mut Controller,
-        renderer: &mut Renderer,
-        interact: &mut UiInteract,
-        platform: &mut Vec<PlatformAction>,
-        bounds: Rect,
-        scale: f32,
-        mobile: bool,
-        pointer_shift: bool,
-        input_serial: u64,
-        event: &Event<'_>,
-    ) -> ModalAction {
+    pub fn route(&mut self, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
         match self {
-            Self::Settings(s) => {
-                route_settings(s, model, renderer, interact, platform, bounds, scale, mobile, pointer_shift, input_serial, event)
-            }
-            Self::Topic(t) => {
-                route_topic(t, model, renderer, interact, platform, bounds, scale, mobile, pointer_shift, input_serial, event)
-            }
-            Self::Operation(o) => {
-                route_operation(o, model, renderer, interact, platform, bounds, scale, mobile, pointer_shift, input_serial, event)
-            }
-            Self::Image(v) => route_viewer(v, model, renderer, interact, bounds, scale, event),
-            Self::Menu(m) => route_menu(m, model, renderer, interact, platform, bounds, scale, event),
+            Self::Settings(s) => route_settings(s, model, ui, services, bounds, event),
+            Self::Topic(t) => route_topic(t, model, ui, services, bounds, event),
+            Self::Operation(o) => route_operation(o, model, ui, services, bounds, event),
+            Self::Image(v) => route_viewer(v, model, ui, bounds, event),
+            Self::Menu(m) => route_menu(m, model, ui, services, bounds, event),
         }
     }
 }
@@ -435,47 +394,28 @@ impl TopicModal {
         interact.focus = None;
         Ok(())
     }
-    fn update(
-        &mut self,
-        dt: f32,
-        scale: f32,
-        mobile: bool,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-        renderer: &mut Renderer,
-        platform: &mut Vec<PlatformAction>,
-    ) -> ModalAction {
+    fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
         if self.identity != model.identity || self.lineage != model.account.source_lineage {
             return ModalAction::Close;
         }
-        interact.dirty |= self.scroll.update(dt, scale);
+        ui.interact.dirty |= self.scroll.update(dt, ui.scale);
         if let Some(request) = &self.request {
             if model.project_result.as_ref().is_some_and(|(id, _)| id == request) {
                 let ok = model.project_result.take().unwrap().1;
                 self.request = None;
-                interact.dirty = true;
-                if ok {
-                    return ModalAction::Close;
-                }
+                ui.interact.dirty = true;
+                if ok { return ModalAction::Close; }
             } else if model.epoch.is_none() {
                 self.request = None;
                 model.notice = Some(
                     "Topic change unconfirmed. Reconnect and check before trying again; it was not resent.".into(),
                 );
-                interact.dirty = true;
+                ui.interact.dirty = true;
             }
         }
         let enabled = self.request.is_none();
-        if let Some(ed) = &mut self.name
-            && update_editor(ed, Field::TopicName, enabled, dt, scale, mobile, interact, renderer, platform)
-        {
-            return ModalAction::FocusNative(Field::TopicName, ed.native_id());
-        }
-        if let Some(ed) = &mut self.prompt
-            && update_editor(ed, Field::TopicPrompt, enabled, dt, scale, mobile, interact, renderer, platform)
-        {
-            return ModalAction::FocusNative(Field::TopicPrompt, ed.native_id());
-        }
+        if let Some(ed) = &mut self.name { update_editor(ed, Field::TopicName, enabled, dt, model, ui, services); }
+        if let Some(ed) = &mut self.prompt { update_editor(ed, Field::TopicPrompt, enabled, dt, model, ui, services); }
         ModalAction::None
     }
 }
@@ -566,16 +506,10 @@ fn layout_topic(modal: &TopicModal, model: &Controller, renderer: &mut Renderer,
     }
 }
 
-fn paint_topic(
-    modal: &mut TopicModal,
-    model: &Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    layer: &mut Layer,
-    bounds: Rect,
-    scale: f32,
-    mobile: bool,
-) {
+fn paint_topic(modal: &mut TopicModal, model: &Controller, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
+    let scale = ui.scale;
+    let renderer = &mut services.renderer;
+    let interact = &mut ui.interact;
     layer.above();
     layer.rect(bounds, sanscale::Color([0., 0., 0., 0.8]));
     let mut layout = layout_topic(modal, model, renderer, bounds, scale);
@@ -596,31 +530,11 @@ fn paint_topic(
             _ => None,
         };
         if let Some(ed) = editor {
-            paint_editor(
-                layer,
-                renderer,
-                ed,
-                *editor_rect,
-                layout.body,
-                15. * scale,
-                enabled && interact.focus == Some(*field),
-                false,
-                "",
-                true,
-                mobile,
-            );
+            paint_editor(layer, renderer, ed, *editor_rect, layout.body, 15. * scale, enabled && interact.focus == Some(*field), false, "", true, ui.mobile);
         }
     }
     if let Some((text, err, rect)) = &layout.feedback {
-        renderer.clipped_label(
-            layer,
-            text,
-            *rect,
-            12. * scale,
-            color(if *err { 0xffb4ab } else { 0xb7c2ce }),
-            false,
-            layout.card,
-        );
+        renderer.clipped_label(layer, text, *rect, 12. * scale, color(if *err { 0xffb4ab } else { 0xb7c2ce }), false, layout.card);
     }
     for (hit, label, style) in &layout.buttons {
         paint_button(layer, renderer, interact, hit, label, None, *style, scale);
@@ -628,20 +542,7 @@ fn paint_topic(
     modal.scroll.paint(layer, layout.body, scale, interact, key_pair(&"topic-scroll", &0u8));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_topic(
-    modal: &mut TopicModal,
-    model: &mut Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    platform: &mut Vec<PlatformAction>,
-    bounds: Rect,
-    scale: f32,
-    mobile: bool,
-    pointer_shift: bool,
-    input_serial: u64,
-    event: &Event<'_>,
-) -> ModalAction {
+fn route_topic(modal: &mut TopicModal, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
     if modal.identity != model.identity || modal.lineage != model.account.source_lineage {
         return ModalAction::Close;
     }
@@ -650,82 +551,56 @@ fn route_topic(
     if matches!(event, Event::Back) && composing {
         if let Some(e) = &mut modal.name { e.preedit(String::new(), None); }
         if let Some(e) = &mut modal.prompt { e.preedit(String::new(), None); }
-        interact.dirty = true;
+        ui.interact.dirty = true;
         return ModalAction::None;
     }
     if matches!(event, Event::Back | Event::Key { key: "Escape", .. }) && !composing {
         return ModalAction::Close;
     }
-    let layout = layout_topic(modal, model, renderer, bounds, scale);
+    let scale = ui.scale;
+    let layout = layout_topic(modal, model, &mut services.renderer, bounds, scale);
     modal.scroll.clamp_max((layout.content_height - layout.body.height).max(0.));
     let scroll_key = key_pair(&"topic-scroll", &0u8);
     let enabled = modal.request.is_none();
 
     if let Event::Key { key: "Tab", ctrl: false, shift } = *event {
         let fields: Vec<Field> = if enabled { layout.fields.iter().map(|(f, ..)| *f).collect() } else { vec![] };
-        route_tab(&fields, shift, composing, interact);
+        route_tab(&fields, shift, composing, &mut ui.interact);
         return ModalAction::None;
     }
-    if modal.scroll.bar_event(layout.body, scale, scroll_key, event, interact) {
+    if modal.scroll.bar_event(layout.body, scale, scroll_key, event, &mut ui.interact) {
         return ModalAction::None;
     }
     let hits: Vec<ButtonHit<TopicChoice>> = layout.buttons.into_iter().map(|(h, _, _)| h).collect();
-    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, interact);
+    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, &mut ui.interact);
     if let Some(choice) = clicked {
-        if choice == TopicChoice::Cancel {
-            return ModalAction::Close;
-        }
+        if choice == TopicChoice::Cancel { return ModalAction::Close; }
         let mode = match choice {
             TopicChoice::Move => Some(DeleteProjectMode::MoveToGeneral),
             TopicChoice::Delete => Some(DeleteProjectMode::DeleteChats),
             _ => None,
         };
-        if let Err(error) = modal.submit(mode, model, interact) {
+        if let Err(error) = modal.submit(mode, model, &mut ui.interact) {
             model.notice = Some(error.to_string().into());
         }
-        interact.dirty = true;
+        ui.interact.dirty = true;
         return ModalAction::None;
     }
-    if btn_handled {
-        return ModalAction::None;
-    }
+    if btn_handled { return ModalAction::None; }
     let mut ed_handled = false;
-    let mut ed_action = ModalAction::None;
     for (field, _, _, editor_rect) in &layout.fields {
         let editor = match field {
             Field::TopicName => modal.name.as_mut(),
             Field::TopicPrompt => modal.prompt.as_mut(),
             _ => None,
         };
-        if let Some(ed) = editor {
-            let out = route_editor(
-                ed,
-                *field,
-                *editor_rect,
-                layout.body,
-                enabled,
-                event,
-                scale,
-                mobile,
-                pointer_shift,
-                input_serial,
-                interact,
-                renderer,
-                platform,
-            );
-            if let Some((f, id)) = out.focus_native {
-                ed_action = ModalAction::FocusNative(f, id);
-            } else if let Some(f) = out.request_paste {
-                ed_action = ModalAction::RequestPaste(f);
-            }
-            if out.handled {
-                ed_handled = true;
-                break;
-            }
+        if let Some(ed) = editor && route_editor(ed, *field, *editor_rect, layout.body, enabled, event, model, ui, services).0 {
+            ed_handled = true;
+            break;
         }
     }
-    modal.scroll.event(layout.body, scale, scroll_key, event, ed_handled, interact);
-    ed_action
+    modal.scroll.event(layout.body, scale, scroll_key, event, ed_handled, &mut ui.interact);
+    ModalAction::None
 }
 
 // ---------------------------------------------------------------------------
@@ -945,24 +820,13 @@ impl OperationModal {
         }
         Ok(())
     }
-    fn update(
-        &mut self,
-        dt: f32,
-        scale: f32,
-        mobile: bool,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-        renderer: &mut Renderer,
-        platform: &mut Vec<PlatformAction>,
-    ) -> ModalAction {
+    fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
         if self.identity != model.identity || self.lineage != model.account.source_lineage {
             return ModalAction::Close;
         }
-        interact.dirty |= self.scroll.update(dt, scale);
-        if let Some(ed) = &mut self.value
-            && update_editor(ed, Field::OperationValue, true, dt, scale, mobile, interact, renderer, platform)
-        {
-            return ModalAction::FocusNative(Field::OperationValue, ed.native_id());
+        ui.interact.dirty |= self.scroll.update(dt, ui.scale);
+        if let Some(ed) = &mut self.value {
+            update_editor(ed, Field::OperationValue, true, dt, model, ui, services);
         }
         ModalAction::None
     }
@@ -1018,16 +882,10 @@ fn layout_operation(modal: &OperationModal, model: &Controller, renderer: &mut R
     OpLayout { card, title_rect, field, feedback, buttons }
 }
 
-fn paint_operation(
-    modal: &mut OperationModal,
-    model: &Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    layer: &mut Layer,
-    bounds: Rect,
-    scale: f32,
-    mobile: bool,
-) {
+fn paint_operation(modal: &mut OperationModal, model: &Controller, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
+    let scale = ui.scale;
+    let renderer = &mut services.renderer;
+    let interact = &mut ui.interact;
     layer.above();
     layer.rect(bounds, sanscale::Color([0., 0., 0., 0.8]));
     let layout = layout_operation(modal, model, renderer, bounds, scale);
@@ -1035,19 +893,7 @@ fn paint_operation(
     renderer.clipped_label(layer, &modal.title, layout.title_rect, 17. * scale, color(0xe5eaf0), true, layout.card);
     if let (Some((label_rect, editor_rect)), Some(ed)) = (layout.field, modal.value.as_mut()) {
         renderer.clipped_label(layer, modal.field_label, label_rect, 11. * scale, color(0xb7c2ce), false, layout.card);
-        paint_editor(
-            layer,
-            renderer,
-            ed,
-            editor_rect,
-            layout.card,
-            15. * scale,
-            interact.focus == Some(Field::OperationValue),
-            false,
-            "",
-            true,
-            mobile,
-        );
+        paint_editor(layer, renderer, ed, editor_rect, layout.card, 15. * scale, interact.focus == Some(Field::OperationValue), false, "", true, ui.mobile);
     }
     if let Some((text, rect)) = &layout.feedback {
         renderer.clipped_label(layer, text, *rect, 12. * scale, color(0xffb4ab), false, layout.card);
@@ -1057,20 +903,7 @@ fn paint_operation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_operation(
-    modal: &mut OperationModal,
-    model: &mut Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    platform: &mut Vec<PlatformAction>,
-    bounds: Rect,
-    scale: f32,
-    mobile: bool,
-    pointer_shift: bool,
-    input_serial: u64,
-    event: &Event<'_>,
-) -> ModalAction {
+fn route_operation(modal: &mut OperationModal, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
     if modal.identity != model.identity || modal.lineage != model.account.source_lineage {
         return ModalAction::Close;
     }
@@ -1080,36 +913,35 @@ fn route_operation(
     }
     if matches!(event, Event::Key { key: "Enter", shift: false, .. })
         && !composing
-        && !mobile
+        && !ui.mobile
         && matches!(modal.operation, Operation::Rename(_))
     {
-        match modal.submit(model, platform) {
+        match modal.submit(model, &mut services.platform) {
             Ok(()) => return ModalAction::Close,
             Err(error) => {
                 model.notice = Some(error.to_string().into());
-                interact.dirty = true;
+                ui.interact.dirty = true;
                 return ModalAction::None;
             }
         }
     }
-    let layout = layout_operation(modal, model, renderer, bounds, scale);
+    let scale = ui.scale;
+    let layout = layout_operation(modal, model, &mut services.renderer, bounds, scale);
     let hits: Vec<ButtonHit<OpChoice>> = layout.buttons.into_iter().map(|(h, _, _)| h).collect();
-    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, interact);
+    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, &mut ui.interact);
     if let Some(choice) = clicked {
         let result = match choice {
             OpChoice::Close => return ModalAction::Close,
             OpChoice::Submit => {
-                let r = modal.submit(model, platform);
-                if r.is_ok() {
-                    return ModalAction::Close;
-                }
+                let r = modal.submit(model, &mut services.platform);
+                if r.is_ok() { return ModalAction::Close; }
                 r
             }
             OpChoice::Page(page) => return ModalAction::OpenOperation(Operation::Outbox(page)),
             OpChoice::Inspect(key) => return ModalAction::OpenOperation(Operation::Inspect(key)),
             OpChoice::Forget(key) => return ModalAction::OpenOperation(Operation::ForgetControl(key)),
             OpChoice::Copy(text) => {
-                platform.push(PlatformAction::Copy(text));
+                services.platform.push(PlatformAction::Copy(text));
                 Ok(())
             }
             OpChoice::Check(key) => model.check_control(&key).map(|()| {
@@ -1124,34 +956,12 @@ fn route_operation(
         if let Err(error) = result {
             model.notice = Some(error.to_string().into());
         }
-        interact.dirty = true;
+        ui.interact.dirty = true;
         return ModalAction::None;
     }
-    if btn_handled {
-        return ModalAction::None;
-    }
+    if btn_handled { return ModalAction::None; }
     if let (Some((_, editor_rect)), Some(ed)) = (layout.field, modal.value.as_mut()) {
-        let out = route_editor(
-            ed,
-            Field::OperationValue,
-            editor_rect,
-            layout.card,
-            true,
-            event,
-            scale,
-            mobile,
-            pointer_shift,
-            input_serial,
-            interact,
-            renderer,
-            platform,
-        );
-        if let Some((f, id)) = out.focus_native {
-            return ModalAction::FocusNative(f, id);
-        }
-        if let Some(f) = out.request_paste {
-            return ModalAction::RequestPaste(f);
-        }
+        route_editor(ed, Field::OperationValue, editor_rect, layout.card, true, event, model, ui, services);
     }
     ModalAction::None
 }
@@ -1202,14 +1012,10 @@ fn viewer_buttons(bounds: Rect, scale: f32) -> Vec<(ButtonHit<ViewerChoice>, &'s
     .collect()
 }
 
-fn paint_viewer(
-    viewer: &mut ImageViewer,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    layer: &mut Layer,
-    bounds: Rect,
-    scale: f32,
-) {
+fn paint_viewer(viewer: &mut ImageViewer, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
+    let scale = ui.scale;
+    let renderer = &mut services.renderer;
+    let interact = &mut ui.interact;
     layer.above();
     layer.rect(bounds, color(0x06090d));
     match renderer.image_size(&viewer.spec.path) {
@@ -1243,15 +1049,9 @@ fn paint_viewer(
     }
 }
 
-fn route_viewer(
-    viewer: &mut ImageViewer,
-    model: &Controller,
-    _renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    bounds: Rect,
-    scale: f32,
-    event: &Event<'_>,
-) -> ModalAction {
+fn route_viewer(viewer: &mut ImageViewer, model: &Controller, ui: &mut Ui, bounds: Rect, event: &Event<'_>) -> ModalAction {
+    let scale = ui.scale;
+    let interact = &mut ui.interact;
     if !viewer.spec.target.matches_source(&model.identity, model.account.source_lineage.as_deref()) {
         return ModalAction::Close;
     }
@@ -1532,14 +1332,8 @@ fn paint_one_menu(
     menu.scroll.paint(layer, clip, scale, interact, key_pair(&"menu-scroll", &tag));
 }
 
-fn paint_menu(
-    menu: &mut Menu,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    layer: &mut Layer,
-    bounds: Rect,
-    scale: f32,
-) {
+fn paint_menu(menu: &mut Menu, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
+    let (scale, interact, renderer) = (ui.scale, &mut ui.interact, &mut services.renderer);
     let (rect, parent_rect) = menu_rects(menu, bounds, scale);
     if let (Some(parent), Some(pr)) = (&mut menu.parent, parent_rect) {
         paint_one_menu(parent, pr, bounds, scale, 1, false, renderer, interact, layer);
@@ -1547,17 +1341,8 @@ fn paint_menu(
     paint_one_menu(menu, rect, bounds, scale, 0, true, renderer, interact, layer);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_menu(
-    menu: &mut Menu,
-    model: &mut Controller,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    platform: &mut Vec<PlatformAction>,
-    bounds: Rect,
-    scale: f32,
-    event: &Event<'_>,
-) -> ModalAction {
+fn route_menu(menu: &mut Menu, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
+    let (scale, interact, renderer, platform) = (ui.scale, &mut ui.interact, &mut services.renderer, &mut services.platform);
     if menu.identity != model.identity
         || menu.lineage != model.account.source_lineage
         || menu.session != model.account.selected
