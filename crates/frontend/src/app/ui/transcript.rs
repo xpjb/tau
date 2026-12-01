@@ -733,7 +733,6 @@ fn paint_autoscroll(layer: &mut crate::render::Layer, a: Vec2, s: f32, cx: &mut 
     );
     let size = 24. * s;
     cx.services.renderer.icon(
-        &cx.services.gpu,
         layer,
         crate::icons::Icon::Autoscroll,
         Rect::new(a.x - size / 2., a.y - size / 2., size, size),

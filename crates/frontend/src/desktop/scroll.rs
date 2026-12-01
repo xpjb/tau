@@ -16,6 +16,7 @@ impl WheelDecoder {
                     || self.precision.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(200));
                 (-x * 48. * scale, -y * 48. * scale, precision)
             }
+            _ => (0., 0., false),
         };
         if precision { self.precision = Some(now); }
         let horizontal = x.abs() > y.abs();

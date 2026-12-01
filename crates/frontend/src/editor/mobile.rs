@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(target_os = "android")]
-use chad::{PhysicalRect, TextInputOptions, TextInputState};
+use chad::android::{PhysicalRect, TextInputConfig, TextInputOptions};
 #[cfg(any(target_os = "android", test))]
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,10 +54,10 @@ impl Editor {
         Some((self.value.encode_utf16().count(), anchor, focus, composition))
     }
     #[cfg(target_os = "android")]
-    pub fn native_input(&self) -> Option<TextInputState> {
+    pub fn native_input(&self) -> Option<TextInputConfig> {
         if !self.visible { return None; }
         let view = self.view?;
-        Some(TextInputState {
+        Some(TextInputConfig {
             id: self.native_id,
             revision: self.native_revision,
             caret_rect: PhysicalRect::new(view.rect.x, view.rect.y, view.rect.width, view.rect.height),

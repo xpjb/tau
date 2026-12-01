@@ -10,7 +10,7 @@ use crate::{
     net::Wake,
 };
 use anyhow::Result;
-use chad::{RenderContext, wgpu};
+use chad::{Ctx, wgpu};
 use sanscale::{Rect, Vec2};
 use std::{
     collections::{HashMap, HashSet},
@@ -92,7 +92,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &impl RenderContext, store: Store, wake: Wake, mobile: bool) -> Result<Self> {
+    pub fn new(ctx: &Ctx, store: Store, wake: Wake, mobile: bool) -> Result<Self> {
         let controller = Controller::new(store, wake.clone())?;
         #[cfg(target_os = "android")]
         log::info!("tau-startup stage=controller-ready");
@@ -108,7 +108,6 @@ impl App {
         let services = ui::Services {
             renderer: Renderer::new(ctx).map_err(anyhow::Error::msg)?,
             platform: vec![],
-            gpu: ui::Gpu::new(ctx),
             wake: CounterTicker::new(wake),
             counter_bucket: None,
             dot_color: controller.health.color(Instant::now()),
@@ -191,12 +190,12 @@ impl App {
         wants_redraw
     }
     #[cfg(windows)]
-    pub fn enable_desktop_diagnostics(&mut self, ctx: &impl RenderContext) {
+    pub fn enable_desktop_diagnostics(&mut self, ctx: &Ctx) {
         if self.services.renderer.trace.is_none()
             && std::env::var_os("TAU_RENDER_TRACE").is_none_or(|value| value != "off")
         {
             self.services.renderer.trace = Some(crate::render::trace::Trace::normal(
-                self.controller.store.root.join("diagnostics"), ctx.device(), ctx.format()));
+                self.controller.store.root.join("diagnostics"), &ctx.device, ctx.surface_format));
         }
     }
     pub(crate) fn trace_started(&self) -> Option<crate::render::trace::Stamp> {
@@ -222,7 +221,7 @@ impl App {
         self.ui.dirty = true;
         true
     }
-    pub fn frame(&mut self, ctx: &impl RenderContext, view: &wgpu::TextureView) {
+    pub fn frame(&mut self, ctx: &Ctx, view: &wgpu::TextureView) {
         #[cfg(not(target_os = "android"))]
         let scene_scope = living_telemetry::scope!("frame", "scene");
         self.sync_navigation();
@@ -298,8 +297,8 @@ impl App {
         self.ui.cancel();
     }
     #[cfg(not(target_os = "android"))]
-    pub fn cursor(&self) -> chad::winit::window::CursorIcon {
-        use chad::winit::window::CursorIcon as C;
+    pub fn cursor(&self) -> chad::winit::cursor::CursorIcon {
+        use chad::winit::cursor::CursorIcon as C;
         if let Some(auto) = &self.root.workspace.chat.transcript.autoscroll {
             return if auto.speed(self.ui.scale) < 0. {
                 C::NResize

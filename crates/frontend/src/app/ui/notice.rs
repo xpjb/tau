@@ -129,7 +129,6 @@ impl Widget for NoticeWidget {
         self.close.clip = frame.clip;
         self.close.highlight(frame.layer, cx.ui, false);
         cx.services.renderer.icon(
-            &cx.services.gpu,
             frame.layer,
             Icon::Close,
             Rect::new(close.x + 10. * s, close.y + 10. * s, 20. * s, 20. * s),

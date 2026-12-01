@@ -4,9 +4,6 @@ use chad::winit::{event::KeyEvent, keyboard::{Key, KeyCode, NamedKey, PhysicalKe
 
 pub fn named(key: &Key) -> Option<&'static str> {
     Some(match key {
-        #[cfg(not(target_os = "android"))]
-        Key::Named(NamedKey::Space) => "Space",
-        #[cfg(target_os = "android")]
         Key::Character(s) if s.as_str() == " " => "Space",
         Key::Named(NamedKey::Escape) => "Escape",
         Key::Named(NamedKey::Enter) => "Enter",

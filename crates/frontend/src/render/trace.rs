@@ -74,7 +74,7 @@ pub(crate) struct Trace {
 }
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Stage { Hover, Pointer, Key, Wheel, Ime, Focus, Visibility, Resize, FileDrop, Update, Paint }
+pub(crate) enum Stage { Hover, Pointer, Key, Wheel, Ime, Focus, Visibility, Resize, Update, Paint }
 #[derive(Clone, Copy, Serialize)]
 struct Record {
     elapsed_us: u128,
@@ -179,7 +179,7 @@ impl Trace {
     pub fn wakes(&mut self, received: u64, posted: u64) {
         if received > 0 { self.push(Event::Wake { received, posted }); }
     }
-    pub(super) fn frame(&mut self, ctx: &impl RenderContext, text: &TextService,
+    pub(super) fn frame(&mut self, ctx: &Ctx, text: &TextService,
         layers: &[PaintBatch<'_>], batches: &[sanscale::Batch], commands: Commands, started: Instant) {
         // The normal path does NOT walk/hash/measure Draws. Batch validity reads
         // only the already-prepared batch's handle/revision list (no reshaping).
@@ -210,7 +210,7 @@ impl Trace {
         });
         let redraw_wait_us = self.pending_redraw.take().map(|at| at.elapsed().as_micros() as u64);
         self.push(Event::Frame {
-            redraw_wait_us, frame: ctx.frame_index(), size: ctx.size(), cpu_render_us: started.elapsed().as_micros(),
+            redraw_wait_us, frame: ctx.frame_index, size: ctx.size(), cpu_render_us: started.elapsed().as_micros(),
             layers: layers.len(), shapes: layers.iter().map(|l| l.rects.len()).sum(),
             images: layers.iter().map(|l| l.images.len()).sum(),
             text_inputs: layers.iter().map(|l| l.draws.len()).sum(), commands,

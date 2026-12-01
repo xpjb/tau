@@ -2,14 +2,13 @@ use crate::{
     app::{App, PlatformAction},
     store::Store,
 };
-use chad::android::{Config, Ctx};
 use chad::{
-    MobileEvent, PhysicalRect, TextInputOptions, wgpu,
+    ChadApp, Config, Ctx, Waker, wgpu,
+    android::{MobileViewport, PhysicalRect, TextInputOptions},
     winit::{
         event::{ButtonSource, PointerKind, PointerSource, WindowEvent},
         keyboard::{Key, ModifiersState, NamedKey},
         text_input::{TextInputRequest, TextInputResponse, TextInputSessionId},
-        window::Window,
     },
 };
 use jni::{
@@ -21,8 +20,8 @@ use jni::{
 use sanscale::Vec2;
 use std::{
     collections::HashSet,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    path::PathBuf,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -34,14 +33,13 @@ enum NativeEvent {
     Error(String),
 }
 struct Runtime {
-    window: Weak<dyn Window>,
+    waker: Waker,
     events: Vec<NativeEvent>,
 }
 struct ActivityBridge {
     vm: JavaVM,
     activity: Global<JObject<'static>>,
 }
-static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 static ACTIVITY: Mutex<Option<ActivityBridge>> = Mutex::new(None);
 
@@ -50,9 +48,7 @@ fn queue(event: NativeEvent) {
         && let Some(rt) = guard.as_mut()
     {
         rt.events.push(event);
-        if let Some(w) = rt.window.upgrade() {
-            w.request_redraw();
-        }
+        rt.waker.wake();
     }
 }
 fn java(
@@ -81,6 +77,36 @@ struct Android {
     input_menu: bool,
 }
 impl Android {
+    fn init_android(ctx: &mut Ctx) -> Result<Self, String> {
+        let startup = Instant::now();
+        let root = ctx.files_dir().join("tau2");
+        crate::crash::install(root.clone());
+        log::info!("tau-startup stage=storage-begin");
+        let waker = ctx.waker();
+        *RUNTIME.lock().map_err(|_| "Runtime lock poisoned")? = Some(Runtime {
+            waker: waker.clone(),
+            events: vec![],
+        });
+        let store = Store::open(root)
+            .map_err(|e| format!("Open authored local database: {e:#}"))?;
+        log::info!("tau-startup stage=storage-ready elapsed_ms={}", startup.elapsed().as_millis());
+        let app = App::new(ctx, store, Arc::new(move || waker.wake()), true)
+            .map_err(|e| format!("Restore client UI: {e:#}"))?;
+        log::info!("tau-startup stage=app-ready elapsed_ms={}", startup.elapsed().as_millis());
+        let mut android = Self {
+            app,
+            startup: Some(startup),
+            import_scope: None,
+            modifiers: ModifiersState::empty(),
+            touches: HashSet::new(),
+            input: None,
+            last_input_key: None,
+            last_caret: None,
+            input_menu: false,
+        };
+        android.layout(ctx);
+        Ok(android)
+    }
     fn sync_input(&mut self, ctx: &mut Ctx) {
         let (next, result) = match self.app.native_input() {
             Some((mut input, request)) => {
@@ -157,8 +183,8 @@ impl Android {
             let save_key = match &action { PlatformAction::SaveDownload { key, .. } => Some(key.clone()), _ => None };
             let result = match action {
                 PlatformAction::InputMenu => { self.input_menu = true; Ok(()) }
-                PlatformAction::Haptic => ctx.selection_haptic(),
-                PlatformAction::Background => ctx.move_task_to_back(),
+                PlatformAction::Haptic => { ctx.selection_haptic(); Ok(()) }
+                PlatformAction::Background => { ctx.move_task_to_back(); Ok(()) }
                 PlatformAction::PickFile { identity, session } => {
                     self.import_scope = Some((identity, session));
                     java(|env, activity| {
@@ -226,51 +252,7 @@ impl Android {
         }
     }
 }
-impl chad::android::App for Android {
-    fn configure(files_dir: &Path) -> Result<(), String> {
-        let root = files_dir.join("tau2");
-        crate::crash::install(root.clone());
-        let _ = DATA_ROOT.set(root);
-        Ok(())
-    }
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        let startup = Instant::now();
-        log::info!("tau-startup stage=storage-begin");
-        let root = DATA_ROOT.get().ok_or("Private storage unavailable")?.clone();
-        *RUNTIME.lock().map_err(|_| "Runtime lock poisoned")? = Some(Runtime {
-            window: Arc::downgrade(&ctx.window),
-            events: vec![],
-        });
-        let window = Arc::downgrade(&ctx.window);
-        let store = Store::open(root)
-            .map_err(|e| format!("Open authored local database: {e:#}"))?;
-        log::info!("tau-startup stage=storage-ready elapsed_ms={}", startup.elapsed().as_millis());
-        let app = App::new(
-            ctx,
-            store,
-            Arc::new(move || {
-                if let Some(w) = window.upgrade() {
-                    w.request_redraw();
-                }
-            }),
-            true,
-        )
-        .map_err(|e| format!("Restore client UI: {e:#}"))?;
-        log::info!("tau-startup stage=app-ready elapsed_ms={}", startup.elapsed().as_millis());
-        let mut android = Self {
-            app,
-            startup: Some(startup),
-            import_scope: None,
-            modifiers: ModifiersState::empty(),
-            touches: HashSet::new(),
-            input: None,
-            last_input_key: None,
-            last_caret: None,
-            input_menu: false,
-        };
-        android.layout(ctx);
-        Ok(android)
-    }
+impl ChadApp for Android {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         self.native_events();
         match event {
@@ -339,11 +321,9 @@ impl chad::android::App for Android {
         }
         self.actions(ctx);
     }
-    fn mobile_event(&mut self, ctx: &mut Ctx, event: MobileEvent) {
-        if matches!(event, MobileEvent::ViewportChanged(_)) {
-            self.layout(ctx);
-            ctx.request_redraw();
-        }
+    fn viewport_changed(&mut self, ctx: &mut Ctx, _viewport: MobileViewport) {
+        self.layout(ctx);
+        ctx.request_redraw();
     }
     fn text_input_request(
         &mut self,
@@ -398,7 +378,7 @@ impl chad::android::App for Android {
     }
 }
 
-chad::android_activity_entry!(
+chad::android_entry!(
     Android,
     Config {
         redraw: chad::RedrawMode::OnDemand,
@@ -407,7 +387,8 @@ chad::android_activity_entry!(
             ..wgpu::Limits::downlevel_defaults()
         },
         ..Default::default()
-    }
+    },
+    Android::init_android
 );
 
 #[unsafe(no_mangle)]

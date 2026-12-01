@@ -192,7 +192,6 @@ impl Widget for Button {
             if let Some((icon, size)) = self.icon {
                 let size = size * cx.ui.scale;
                 cx.services.renderer.icon(
-                    &cx.services.gpu,
                     layer,
                     icon,
                     Rect::new(rect.x + (rect.width - size) / 2., rect.y + (rect.height - size) / 2., size, size),

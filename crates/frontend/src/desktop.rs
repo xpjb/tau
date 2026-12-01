@@ -4,10 +4,11 @@ use crate::{
     store::{SavedDownload, Settings, Store},
 };
 use chad::winit::{
+    cursor::CursorIcon,
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, MouseButton, WindowEvent},
+    event::{ButtonSource, ElementState, Ime, MouseButton, PointerKind, PointerSource, WindowEvent},
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{CursorIcon, UserAttentionType},
+    window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, UserAttentionType},
 };
 use chad::{ChadApp, Config, Ctx, wgpu};
 use sanscale::Vec2;
@@ -30,8 +31,8 @@ enum DesktopEvent {
     Saved(String, Result<SavedDownload, String>),
     Extracted(DownloadTarget, Result<(), String>),
 }
-struct Desktop {
-    app: App,
+pub(crate) struct Desktop {
+    pub(crate) app: App,
     wake: Arc<WakeGate>,
     cursor: Vec2,
     cursor_icon: CursorIcon,
@@ -55,20 +56,27 @@ fn root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Tau2")
 }
-impl ChadApp for Desktop {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
+impl Desktop {
+    pub(crate) fn new(ctx: &mut Ctx, data_root: PathBuf, mobile: bool) -> Result<Self, String> {
         let _busy = living_telemetry::busy!("ui", "init");
-        crate::telemetry::set_refresh_rate_millihertz(ctx.window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz()));
-        #[cfg(windows)]
-        {
-            use chad::winit::{
-                platform::windows::{IconExtWindows, WindowExtWindows},
-                window::Icon,
-            };
-            let icon = Icon::from_resource(1, None).map_err(|e| e.to_string())?;
-            ctx.window.set_taskbar_icon(Some(icon));
+        if let Some(window) = ctx.window() {
+            crate::telemetry::set_refresh_rate_millihertz(
+                window.current_monitor().and_then(|monitor| monitor.current_video_mode()).and_then(|mode| mode.refresh_rate_millihertz()).map(|r| r.get()),
+            );
+            #[cfg(windows)]
+            {
+                use chad::winit::platform::windows::{WinIcon, WindowExtWindows};
+                let icon = WinIcon::from_resource(1, None).map_err(|e| e.to_string())?;
+                window.set_taskbar_icon(Some(icon.into()));
+            }
+            if let Some(enable) = ImeEnableRequest::new(
+                ImeCapabilities::new().with_cursor_area(),
+                ImeRequestData::default(),
+            ) {
+                let _ = window.request_ime_update(ImeRequest::Enable(enable));
+            }
         }
-        let store = Store::open(root()).map_err(|e| e.to_string())?;
+        let store = Store::open(data_root).map_err(|e| e.to_string())?;
         if let Ok(server_url) = std::env::var("TAU2_SERVER") {
             store
                 .put("", "settings", &Settings { server_url })
@@ -76,13 +84,14 @@ impl ChadApp for Desktop {
         }
         let waker = ctx.waker();
         let wake = WakeGate::new(Arc::new(move || waker.wake()));
-        let mut app = App::new(ctx, store, wake.callback(), false)
+        let mut app = App::new(ctx, store, wake.callback(), mobile)
             .map_err(|e| e.to_string())?;
         #[cfg(windows)]
-        app.enable_desktop_diagnostics(ctx);
-        app.ui.window_focused = ctx.window.has_focus();
+        if ctx.window().is_some() {
+            app.enable_desktop_diagnostics(ctx);
+        }
+        app.ui.window_focused = ctx.window().map_or(ctx.focused, |w| w.has_focus());
         living_telemetry::set_ui_active(app.ui.window_focused && app.ui.visible);
-        ctx.window.set_ime_allowed(true);
         let (tx, rx) = mpsc::channel();
         let attention_identity = app.controller.identity.clone();
         crate::telemetry::update_app_state(&app.controller, app.ui.window_focused, app.ui.visible, true);
@@ -93,7 +102,7 @@ impl ChadApp for Desktop {
             cursor_icon: CursorIcon::Default,
             modifiers: ModifiersState::empty(),
             scroll: WheelDecoder::default(),
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard: ctx.window().and_then(|_| arboard::Clipboard::new().ok()),
             rx,
             tx,
             attention_identity,
@@ -101,6 +110,8 @@ impl ChadApp for Desktop {
             attention_requested: false,
         })
     }
+}
+impl ChadApp for Desktop {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         let _busy = living_telemetry::busy!("ui", "window_event");
         match event {
@@ -113,23 +124,22 @@ impl ChadApp for Desktop {
             _ => {}
         }
         let recorded_input = match event {
-            WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) | WindowEvent::DroppedFile(_) => living_telemetry::input_received(),
+            WindowEvent::PointerMoved { .. } | WindowEvent::PointerButton { .. } | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) => living_telemetry::input_received(),
             _ => false,
         };
         let force_state = matches!(event, WindowEvent::Focused(_) | WindowEvent::Occluded(_));
         let started = self.app.trace_started();
         let event_scope = living_telemetry::scope!("ui", "dispatch_event");
         let stage = match event {
-            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => Some(Stage::Hover),
-            WindowEvent::MouseInput { .. } => Some(Stage::Pointer),
+            WindowEvent::PointerMoved { .. } | WindowEvent::PointerLeft { .. } => Some(Stage::Hover),
+            WindowEvent::PointerButton { .. } => Some(Stage::Pointer),
             WindowEvent::KeyboardInput { .. } => Some(Stage::Key),
             WindowEvent::MouseWheel { .. } => Some(Stage::Wheel),
             WindowEvent::Ime(_) => Some(Stage::Ime),
             WindowEvent::Focused(_) => Some(Stage::Focus),
             WindowEvent::Occluded(_) => Some(Stage::Visibility),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => Some(Stage::Resize),
-            WindowEvent::DroppedFile(_) => Some(Stage::FileDrop),
+            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => Some(Stage::Resize),
             _ => None,
         };
         match event {
@@ -141,36 +151,61 @@ impl ChadApp for Desktop {
                     self.app.report(result);
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
+            WindowEvent::PointerMoved {
+                position,
+                source: PointerSource::Mouse | PointerSource::Unknown,
+                ..
+            } => {
                 self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 self.app.hover(Some(self.cursor));
                 self.app.motion(0, self.cursor);
             }
-            WindowEvent::CursorLeft { .. } => self.app.hover(None),
+            WindowEvent::PointerMoved {
+                position,
+                source: PointerSource::Touch { finger_id, .. },
+                ..
+            } => {
+                let point = Vec2::new(position.x as f32, position.y as f32);
+                self.app.motion(finger_id.into_raw() as u64, point);
+            }
+            WindowEvent::PointerLeft {
+                kind: PointerKind::Mouse | PointerKind::Unknown,
+                ..
+            } => self.app.hover(None),
             WindowEvent::Occluded(occluded) => {
                 self.app.set_connection_visible(!occluded);
                 if *occluded { living_telemetry::clear_pending_frame(); }
             }
-            WindowEvent::Moved(_) => crate::telemetry::set_refresh_rate_millihertz(
-                ctx.window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz())),
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Moved(_) => {
+                if let Some(window) = ctx.window() {
+                    crate::telemetry::set_refresh_rate_millihertz(
+                        window.current_monitor().and_then(|monitor| monitor.current_video_mode()).and_then(|mode| mode.refresh_rate_millihertz()).map(|r| r.get()),
+                    );
+                }
+            }
+            WindowEvent::SurfaceResized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.app.resize(ctx.size(), ctx.scale_factor() as f32, Vec2::new(0., 0.));
                 living_telemetry::redraw_requested();
                 ctx.request_redraw();
             }
             WindowEvent::Focused(true) => {
                 self.app.ui.window_focused = true;
                 if self.attention_requested {
-                    ctx.window.request_user_attention(None);
+                    if let Some(window) = ctx.window() {
+                        window.request_user_attention(None);
+                    }
                     self.attention_requested = false;
                 }
                 living_telemetry::redraw_requested();
                 ctx.request_redraw();
             }
-            WindowEvent::MouseInput {
+            WindowEvent::PointerButton {
                 state,
-                button: MouseButton::Left,
+                position,
+                button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } => {
+                self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 if *state == ElementState::Pressed {
                     if !self.app.cancel_autoscroll() {
                         self.app.press(0, self.cursor, false);
@@ -179,19 +214,37 @@ impl ChadApp for Desktop {
                     self.app.release(0, self.cursor);
                 }
             }
-            WindowEvent::MouseInput {
+            WindowEvent::PointerButton {
                 state,
-                button: MouseButton::Middle,
-                ..
-            } => self
-                .app
-                .middle(*state == ElementState::Pressed, self.cursor),
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
+                position,
+                button: ButtonSource::Mouse(MouseButton::Middle),
                 ..
             } => {
+                self.cursor = Vec2::new(position.x as f32, position.y as f32);
+                self.app.middle(*state == ElementState::Pressed, self.cursor);
+            }
+            WindowEvent::PointerButton {
+                state: ElementState::Pressed,
+                position,
+                button: ButtonSource::Mouse(MouseButton::Right),
+                ..
+            } => {
+                self.cursor = Vec2::new(position.x as f32, position.y as f32);
                 self.app.context_at(self.cursor);
+            }
+            WindowEvent::PointerButton {
+                state,
+                position,
+                button: ButtonSource::Touch { finger_id, .. },
+                ..
+            } => {
+                let id = finger_id.into_raw() as u64;
+                let point = Vec2::new(position.x as f32, position.y as f32);
+                if *state == ElementState::Pressed {
+                    self.app.press(id, point, true);
+                } else {
+                    self.app.release(id, point);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (amount, horizontal, precise) = self.scroll.decode(delta, ctx.scale_factor() as f32, self.modifiers.shift_key(), Instant::now());
@@ -221,7 +274,7 @@ impl ChadApp for Desktop {
                     return;
                 }
                 let control = (self.modifiers.control_key() && !self.modifiers.alt_key())
-                    || self.modifiers.super_key();
+                    || self.modifiers.meta_key();
                 let shift = self.modifiers.shift_key();
                 if let Some(key) = crate::keyboard::named(&event.logical_key) {
                     self.app.key(key, control, shift);
@@ -235,10 +288,6 @@ impl ChadApp for Desktop {
                 {
                     self.app.input(text);
                 }
-            }
-            WindowEvent::DroppedFile(path) => {
-                let result = self.app.controller.attach(path, None);
-                self.app.report(result);
             }
             WindowEvent::Focused(false) => {
                 self.app.ui.window_focused = false;
@@ -287,7 +336,7 @@ impl ChadApp for Desktop {
                     }
                 }
                 DesktopEvent::Pick(Err(error)) => self.app.report(Err(anyhow::anyhow!(error))),
-                DesktopEvent::Saved(key, result) => self.app.complete_save(&key,result),
+                DesktopEvent::Saved(key, result) => self.app.complete_save(&key, result),
                 DesktopEvent::Extracted(target, result) => self.app.complete_extraction(&target, result),
             }
         }
@@ -310,14 +359,20 @@ impl ChadApp for Desktop {
         self.seen_finished = finished;
         if self.app.ui.window_focused {
             if self.attention_requested {
-                ctx.window.request_user_attention(None);
+                if let Some(window) = ctx.window() {
+                    window.request_user_attention(None);
+                }
                 self.attention_requested = false;
             }
         } else if new_delivery {
-            ctx.window.request_user_attention(Some(UserAttentionType::Informational));
+            if let Some(window) = ctx.window() {
+                window.request_user_attention(Some(UserAttentionType::Informational));
+            }
             self.attention_requested = true;
         } else if self.attention_requested && self.seen_finished.is_empty() {
-            ctx.window.request_user_attention(None);
+            if let Some(window) = ctx.window() {
+                window.request_user_attention(None);
+            }
             self.attention_requested = false;
         }
         self.app.trace_stage(Stage::Update, ctx.frame_index, started);
@@ -334,11 +389,12 @@ impl ChadApp for Desktop {
         telemetry_frame.field("height", ctx.size().1);
         telemetry_frame.field("connected", self.app.controller.epoch.is_some());
         telemetry_frame.phase("platform");
-        if let Some(rect) = self.app.ime_rect() {
-            ctx.window.set_ime_cursor_area(
-                PhysicalPosition::new(rect.x as f64, rect.y as f64),
-                PhysicalSize::new(rect.width.ceil() as u32, rect.height.ceil() as u32),
+        if let (Some(window), Some(rect)) = (ctx.window(), self.app.ime_rect()) {
+            let data = ImeRequestData::default().with_cursor_area(
+                PhysicalPosition::new(rect.x as f64, rect.y as f64).into(),
+                PhysicalSize::new(rect.width.ceil() as u32, rect.height.ceil() as u32).into(),
             );
+            let _ = window.request_ime_update(ImeRequest::Update(data));
         }
         self.sync_cursor(ctx);
         self.app.trace_stage(Stage::Paint, ctx.frame_index, started);
@@ -355,7 +411,9 @@ impl Desktop {
         let icon = self.app.cursor();
         if icon != self.cursor_icon {
             self.cursor_icon = icon;
-            ctx.window.set_cursor(icon);
+            if let Some(window) = ctx.window() {
+                window.set_cursor(icon.into());
+            }
         }
     }
     fn actions(&mut self) {
@@ -398,18 +456,19 @@ impl Desktop {
                         }
                     });
                 }
-                PlatformAction::SaveDownload {key,source,name} => {
+                PlatformAction::SaveDownload { key, source, name } => {
                     let tx = self.tx.clone();
                     let waker = self.wake.clone();
                     std::thread::spawn(move || {
-                        let result=crate::downloads::default_directory()
-                            .and_then(|root|crate::downloads::save_into(&root,&source,&name))
-                            .map_err(|e|e.to_string());
-                        let _=tx.send(DesktopEvent::Saved(key,result));waker.wake();
+                        let result = crate::downloads::default_directory()
+                            .and_then(|root| crate::downloads::save_into(&root, &source, &name))
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(DesktopEvent::Saved(key, result));
+                        waker.wake();
                     });
                 }
                 PlatformAction::UseDownload(saved, action, target) => {
-                    let path=PathBuf::from(saved.reference);
+                    let path = PathBuf::from(saved.reference);
                     if !path.is_file() {
                         let result = self.app.controller.forget_download_for(
                             &target.identity, &target.lineage, &target.session, &target.entry,
@@ -433,7 +492,7 @@ impl Desktop {
                             self.app.complete_extraction(&completion_target, Err(error.to_string()));
                         }
                     } else {
-                        self.app.report(crate::downloads::use_saved(&path,action));
+                        self.app.report(crate::downloads::use_saved(&path, action));
                     }
                 }
                 PlatformAction::OpenUrl(url) => {
@@ -489,18 +548,22 @@ pub fn run() -> Result<(), String> {
         let icon = image::load_from_memory(include_bytes!("../assets/tau-beta.png"))
             .map_err(|e| e.to_string())?
             .to_rgba8();
-        chad::run::<Desktop>(Config {
-            title: "Tau Beta".into(),
-            icon: Some(chad::AppIcon {
-                width: icon.width(),
-                height: icon.height(),
-                rgba: icon.into_raw(),
-            }),
-            size: (1100, 760),
-            redraw: chad::RedrawMode::OnDemand,
-            device_limits: limits(),
-            ..Default::default()
-        })
+        let data = data_root.clone();
+        chad::run(
+            Config {
+                title: "Tau Beta".into(),
+                icon: Some(chad::AppIcon {
+                    width: icon.width(),
+                    height: icon.height(),
+                    rgba: icon.into_raw(),
+                }),
+                size: (1100, 760),
+                redraw: chad::RedrawMode::OnDemand,
+                device_limits: limits(),
+                ..Default::default()
+            },
+            move |ctx| Desktop::new(ctx, data, false),
+        )
     })();
     if let Err(error) = &result { crate::crash::record_error(&data_root, error); }
     crate::telemetry::shutdown();
@@ -512,27 +575,7 @@ pub fn limits() -> wgpu::Limits {
         ..wgpu::Limits::downlevel_defaults()
     }
 }
-pub fn screenshot(path: &Path, phone: bool, connection_preview: Option<ConnectionPreview>, downloads_preview: bool) -> Result<(), String> {
-    let size = if phone { (1080, 2160) } else { (1280, 900) };
-    let ctx = chad::HeadlessCtx::new(&Config {
-        size,
-        device_limits: limits(),
-        ..Default::default()
-    })?;
-    let root = std::env::temp_dir().join(format!("tau-preview-{}", uuid::Uuid::new_v4()));
-    let store = Store::open(root.clone()).map_err(|e| e.to_string())?;
-    let mut app = App::new(&ctx, store, Arc::new(|| {}), phone).map_err(|e| e.to_string())?;
-    app.back(); // The offline fixture bypasses first-run connection setup.
-    crate::demo::populate(&mut app.controller).map_err(|e| e.to_string())?;
-    if downloads_preview {
-        crate::demo::populate_downloads(&mut app.controller).map_err(|e| e.to_string())?;
-        app.preview_attachments();
-    }
-    app.resize(size, if phone { 2.5 } else { 1. }, Vec2::new(0., 0.));
-    app.tick(0.);
-    if let Some(preview) = connection_preview { app.preview_connection(preview); }
-    app.frame(&ctx, ctx.view());
-    let rgba = ctx.read_rgba8()?;
+pub fn save_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -543,9 +586,35 @@ pub fn screenshot(path: &Path, phone: bool, connection_preview: Option<Connectio
     encoder
         .write_header()
         .map_err(|e| e.to_string())?
-        .write_image_data(&rgba)
-        .map_err(|e| e.to_string())?;
-    drop(app);
+        .write_image_data(rgba)
+        .map_err(|e| e.to_string())
+}
+pub fn screenshot(path: &Path, phone: bool, connection_preview: Option<ConnectionPreview>, downloads_preview: bool) -> Result<(), String> {
+    let size = if phone { (1080, 2160) } else { (1280, 900) };
+    let root = std::env::temp_dir().join(format!("tau-preview-{}", uuid::Uuid::new_v4()));
+    let mut headless = chad::Headless::new(
+        Config {
+            size,
+            device_limits: limits(),
+            ..Default::default()
+        },
+        |ctx| Desktop::new(ctx, root.clone(), phone),
+    )?;
+    headless.set_scale_factor(if phone { 2.5 } else { 1.0 });
+    let app = &mut headless.app.app;
+    app.back(); // The offline fixture bypasses first-run connection setup.
+    crate::demo::populate(&mut app.controller).map_err(|e| e.to_string())?;
+    if downloads_preview {
+        crate::demo::populate_downloads(&mut app.controller).map_err(|e| e.to_string())?;
+        app.preview_attachments();
+    }
+    if let Some(preview) = connection_preview {
+        app.preview_connection(preview);
+    }
+    headless.step(0.0);
+    let rgba = headless.read_rgba8()?;
+    save_png(path, size, &rgba)?;
+    drop(headless);
     let _ = std::fs::remove_dir_all(root);
     Ok(())
 }

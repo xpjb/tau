@@ -126,7 +126,6 @@ impl Widget for AttachmentCard {
         let rect = frame.bounds;
         let viewport = frame.clip;
         let layer = &mut *frame.layer;
-        let ctx = &cx.services.gpu;
         let image = attachment.kind == AttachmentKind::Image;
         let path = cx.model.attachment_path(session, entry);
         let key = Controller::download_key(session, entry);
@@ -154,7 +153,7 @@ impl Widget for AttachmentCard {
                 Rect::new(x, panel.y - (224. + if caption.is_some() { 24. } else { 0. }) * s, width, 216. * s);
             let clip = crate::render::intersect(preview, viewport);
             layer.clipped_rounded_rect(preview, 8. * s, color(0x101820), viewport);
-            if cached && let Ok((w, h)) = cx.services.renderer.image_size(ctx, &path) {
+            if cached && let Ok((w, h)) = cx.services.renderer.image_size(&path) {
                 preview_available = true;
                 let fit = (width / w as f32).min(preview.height / h as f32);
                 let image_rect = Rect::new(
@@ -179,7 +178,6 @@ impl Widget for AttachmentCard {
                     "Download to preview"
                 };
                 cx.services.renderer.clipped_icon(
-                    ctx,
                     layer,
                     Icon::Image,
                     Rect::new(x + width / 2. - 16. * s, preview.y + 74. * s, 32. * s, 32. * s),

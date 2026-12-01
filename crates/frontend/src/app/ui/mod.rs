@@ -371,7 +371,6 @@ impl Widget for RootWidget {
 pub(super) struct Services {
     pub(super) renderer: Renderer,
     pub(super) platform: Vec<PlatformAction>,
-    pub(super) gpu: Gpu,
     pub(super) transfers: super::attachments::Transfers,
     pub(super) wake: super::CounterTicker,
     pub(super) counter_bucket: Option<u128>,
@@ -504,44 +503,5 @@ impl UiState {
             self.paste = None;
         }
         self.dirty = true;
-    }
-}
-
-/// GPU handles are stable services. Widgets need not borrow the host window or
-/// carry it through the model to upload an icon/image.
-pub(super) struct Gpu {
-    device: chad::wgpu::Device,
-    queue: chad::wgpu::Queue,
-    format: chad::wgpu::TextureFormat,
-}
-impl Gpu {
-    pub fn new(ctx: &impl chad::RenderContext) -> Self {
-        Self { device: ctx.device().clone(), queue: ctx.queue().clone(), format: ctx.format() }
-    }
-}
-impl chad::RenderContext for Gpu {
-    fn device(&self) -> &chad::wgpu::Device {
-        &self.device
-    }
-    fn queue(&self) -> &chad::wgpu::Queue {
-        &self.queue
-    }
-    fn format(&self) -> chad::wgpu::TextureFormat {
-        self.format
-    }
-    fn size(&self) -> (u32, u32) {
-        (0, 0)
-    }
-    fn dt(&self) -> f32 {
-        0.
-    }
-    fn elapsed(&self) -> f32 {
-        0.
-    }
-    fn frame_index(&self) -> u64 {
-        0
-    }
-    fn alpha(&self) -> f32 {
-        0.
     }
 }

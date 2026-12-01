@@ -1,6 +1,6 @@
 //! Same-window IME adapter. All input destinations are retained, source-bound fields.
 use super::*;
-use chad::{PhysicalRect, TextInputState};
+use chad::android::{PhysicalRect, TextInputConfig};
 use chad::winit::text_input::{
     TextInputApplyResult, TextInputEdit, TextInputRequest, TextInputResponse,
     TextInputSessionId, TextInputState as PlatformTextInputState, TextSelection, TextSnapshot,
@@ -26,7 +26,7 @@ impl App {
         }
         (field.editor.native_id() == edit.token).then_some(&field.editor)
     }
-    pub fn native_input(&self) -> Option<(TextInputState, u64)> {
+    pub fn native_input(&self) -> Option<(TextInputConfig, u64)> {
         let mut input = self.native_editor()?.native_input()?;
         let field = self.root.editor_ref(Some(self.ui.native.as_ref()?.target))?;
         let rect = crate::render::intersect(field.control.rect?, field.control.clip);

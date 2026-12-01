@@ -1,4 +1,4 @@
-use chad::{RenderContext, wgpu};
+use chad::{Ctx, wgpu};
 use sanscale::{Align, Color, Draw, Rect, Style, TextService, Vec2};
 use std::{
     collections::HashMap,
@@ -228,6 +228,8 @@ pub struct Selection {
 }
 pub struct Renderer {
     pub(crate) trace: Option<trace::Trace>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     pub text: TextService,
     pub faces: Faces,
     pub messages: HashMap<String, MessageView>,
@@ -245,18 +247,18 @@ pub struct Renderer {
     tooltip_labels: HashMap<&'static str, crate::tooltip::RichLabel>,
 }
 impl Renderer {
-    pub fn new(ctx: &impl RenderContext) -> Result<Self, String> {
+    pub fn new(ctx: &Ctx) -> Result<Self, String> {
         let mut text = TextService::new();
         let faces = crate::fonts::load(&mut text)?;
-        text.set_target(ctx.device(), ctx.format());
+        text.set_target(&ctx.device, ctx.surface_format);
         let shader = ctx
-            .device()
+            .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Tau shapes"),
                 source: wgpu::ShaderSource::Wgsl(SHADER.into()),
             });
         let pipeline = ctx
-            .device()
+            .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Tau shapes"),
                 layout: None,
@@ -275,7 +277,7 @@ impl Renderer {
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.format(),
+                        format: ctx.surface_format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -287,7 +289,7 @@ impl Renderer {
                 cache: None,
             });
         let image_layout =
-            ctx.device()
+            ctx.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("Tau image"),
                     entries: &[
@@ -310,20 +312,20 @@ impl Renderer {
                     ],
                 });
         let layout = ctx
-            .device()
+            .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
                 bind_group_layouts: &[Some(&image_layout)],
                 immediate_size: 0,
             });
         let image_shader = ctx
-            .device()
+            .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Tau image"),
                 source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
             });
         let image_pipeline = ctx
-            .device()
+            .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Tau image"),
                 layout: Some(&layout),
@@ -342,7 +344,7 @@ impl Renderer {
                     entry_point: Some("fs"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.format(),
+                        format: ctx.surface_format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -353,13 +355,15 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             });
-        let sampler = ctx.device().create_sampler(&wgpu::SamplerDescriptor {
+        let sampler = ctx.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         Ok(Self {
-            trace: trace::Trace::from_env(ctx.device(), ctx.format()),
+            trace: trace::Trace::from_env(&ctx.device, ctx.surface_format),
+            device: ctx.device.clone(),
+            queue: ctx.queue.clone(),
             text,
             faces,
             messages: HashMap::new(),
@@ -685,7 +689,6 @@ impl Renderer {
     }
     pub fn image_size(
         &mut self,
-        ctx: &impl RenderContext,
         path: &Path,
     ) -> Result<(u32, u32), String> {
         if let Some(image) = self.images.get(path) {
@@ -709,7 +712,7 @@ impl Renderer {
         };
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
-        let image = self.upload_image(ctx, &rgba, width, height);
+        let image = self.upload_image(&rgba, width, height);
         // Bound decoded GPU images, not the verified originals on disk.
         if self.images.len() >= 16 {
             self.images.clear();
@@ -719,12 +722,11 @@ impl Renderer {
     }
     fn upload_image(
         &self,
-        ctx: &impl RenderContext,
         rgba: &[u8],
         width: u32,
         height: u32,
     ) -> Image {
-        let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Tau preview"),
             size: wgpu::Extent3d {
                 width,
@@ -738,7 +740,7 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        ctx.queue().write_texture(
+        self.queue.write_texture(
             texture.as_image_copy(),
             rgba,
             wgpu::TexelCopyBufferLayout {
@@ -748,7 +750,7 @@ impl Renderer {
             },
             texture.size(),
         );
-        let bind = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.image_layout,
             entries: &[
@@ -772,18 +774,16 @@ impl Renderer {
     }
     pub fn icon(
         &mut self,
-        ctx: &impl RenderContext,
         layer: &mut Layer,
         icon: crate::icons::Icon,
         rect: Rect,
         color: u32,
     ) {
-        self.clipped_icon(ctx, layer, icon, rect, color, rect);
+        self.clipped_icon(layer, icon, rect, color, rect);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn clipped_icon(
         &mut self,
-        ctx: &impl RenderContext,
         layer: &mut Layer,
         icon: crate::icons::Icon,
         rect: Rect,
@@ -799,12 +799,12 @@ impl Renderer {
         let key = PathBuf::from(format!("tau-icon/{}/{size}/{variant}", icon.name()));
         if self.icons.get(&key).is_none_or(|(old, _)| *old != stamp) {
             let rgba = icon.pixels(size, color);
-            let image = self.upload_image(ctx, &rgba, size, size);
+            let image = self.upload_image(&rgba, size, size);
             self.icons.insert(key.clone(), (stamp, image));
         }
         layer.images.push((key, rect, intersect(rect, clip)));
     }
-    pub fn draw(&mut self, ctx: &impl RenderContext, target: &wgpu::TextureView, layers: &[Layer]) {
+    pub fn draw(&mut self, ctx: &Ctx, target: &wgpu::TextureView, layers: &[Layer]) {
         #[cfg(not(target_os = "android"))]
         let prepare_scope = living_telemetry::scope!("renderer", "prepare");
         let trace_started = self.trace.as_ref().map(|_| std::time::Instant::now());
@@ -819,7 +819,7 @@ impl Renderer {
         let mut shapes = vec![];
         let mut image_buffers = vec![];
         for layer in &layers {
-            batches.push(self.text.prepare(ctx.device(), ctx.queue(), layer.draws));
+            batches.push(self.text.prepare(&ctx.device, &ctx.queue, layer.draws));
             let mut vertices = vec![];
             for shape in layer.rects {
                 let r = shape.clip;
@@ -852,7 +852,7 @@ impl Renderer {
             }
             shapes.push((
                 vertices.len() as u32,
-                ctx.device()
+                ctx.device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: None,
                         contents: bytemuck::cast_slice(&vertices),
@@ -875,7 +875,7 @@ impl Renderer {
                         let p = ndc(x, y);
                         [p[0], p[1], u, v]
                     });
-                    ctx.device()
+                    ctx.device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: None,
                             contents: bytemuck::cast_slice(&verts),
@@ -889,7 +889,7 @@ impl Renderer {
         drop(prepare_scope);
         #[cfg(not(target_os = "android"))]
         let encode_scope = living_telemetry::scope!("renderer", "encode");
-        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Tau"),
@@ -955,7 +955,7 @@ impl Renderer {
         drop(encode_scope);
         #[cfg(not(target_os = "android"))]
         let submit_scope = living_telemetry::scope!("renderer", "submit");
-        ctx.queue().submit([encoder.finish()]);
+        ctx.queue.submit([encoder.finish()]);
         #[cfg(not(target_os = "android"))]
         drop(submit_scope);
         commands.submitted = true;

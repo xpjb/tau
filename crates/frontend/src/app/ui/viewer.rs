@@ -165,7 +165,7 @@ impl Widget for ImageViewer {
         self.image = None;
         frame.layer.above();
         frame.layer.rect(b, color(0x06090d));
-        match cx.services.renderer.image_size(&cx.services.gpu, &self.spec.path) {
+        match cx.services.renderer.image_size(&self.spec.path) {
             Ok((w, h)) => {
                 let fit = (b.width / w as f32).min((b.height - 100. * s) / h as f32);
                 let width = w as f32 * fit * self.zoom;

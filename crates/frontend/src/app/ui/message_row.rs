@@ -99,7 +99,7 @@ impl Disclosure {
         self.control.rect = Some(r); self.control.clip = frame.clip; self.control.corners = Some([4. * s; 4]);
         let ink = if self.error { 0xffb4ab } else { 0xb7c2ce };
         let inset = if let Some(open) = self.open {
-            cx.services.renderer.clipped_icon(&cx.services.gpu, frame.layer, if open { Icon::ChevronDown } else { Icon::ChevronRight },
+            cx.services.renderer.clipped_icon(frame.layer, if open { Icon::ChevronDown } else { Icon::ChevronRight },
                 Rect::new(x, r.y + 6. * s, 14. * s, 14. * s), ink, frame.clip);
             18. * s
         } else { 0. };

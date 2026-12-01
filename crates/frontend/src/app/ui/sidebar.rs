@@ -263,7 +263,7 @@ impl Widget for Sidebar {
             );
             let ring = Rect::new(rect.x + rect.width - 33. * s, y + 11. * s, 18. * s, 18. * s);
             let (ratio, tint) = cx.model.cache_ttl(session).meter();
-            cx.services.renderer.clipped_icon(&cx.services.gpu, layer, Icon::CacheTtl(ratio), ring, tint, clip);
+            cx.services.renderer.clipped_icon(layer, Icon::CacheTtl(ratio), ring, tint, clip);
             let target = crate::render::intersect(Rect::new(ring.x - 7. * s, ring.y - 7. * s, 32. * s, 32. * s), clip);
             if target.height > 0. {
                 let info = Info::CacheTtl(session.id.clone());
