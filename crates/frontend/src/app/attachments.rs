@@ -1,4 +1,5 @@
 use super::*;
+use crate::notice::DownloadTarget;
 #[cfg(test)]
 use tau_net::TransferStatus;
 
@@ -230,15 +231,15 @@ pub(in crate::app) struct Transfers {
     pub(in crate::app) progress_clock: Instant,
     pub(in crate::app) progress_bucket: Option<u128>,
 }
-impl ui::Context<'_> {
+impl App {
     /// A file button starts a verified cache transfer, then saves to Downloads/Tau
     /// on completion. Image previews are cache-only until Save is explicitly pressed.
-    pub(in crate::app) fn finish_exports(&mut self) {
-        let actions = completed_exports(&mut self.services.transfers.pending_exports, &self.model.downloads);
+    pub(super) fn finish_exports(&mut self) {
+        let actions = completed_exports(&mut self.services.transfers.pending_exports, &self.controller.downloads);
         for action in actions {
             if let PlatformAction::SaveDownload { key, .. } = &action {
                 if self.services.transfers.export_targets.get(key).is_some_and(|target|
-                    target.matches_source(&self.model.identity, self.model.account.source_lineage.as_deref())) {
+                    target.matches_source(&self.controller.identity, self.controller.account.source_lineage.as_deref())) {
                     self.services.transfers.saving_downloads.insert(key.clone());
                     self.services.platform.push(action);
                 } else {
@@ -252,9 +253,9 @@ impl ui::Context<'_> {
     }
     pub(in crate::app) fn export_target(&self, session: &str, entry: &str) -> DownloadTarget {
         DownloadTarget {
-            identity: self.model.identity.clone(),
+            identity: self.controller.identity.clone(),
             lineage: self
-                .model
+                .controller
                 .account
                 .source_lineage
                 .clone()
@@ -287,7 +288,7 @@ impl ui::Context<'_> {
             return;
         };
         let result = result.and_then(|saved| {
-            self.model
+            self.controller
                 .record_download(
                     &target.identity,
                     &target.lineage,
@@ -303,23 +304,19 @@ impl ui::Context<'_> {
         match result {
             Ok(saved) => {
                 self.services.transfers.export_errors.remove(key);
-                if target.matches_source(&self.model.identity, self.model.account.source_lineage.as_deref()) {
-                    self.model.notice = Some(crate::notice::Notice::download(format!("Saved to {}", saved.location), target));
+                if target.matches_source(&self.controller.identity, self.controller.account.source_lineage.as_deref()) {
+                    self.controller.notice = Some(crate::notice::Notice::download(format!("Saved to {}", saved.location), target));
                 }
             }
             Err(error) => {
-                if target.matches_source(&self.model.identity, self.model.account.source_lineage.as_deref()) {
+                if target.matches_source(&self.controller.identity, self.controller.account.source_lineage.as_deref()) {
                     self.services.transfers.export_errors.insert(key.into(), error.clone());
-                    self.model.notice = Some(error.into());
+                    self.controller.notice = Some(error.into());
                 }
             }
         }
         self.ui.dirty = true;
     }
-}
-impl App {
-    pub(super) fn finish_exports(&mut self) { self.with_ui(|_, cx| cx.finish_exports()); }
-    pub fn complete_save(&mut self, key: &str, result: Result<crate::store::SavedDownload, String>) { self.with_ui(|_, cx| cx.complete_save(key, result)); }
 
     #[cfg(not(target_os = "android"))]
     pub fn complete_extraction(&mut self, target: &DownloadTarget, result: Result<(), String>) {
@@ -331,29 +328,31 @@ impl App {
         }
         self.ui.dirty = true;
     }
+
+    pub(in crate::app) fn download_attachment(&mut self, session: &str, entry: &str, name: &str, image: bool, save: bool) -> Result<()> {
+        let key = Controller::download_key(session, entry);
+        let path = match self.controller.download(session, entry, if image { 10_000_000 } else { 50_000_000 }) {
+            Ok(path) => path,
+            Err(error) => { self.services.transfers.export_errors.insert(key, error.to_string()); return Err(error); }
+        };
+        let in_progress = self.controller.downloads.get(&key).is_some_and(|d| !d.status.done);
+        if path.is_file() && !in_progress {
+            if image && !save {
+                let target = self.export_target(session, entry);
+                self.open_modal(ui::ModalSpec::Image(ui::ImageSpec { path, name: name.into(), target }))?;
+            } else {
+                self.begin_save(session, entry, path, name.into());
+            }
+        } else if !image || save {
+            let target = self.export_target(session, entry);
+            self.services.transfers.export_targets.insert(key.clone(), target);
+            self.services.transfers.export_errors.remove(&key);
+            self.services.transfers.pending_exports.insert(key, (path, name.into()));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/app/attachments.rs"]
 mod tests;
-
-impl ui::Context<'_> {
-    pub(in crate::app) fn download_attachment(&mut self, session: &str, entry: &str, name: &str, image: bool, save: bool) -> Result<()> {
-        let key = Controller::download_key(session, entry);
-        let path = match self.model.download(session, entry, if image { 10_000_000 } else { 50_000_000 }) {
-            Ok(path) => path,
-            Err(error) => { self.services.transfers.export_errors.insert(key, error.to_string()); return Err(error); }
-        };
-        let in_progress = self.model.downloads.get(&key).is_some_and(|d| !d.status.done);
-        if path.is_file() && !in_progress {
-            if image && !save {
-                self.ui.requests.push_back(ui::Request::Modal(ui::ModalSpec::Image(ui::ImageSpec { path, name: name.into(), target: self.export_target(session,entry) })));
-            } else { self.begin_save(session,entry,path,name.into()); }
-        } else if !image || save {
-            self.services.transfers.export_targets.insert(key.clone(), self.export_target(session,entry));
-            self.services.transfers.export_errors.remove(&key);
-            self.services.transfers.pending_exports.insert(key,(path,name.into()));
-        }
-        Ok(())
-    }
-}

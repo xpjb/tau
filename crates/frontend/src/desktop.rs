@@ -635,3 +635,101 @@ pub fn screenshot(
     let _ = std::fs::remove_dir_all(root);
     Ok(())
 }
+
+#[cfg(test)]
+mod headless_tests {
+    use super::*;
+
+    fn click(headless: &mut chad::Headless<Desktop>, x: f64, y: f64) {
+        let pos = PhysicalPosition::new(x, y);
+        headless.event(&WindowEvent::PointerMoved {
+            device_id: None,
+            position: pos,
+            primary: true,
+            source: PointerSource::Mouse,
+            timestamp: None,
+        });
+        headless.event(&WindowEvent::PointerButton {
+            device_id: None,
+            state: ElementState::Pressed,
+            position: pos,
+            primary: true,
+            button: ButtonSource::Mouse(MouseButton::Left),
+            is_macos_activation_click: false,
+            timestamp: None,
+        });
+        headless.event(&WindowEvent::PointerButton {
+            device_id: None,
+            state: ElementState::Released,
+            position: pos,
+            primary: true,
+            button: ButtonSource::Mouse(MouseButton::Left),
+            is_macos_activation_click: false,
+            timestamp: None,
+        });
+        headless.step(0.016);
+    }
+
+    #[test]
+    fn headless_end_to_end_navigation_settings_and_modal_gating() {
+        let root = std::env::temp_dir().join(format!("tau-headless-test-{}", uuid::Uuid::new_v4()));
+        let mut headless = chad::Headless::new(
+            Config { size: (1100, 760), device_limits: limits(), ..Default::default() },
+            |ctx| Desktop::new(ctx, root.clone(), false),
+        )
+        .expect("headless driver init");
+
+        // 1. First run opens Unified Settings (Connection tab)
+        headless.step(0.016);
+        let settings_conn = headless.read_rgba8().expect("read connection settings");
+        assert_eq!(settings_conn.len(), 1100 * 760 * 4);
+
+        // Populate demo chats underneath while Settings modal is still open
+        crate::demo::populate(&mut headless.app.app.controller).expect("populate demo");
+        let initial_selected = headless.app.app.controller.account.selected.clone();
+
+        // 2. Opaque modal gate: clicking over the sidebar chat list while modal is open must not change selection
+        click(&mut headless, 120., 300.);
+        assert_eq!(headless.app.app.controller.account.selected, initial_selected);
+
+        // 3. Switch to Quick models tab via real mouse click (middle tab of 3 in centered 760px card)
+        click(&mut headless, 550., 68.);
+        let settings_models = headless.read_rgba8().expect("read quick models tab");
+        assert_ne!(settings_conn, settings_models, "switching Settings tab should change rendered frame");
+
+        // 4. Close Settings via top-right Close button (right edge of centered 820px card at x=140..960)
+        click(&mut headless, 920., 28.);
+        let workspace_frame = headless.read_rgba8().expect("read workspace frame");
+        assert_ne!(settings_models, workspace_frame, "closing Settings should reveal workspace");
+
+        // 5. Click second chat row in sidebar (row 0 at y~154..234, row 1 at y~240..320)
+        click(&mut headless, 140., 280.);
+        let second_selected = headless.app.app.controller.account.selected.clone();
+        assert_ne!(second_selected, initial_selected, "clicking second sidebar row should select another chat");
+
+        // 6. Focus composer and input text, verifying draft persistence
+        click(&mut headless, 600., 728.);
+        headless.app.app.input("hello headless");
+        headless.step(0.016);
+        assert_eq!(
+            headless.app.app.controller.selected().map(|c| c.local.draft.as_str()),
+            Some("hello headless")
+        );
+
+        // 7. Reopen Settings via sidebar gear icon (x~264, y~36)
+        click(&mut headless, 264., 36.);
+        let reopened = headless.read_rgba8().expect("read reopened settings");
+        assert_ne!(workspace_frame, reopened, "gear click should reopen Settings");
+
+        // 8. Resize to phone dimensions and close cleanly
+        headless.resize(420, 840);
+        headless.step(0.016);
+        let phone = headless.read_rgba8().expect("read resized phone frame");
+        assert_eq!(phone.len(), 420 * 840 * 4);
+        headless.event(&WindowEvent::CloseRequested);
+        assert!(headless.exited());
+
+        drop(headless);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

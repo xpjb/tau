@@ -6,13 +6,15 @@ use sanscale::{Align, BlockKey, Draw, PaintHandle, PaintSpan, ParagraphKey, Para
 use std::{borrow::Cow, sync::Arc};
 use tau_code_viewer::{Document, Selection};
 use tau_net::files::*;
-use ui::controls::{Controls, TextField};
-use ui::controls::ButtonStyle;
-use ui::scroll::ScrollState;
-use ui::{Context, Event as InputEvent, Frame};
+use ui::{
+    Event as InputEvent,
+    kit::{
+        ButtonHit, ButtonStyle, Field, PointerPress, Scroll, key_of, key_pair, paint_button,
+        paint_editor, route_buttons, route_editor, update_editor,
+    },
+};
 
 pub(super) struct View {
-    pub(super) id: ui::Id,
     identity: String,
     lineage: Option<String>,
     session: String,
@@ -24,7 +26,7 @@ pub(super) struct View {
     parent: Option<String>,
     search_root: Option<String>,
     operation: FileOperation,
-    pub(super) search: Option<TextField>,
+    pub(super) search: Option<Editor>,
     index_root: Option<String>,
     index_seen: Option<Arc<crate::net::files::IndexUpdate>>,
     matcher: tau_code_viewer::finder::Matcher,
@@ -39,8 +41,8 @@ pub(super) struct View {
     preview_target: Option<String>,
     preview_error: Option<String>,
     preview_loading: bool,
-    preview_scroll: ScrollState,
-    preview_horizontal: ScrollState,
+    preview_scroll: Scroll,
+    preview_horizontal: Scroll,
     preview_viewport: Rect,
     preview_paints: HashMap<u64, (Vec<PaintSpan>, Option<PaintHandle>)>,
     previews: std::collections::VecDeque<(String, Arc<Document>)>,
@@ -56,8 +58,8 @@ pub(super) struct View {
     pub(super) reference: Option<(usize, String)>,
     reference_sync: Option<bool>,
     pub(super) drag_anchor: Option<u64>,
-    pub(super) scroll: ScrollState,
-    horizontal: ScrollState,
+    pub(super) scroll: Scroll,
+    horizontal: Scroll,
     viewport: Rect,
     line_height: f32,
     gutter: f32,
@@ -69,9 +71,7 @@ pub(super) struct View {
 }
 impl View {
     fn new(model: &Controller, session: String) -> Self {
-        let id = ui::Id::new();
         Self {
-            id,
             identity: model.identity.clone(),
             lineage: model.account.source_lineage.clone(),
             session,
@@ -98,8 +98,8 @@ impl View {
             preview_target: None,
             preview_error: None,
             preview_loading: false,
-            preview_scroll: ScrollState::new(id, false),
-            preview_horizontal: ScrollState::new(id, true),
+            preview_scroll: Scroll::new(false),
+            preview_horizontal: Scroll::new(true),
             preview_viewport: Rect::new(0., 0., 0., 0.),
             preview_paints: HashMap::new(),
             previews: Default::default(),
@@ -113,8 +113,8 @@ impl View {
             reference: None,
             reference_sync: None,
             drag_anchor: None,
-            scroll: ScrollState::new(id, false),
-            horizontal: ScrollState::new(id, true),
+            scroll: Scroll::new(false),
+            horizontal: Scroll::new(true),
             viewport: Rect::new(0., 0., 0., 0.),
             line_height: 24.,
             gutter: 52.,
@@ -126,7 +126,9 @@ impl View {
         }
     }
     fn leave_search(&mut self) -> bool {
-        if self.search.take().is_none() { return false; }
+        if self.search.take().is_none() {
+            return false;
+        }
         self.path = self.document.as_ref().map(|d| d.path.clone()).or_else(|| self.directory.clone());
         if let Some((vertical, horizontal)) = self.browse_scroll.take() {
             self.scroll.value = vertical;
@@ -138,31 +140,61 @@ impl View {
         true
     }
     fn len(&self) -> usize {
-        if self.search.is_some() { self.matches.as_ref().filter(|m| m.generation == self.match_generation).map_or(0, |m| m.rows.len()) }
-        else { self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).count() }
+        if self.search.is_some() {
+            self.matches.as_ref().filter(|m| m.generation == self.match_generation).map_or(0, |m| m.rows.len())
+        } else {
+            self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).count()
+        }
     }
     fn entry(&self, row: usize) -> Option<FileEntry> {
         if self.search.is_some() {
             let matches = self.matches.as_ref().filter(|m| m.generation == self.match_generation)?;
             let index = *matches.rows.get(row)?;
             let entry = &matches.index.entries[index];
-            Some(FileEntry { path: matches.index.absolute(index), name: entry.path.rsplit('/').next()?.into(), directory: false, symlink: entry.symlink })
-        } else { self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).nth(row).cloned() }
+            Some(FileEntry {
+                path: matches.index.absolute(index),
+                name: entry.path.rsplit('/').next()?.into(),
+                directory: false,
+                symlink: entry.symlink,
+            })
+        } else {
+            self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).nth(row).cloned()
+        }
     }
     fn search_status(&self) -> String {
-        let Some(update) = &self.index_seen else { return "Syncing file names…".into(); };
-        let Some(index) = &update.index else { return update.error.clone().unwrap_or_else(|| "Syncing file names…".into()); };
+        let Some(update) = &self.index_seen else {
+            return "Syncing file names…".into();
+        };
+        let Some(index) = &update.index else {
+            return update.error.clone().unwrap_or_else(|| "Syncing file names…".into());
+        };
         let eligible = if self.show_hidden { index.entries.len() } else { index.visible };
         let matching = self.matches.as_ref().is_none_or(|m| m.generation != self.match_generation);
-        let state = if update.error.is_some() { " · cached, sync unavailable" }
-            else if update.indexing { " · indexing…" } else if update.limited { " · PARTIAL index; narrow with Here" }
-            else if matching { " · matching…" } else { "" };
-        format!("{} / {} files{} · .gitignore{}", self.len(), eligible, state, if self.show_hidden { "" } else { " · hidden off" })
+        let state = if update.error.is_some() {
+            " · cached, sync unavailable"
+        } else if update.indexing {
+            " · indexing…"
+        } else if update.limited {
+            " · PARTIAL index; narrow with Here"
+        } else if matching {
+            " · matching…"
+        } else {
+            ""
+        };
+        format!(
+            "{} / {} files{} · .gitignore{}",
+            self.len(),
+            eligible,
+            state,
+            if self.show_hidden { "" } else { " · hidden off" }
+        )
     }
     fn remember_preview(&mut self, path: String, doc: Arc<Document>) {
         self.previews.retain(|(p, _)| p != &path);
         self.previews.push_front((path, doc));
-        while self.previews.len() > 8 || self.previews.iter().map(|(_, d)| d.text.len()).sum::<usize>() > 8*1024*1024 {
+        while self.previews.len() > 8
+            || self.previews.iter().map(|(_, d)| d.text.len()).sum::<usize>() > 8 * 1024 * 1024
+        {
             self.previews.pop_back();
         }
     }
@@ -187,21 +219,25 @@ impl View {
         }
     }
 }
+
 fn parent(path: &str) -> Option<String> {
     let path = path.trim_end_matches(['/', '\\']);
     let at = path.rfind(['/', '\\'])?;
     Some(if at == 0 { "/".into() } else { path[..at].into() })
 }
+
 fn display_path(path: &str) -> String {
-    path.chars().map(|c| if c.is_control() { '�' } else { c }).collect()
+    path.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
 }
+
 struct Source<'a>(&'a str);
 impl ParagraphSource for Source<'_> {
     fn paragraph_text(&self, _: usize, _: ParagraphKey) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(self.0))
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Choice {
     Files,
     FileClose,
@@ -217,161 +253,340 @@ pub(in crate::app) enum Choice {
     FileCopy,
     FilePage(bool),
 }
+
 pub(in crate::app) struct CodeBrowser {
     pub view: Option<View>,
     // A small same-source MRU, not live background viewers. Hidden buffers keep
     // reading/selection state but release paint, picker payloads and interests.
     remembered: std::collections::VecDeque<View>,
-    pub controls: Controls<Choice>,
-    surface: ui::controls::Control,
     pub pointer: Option<Pointer>,
     pub composer_bottom: Option<f32>,
 }
 impl CodeBrowser {
     pub fn new() -> Self {
-        let id = ui::Id::new();
         Self {
             view: None,
             remembered: Default::default(),
-            controls: Controls::new(id),
-            surface: ui::controls::Control::new(id, false),
             pointer: None,
             composer_bottom: None,
         }
     }
-    pub(in crate::app) fn cancel_pointer(&mut self, cx: &mut Context<'_>) {
-        self.pointer = None;
-        if cx.ui.capture.is_some_and(|c| {
-            c.target.scope == self.controls.id || self.view.as_ref().is_some_and(|v| v.id == c.target.scope)
-        }) {
-            cx.ui.capture = None;
+    fn prune_remembered(&mut self, model: &Controller) {
+        self.remembered.retain(|view| {
+            view.identity == model.identity
+                && view.lineage == model.account.source_lineage
+                && model.account.sessions.iter().any(|s| s.id == view.session)
+        });
+    }
+}
+
+struct CodeLayout {
+    top: f32,
+    bottom: f32,
+    paging: bool,
+    comments: bool,
+    search_rect: Option<Rect>,
+    viewport: Rect,
+    preview_header_y: Option<f32>,
+    preview_viewport: Rect,
+    row_height: f32,
+    buttons: Vec<(ButtonHit<Choice>, String, Option<(Icon, f32)>, ButtonStyle)>,
+    row_hits: Vec<(usize, ButtonHit<Choice>, FileEntry)>,
+}
+
+fn layout_code(code: &View, focus: Option<Field>, composer_bottom: Option<f32>, b: Rect, s: f32) -> CodeLayout {
+    let comments = code.search.is_none()
+        && code.document.is_some()
+        && (code.selection.is_some() || focus == Some(Field::Composer));
+    let bottom = composer_bottom.unwrap_or(b.y + b.height);
+    let mut buttons = Vec::new();
+    let mut push = |choice: Choice, label: &str, icon: Option<(Icon, f32)>, rect: Rect, style: ButtonStyle| {
+        let key = key_pair(&"code", &choice);
+        let hit = ButtonHit::rounded(choice, key, rect, b, 10. * s, true);
+        buttons.push((hit, label.to_owned(), icon, style));
+    };
+
+    push(Choice::FileChat, "‹ Chat", None, Rect::new(b.x + 8. * s, b.y + 6. * s, 64. * s, 40. * s), ButtonStyle::Tonal);
+    if code.search.is_some() {
+        push(Choice::FileFindHere, "Here", None, Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s), ButtonStyle::Tonal);
+    } else if code.parent.is_some() || code.document.is_some() {
+        push(Choice::FileUp, "Up", None, Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s), ButtonStyle::Tonal);
+    }
+    push(
+        Choice::FileFind,
+        if code.search.is_some() { "Browse" } else { "Find" },
+        None,
+        Rect::new(b.x + b.width - 104. * s, b.y + 6. * s, 60. * s, 40. * s),
+        if code.search.is_some() { ButtonStyle::Primary } else { ButtonStyle::Tonal },
+    );
+    push(
+        Choice::FileClose,
+        "",
+        Some((Icon::Close, 18.)),
+        Rect::new(b.x + b.width - 44. * s, b.y + 6. * s, 40. * s, 40. * s),
+        ButtonStyle::Quiet,
+    );
+
+    let (search_rect, top) = if code.search.is_some() {
+        push(
+            Choice::FileHidden,
+            if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
+            None,
+            Rect::new(b.x + 12. * s, b.y + 162. * s, 128. * s, 32. * s),
+            if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
+        );
+        (Some(Rect::new(b.x + 12. * s, b.y + 88. * s, b.width - 24. * s, 48. * s)), b.y + 200. * s)
+    } else {
+        if comments {
+            push(Choice::FileCopy, "Copy", None, Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 62. * s, 40. * s), ButtonStyle::Tonal);
+            push(Choice::FileClear, "Clear", None, Rect::new(b.x + b.width - 74. * s, b.y + 84. * s, 62. * s, 40. * s), ButtonStyle::Tonal);
         }
-        if let Some(code) = &mut self.view {
+        if code.document.is_none() {
+            push(
+                Choice::FileHidden,
+                if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
+                None,
+                Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 128. * s, 32. * s),
+                if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
+            );
+        }
+        (None, b.y + 124. * s)
+    };
+
+    let paging = code.search.is_none() && code.document.is_none() && (code.next.is_some() || code.pages.len() > 1);
+    let available = (bottom - top - if paging { 48. * s } else { 0. }).max(1.);
+    let row_height = if code.search.is_some() { 36. * s } else { 44. * s };
+    let list_height = if code.search.is_some() { (available * 0.45).min(8. * row_height).max(1.) } else { available };
+    let viewport = Rect::new(b.x, top, b.width, list_height);
+
+    let mut row_hits = Vec::new();
+    if code.document.is_none() || code.search.is_some() {
+        let scroll_max = (code.len() as f32 * row_height - viewport.height).max(0.);
+        let scroll_val = code.scroll.value.clamp(0., scroll_max);
+        let first = (scroll_val / row_height) as usize;
+        let end = (first + (viewport.height / row_height).ceil() as usize + 1).min(code.len());
+        for i in first..end {
+            let Some(entry) = code.entry(i) else { continue; };
+            let y = viewport.y + i as f32 * row_height - scroll_val;
+            let rect = Rect::new(viewport.x + 8. * s, y, viewport.width - 20. * s, row_height);
+            let hit_rect = crate::render::intersect(rect, viewport);
+            if hit_rect.height > 0. {
+                let choice = if code.search.is_some() {
+                    Choice::FileSelect(entry.path.clone())
+                } else {
+                    Choice::FileOpen(entry.path.clone(), entry.directory)
+                };
+                let key = key_pair(&"code_row", &choice);
+                row_hits.push((i, ButtonHit::rounded(choice, key, rect, viewport, 0., true), entry));
+            }
+        }
+    }
+
+    let (preview_header_y, preview_viewport) = if code.search.is_some() {
+        let header_y = viewport.y + viewport.height;
+        if code.entry(code.row).is_some() {
+            push(Choice::FileAccept, "Open", None, Rect::new(b.x + b.width - 76. * s, header_y + 2. * s, 64. * s, 32. * s), ButtonStyle::Tonal);
+        }
+        (Some(header_y), Rect::new(b.x, header_y + 36. * s, b.width, (bottom - header_y - 36. * s).max(1.)))
+    } else {
+        (None, Rect::new(0., 0., 0., 0.))
+    };
+
+    if paging {
+        let y = bottom - 44. * s;
+        if code.pages.len() > 1 {
+            push(Choice::FilePage(false), "Previous", None, Rect::new(b.x + 12. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal);
+        }
+        if code.next.is_some() {
+            push(Choice::FilePage(true), "Next", None, Rect::new(b.x + b.width - 100. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal);
+        }
+    }
+
+    CodeLayout {
+        top,
+        bottom,
+        paging,
+        comments,
+        search_rect,
+        viewport,
+        preview_header_y,
+        preview_viewport,
+        row_height,
+        buttons,
+        row_hits,
+    }
+}
+
+impl App {
+    pub(super) fn cancel_code_pointer(&mut self) {
+        self.code.pointer = None;
+        let surface_key = key_of(&"code_surface");
+        if self.ui.interact.pressed.is_some_and(|p| p.key == surface_key) {
+            self.ui.interact.pressed = None;
+        }
+        if let Some(code) = &mut self.code.view {
             code.drag_anchor = None;
             code.scroll.stop();
             code.horizontal.stop();
             code.preview_scroll.stop();
             code.preview_horizontal.stop();
-            if let Some(field) = &mut code.search { field.editor.stop_scrolling(); }
+            if let Some(ed) = &mut code.search {
+                ed.stop_scrolling();
+            }
         }
-    }
-    fn activate(&mut self, action: Choice, cx: &mut Context<'_>) {
-        let result = self.code_action(action, cx);
-        cx.report(result);
     }
 
-    fn prune_remembered(&mut self, model: &Controller) {
-        self.remembered.retain(|view| view.identity == model.identity
-            && view.lineage == model.account.source_lineage
-            && model.account.sessions.iter().any(|s| s.id == view.session));
-    }
-    pub(super) fn close_code(&mut self, cx: &mut Context<'_>) {
-        if self.view.is_some() {
-            self.cancel_pointer(cx);
+    pub(super) fn close_code(&mut self) {
+        if self.code.view.is_some() {
+            self.cancel_code_pointer();
         }
-        if let Some(mut view) = self.view.take() {
-            cx.ui.detach(view.id);
-            cx.ui.search = None;
-            self.controls.begin();
-            self.surface.rect = None;
-            view.clear_paint(&mut cx.services.renderer);
-            let _ = cx.model.view_files(None);
-            cx.ui.focus = None;
+        if let Some(mut view) = self.code.view.take() {
+            view.clear_paint(&mut self.services.renderer);
+            let _ = self.controller.view_files(None);
+            if self.ui.interact.focus == Some(Field::CodeSearch) {
+                self.ui.interact.focus = None;
+            }
+            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                self.ui.native = None;
+            }
+            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                self.ui.paste = None;
+            }
             view.leave_search();
             view.subscribed = false;
             view.seen = None;
             view.previews.clear();
             view.matches = None;
             view.index_seen = None;
-            self.remembered.retain(|old| old.session != view.session);
-            self.remembered.push_front(view);
-            self.remembered.truncate(4);
+            self.code.remembered.retain(|old| old.session != view.session);
+            self.code.remembered.push_front(view);
+            self.code.remembered.truncate(4);
         }
-        self.prune_remembered(cx.model);
+        self.code.prune_remembered(&self.controller);
     }
-    fn code_request(&mut self, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else {
+
+    fn code_request(&mut self) {
+        let Some(code) = &mut self.code.view else {
             return;
         };
         let preview = code.search.is_some();
         let previous = if preview { code.preview.clone() } else { code.document.clone() };
         let path = if preview {
-            let Some(path) = code.preview_target.clone() else { return; };
+            let Some(path) = code.preview_target.clone() else {
+                return;
+            };
             Some(path)
-        } else { code.path.clone() };
-        let operation = if preview || matches!(code.operation, FileOperation::Open {..}) {
+        } else {
+            code.path.clone()
+        };
+        let operation = if preview || matches!(code.operation, FileOperation::Open { .. }) {
             FileOperation::Open { revision: previous.as_ref().map(|d| d.revision.clone()) }
-        } else { code.operation.clone() };
+        } else {
+            code.operation.clone()
+        };
         let request = FileRequest { session_id: code.session.clone(), path, operation };
         code.seen = None;
-        if preview { code.preview_loading = true; } else { code.loading = true; }
-        match cx.model.view_files_preview(Some(request), previous, preview) {
+        if preview {
+            code.preview_loading = true;
+        } else {
+            code.loading = true;
+        }
+        match self.controller.view_files_preview(Some(request), previous, preview) {
             Ok(generation) => {
                 code.generation = generation;
                 code.subscribed = true;
-                if preview { code.preview_error = None; } else { code.error = None; }
+                if preview {
+                    code.preview_error = None;
+                } else {
+                    code.error = None;
+                }
             }
             Err(error) => {
-                if preview { code.preview_error = Some(error.to_string()); code.preview_loading = false; }
-                else { code.error = Some(error.to_string()); code.loading = false; }
+                if preview {
+                    code.preview_error = Some(error.to_string());
+                    code.preview_loading = false;
+                } else {
+                    code.error = Some(error.to_string());
+                    code.loading = false;
+                }
                 code.subscribed = false;
             }
         }
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
     }
-    pub(super) fn code_action(&mut self, action: Choice, cx: &mut Context<'_>) -> Result<()> {
+
+    pub(super) fn code_action(&mut self, action: Choice) -> Result<()> {
         match action {
             Choice::Files => {
-                if self.view.is_some() {
-                    self.close_code(cx);
+                if self.code.view.is_some() {
+                    self.close_code();
                     return Ok(());
                 }
-                let Some(session) = cx.model.account.selected.clone() else {
+                let Some(session) = self.controller.account.selected.clone() else {
                     return Ok(());
                 };
-                cx.model.save_chat(&session)?;
-                self.cancel_pointer(cx);
-                cx.ui.focus = None;
-                self.prune_remembered(cx.model);
-                self.view = self.remembered.iter().position(|view| view.session == session)
-                    .and_then(|at| self.remembered.remove(at))
-                    .or_else(|| Some(View::new(cx.model, session)));
-                self.code_request(cx);
+                self.controller.save_chat(&session)?;
+                self.cancel_code_pointer();
+                self.ui.interact.focus = None;
+                self.code.prune_remembered(&self.controller);
+                self.code.view = self
+                    .code
+                    .remembered
+                    .iter()
+                    .position(|view| view.session == session)
+                    .and_then(|at| self.code.remembered.remove(at))
+                    .or_else(|| Some(View::new(&self.controller, session)));
+                self.code_request();
             }
             Choice::FileClose | Choice::FileChat => {
-                self.close_code(cx);
+                self.close_code();
             }
             Choice::FileHidden => {
-                if let Some(code) = &mut self.view {
+                if let Some(code) = &mut self.code.view {
                     code.show_hidden = !code.show_hidden;
-                    code.scroll.value = 0.; code.row = 0;
+                    code.scroll.value = 0.;
+                    code.row = 0;
                 }
-                self.code_query(cx);
+                self.code_query();
             }
             Choice::FileSelect(path) => {
-                let Some(code) = &mut self.view else { return Ok(()); };
-                let double = code.last_click.as_ref().is_some_and(|(p, at)| p == &path && at.elapsed().as_millis() < 350);
+                let Some(code) = &mut self.code.view else {
+                    return Ok(());
+                };
+                let double = code
+                    .last_click
+                    .as_ref()
+                    .is_some_and(|(p, at)| p == &path && at.elapsed().as_millis() < 350);
                 code.last_click = Some((path.clone(), Instant::now()));
-                if let Some(matches) = &code.matches && matches.generation == code.match_generation
-                    && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path) {
+                if let Some(matches) = &code.matches
+                    && matches.generation == code.match_generation
+                    && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path)
+                {
                     code.row = row;
                 }
-                if double { self.code_action(Choice::FileOpen(path, false), cx)?; }
-                else { self.select_preview(cx); }
+                if double {
+                    self.code_action(Choice::FileOpen(path, false))?;
+                } else {
+                    self.select_preview();
+                }
             }
             Choice::FileAccept => {
-                if let Some(entry) = self.view.as_ref().and_then(|c| c.entry(c.row)) {
-                    self.code_action(Choice::FileOpen(entry.path, entry.directory), cx)?;
+                if let Some(entry) = self.code.view.as_ref().and_then(|c| c.entry(c.row)) {
+                    self.code_action(Choice::FileOpen(entry.path, entry.directory))?;
                 }
             }
             Choice::FileOpen(path, directory) => {
-                self.cancel_pointer(cx);
-                let Some(code) = &mut self.view else {
+                self.cancel_code_pointer();
+                let Some(code) = &mut self.code.view else {
                     return Ok(());
                 };
-                code.clear_paint(&mut cx.services.renderer);
-                cx.ui.detach(code.id);
-                cx.ui.search = None;
+                code.clear_paint(&mut self.services.renderer);
+                if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                    self.ui.native = None;
+                }
+                if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                    self.ui.paste = None;
+                }
                 let cached = code.previews.iter().find(|(p, _)| p == &path).map(|(_, doc)| doc.clone());
                 code.path = Some(path);
                 code.operation = if directory {
@@ -396,72 +611,90 @@ impl CodeBrowser {
                 code.horizontal.value = 0.;
                 code.row = 0;
                 code.cursor = 0;
-                cx.ui.focus = None;
-                self.code_request(cx);
+                self.ui.interact.focus = None;
+                self.code_request();
             }
             Choice::FileUp => {
-                if let Some(path) = self.view.as_ref().and_then(|c| {
-                    if c.document.is_some() { c.path.as_deref().and_then(parent) } else { c.parent.clone() }
+                if let Some(path) = self.code.view.as_ref().and_then(|c| {
+                    if c.document.is_some() {
+                        c.path.as_deref().and_then(parent)
+                    } else {
+                        c.parent.clone()
+                    }
                 }) {
-                    self.code_action(Choice::FileOpen(path, true), cx)?;
+                    self.code_action(Choice::FileOpen(path, true))?;
                 }
             }
             Choice::FileFindHere => {
-                if let Some(code) = &mut self.view && code.search.is_some() {
+                if let Some(code) = &mut self.code.view
+                    && code.search.is_some()
+                {
                     code.index_root = code.directory.clone();
                     code.path = code.index_root.clone();
                     code.index_seen = None;
                     code.matches = None;
                     code.match_generation = code.matcher.cancel();
                     code.retained_row = None;
-                    code.row = 0; code.scroll.value = 0.;
-                    self.cancel_preview(cx);
+                    code.row = 0;
+                    code.scroll.value = 0.;
+                    self.cancel_preview();
                 }
             }
             Choice::FileFind => {
-                self.cancel_pointer(cx);
-                let from_chat = self.view.is_none();
-                if from_chat { self.code_action(Choice::Files, cx)?; }
-                let Some(code) = &mut self.view else { return Ok(()); };
-                if code.search.is_some() { code.search_from_chat = false; self.code_back(cx); return Ok(()); }
+                self.cancel_code_pointer();
+                let from_chat = self.code.view.is_none();
+                if from_chat {
+                    self.code_action(Choice::Files)?;
+                }
+                let Some(code) = &mut self.code.view else {
+                    return Ok(());
+                };
+                if code.search.is_some() {
+                    code.search_from_chat = false;
+                    self.code_back();
+                    return Ok(());
+                }
                 code.search_from_chat = from_chat;
                 code.browse_scroll = Some((code.scroll.value, code.horizontal.value));
-                code.clear_paint(&mut cx.services.renderer);
-                code.search = Some(TextField::new(code.id, "", Editor::line(String::new())));
-                let field = code.search.as_mut().unwrap();
-                field.size = 16.;
-                field.placeholder = "Find files…".into();
+                code.clear_paint(&mut self.services.renderer);
+                let editor = Editor::line(String::new());
+                let native_id = editor.native_id();
+                code.search = Some(editor);
                 code.path = code.search_root.clone();
-                if code.index_root.take().is_some() { code.index_seen = None; code.matches = None; }
-                code.loading = false; code.error = None;
-                code.row = 0; code.scroll.value = 0.;
-                cx.ui.focus = Some(field.control.target);
-                cx.ui.search = cx.ui.focus;
-                self.cancel_preview(cx);
-                self.code_query(cx);
-                if cx.ui.mobile && let Some(field) = self.view.as_ref().and_then(|c| c.search.as_ref()) {
-                    cx.focus_native(field.control.target, field.editor.native_id());
+                if code.index_root.take().is_some() {
+                    code.index_seen = None;
+                    code.matches = None;
+                }
+                code.loading = false;
+                code.error = None;
+                code.row = 0;
+                code.scroll.value = 0.;
+                self.ui.interact.focus = Some(Field::CodeSearch);
+                self.cancel_preview();
+                self.code_query();
+                if self.ui.mobile {
+                    self.ui.focus_native(&self.controller, Field::CodeSearch, native_id);
                 }
             }
             Choice::FileClear => {
-                if let Some(code) = &mut self.view {
+                if let Some(code) = &mut self.code.view {
                     code.selection = None;
                     code.reference = None;
                     code.reference_sync = None;
                     code.drag_anchor = None;
                 }
-                cx.ui.focus = None;
+                self.ui.interact.focus = None;
             }
             Choice::FileCopy => {
-                if let Some(code) = &self.view
+                if let Some(code) = &self.code.view
                     && let (Some(doc), Some(selection)) = (&code.document, &code.selection)
                     && let Some(text) = doc.selected_text(selection)
                 {
-                    cx.services.platform.push(PlatformAction::Copy(text));
+                    self.services.platform.push(PlatformAction::Copy(text));
                 }
             }
             Choice::FilePage(next) => {
-                let Some(code) = &mut self.view else {
+                let Some(code) = &mut self.code.view else {
                     return Ok(());
                 };
                 if next {
@@ -479,23 +712,29 @@ impl CodeBrowser {
                 code.scroll.value = 0.;
                 code.row = 0;
                 code.entries.clear();
-                self.code_request(cx);
+                self.code_request();
             }
         }
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
         Ok(())
     }
-    pub(super) fn code_back(&mut self, cx: &mut Context<'_>) {
-        self.cancel_pointer(cx);
-        if self.view.as_ref().is_some_and(|c| c.search.is_some() && c.search_from_chat) {
-            self.close_code(cx); return;
+
+    pub(super) fn code_back(&mut self) {
+        self.cancel_code_pointer();
+        if self.code.view.as_ref().is_some_and(|c| c.search.is_some() && c.search_from_chat) {
+            self.close_code();
+            return;
         }
-        if let Some(code) = &mut self.view
+        if let Some(code) = &mut self.code.view
             && code.leave_search()
         {
-            cx.ui.detach(code.id);
-            cx.ui.search = None;
-            code.clear_paint(&mut cx.services.renderer);
+            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                self.ui.native = None;
+            }
+            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
+                self.ui.paste = None;
+            }
+            code.clear_paint(&mut self.services.renderer);
             code.operation = if code.document.is_some() {
                 FileOperation::Open { revision: None }
             } else {
@@ -505,55 +744,86 @@ impl CodeBrowser {
             code.pages = vec![None];
             code.next = None;
             code.row = 0;
-            cx.ui.focus = None;
-            self.code_request(cx);
-        } else if self.view.as_ref().is_some_and(|c| c.document.is_some()) {
-            let result = self.code_action(Choice::FileUp, cx);
-            cx.report(result);
+            self.ui.interact.focus = None;
+            self.code_request();
+        } else if self.code.view.as_ref().is_some_and(|c| c.document.is_some()) {
+            let result = self.code_action(Choice::FileUp);
+            self.report(result);
         } else {
-            self.close_code(cx);
+            self.close_code();
         }
     }
-    fn cancel_preview(&mut self, cx: &mut Context<'_>) {
-        if let Some(code) = &mut self.view {
-            if code.subscribed { let _ = cx.model.view_files(None); }
+
+    fn cancel_preview(&mut self) {
+        if let Some(code) = &mut self.code.view {
+            if code.subscribed {
+                let _ = self.controller.view_files(None);
+            }
             code.subscribed = false;
-            code.preview = None; code.preview_target = None; code.preview_error = None; code.preview_loading = false;
+            code.preview = None;
+            code.preview_target = None;
+            code.preview_error = None;
+            code.preview_loading = false;
         }
     }
-    fn select_preview(&mut self, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else { return; };
-        if code.search.is_none() { return; }
+
+    fn select_preview(&mut self) {
+        let Some(code) = &mut self.code.view else {
+            return;
+        };
+        if code.search.is_none() {
+            return;
+        }
         let path = code.entry(code.row).map(|e| e.path);
-        if code.preview_target == path { return; }
-        code.clear_paint(&mut cx.services.renderer);
-        code.preview_scroll.value = 0.; code.preview_horizontal.value = 0.;
+        if code.preview_target == path {
+            return;
+        }
+        code.clear_paint(&mut self.services.renderer);
+        code.preview_scroll.value = 0.;
+        code.preview_horizontal.value = 0.;
         if let Some(path) = path {
             code.preview = code.previews.iter().find(|(p, _)| p == &path).map(|(_, d)| d.clone());
             code.preview_target = Some(path);
-            if cx.ui.window_focused && cx.ui.visible && !cx.ui.covered { self.code_request(cx); }
-        } else { self.cancel_preview(cx); }
-        cx.ui.dirty = true;
+            if self.ui.window_focused && self.ui.visible && !self.modal_covers_workspace() {
+                self.code_request();
+            }
+        } else {
+            self.cancel_preview();
+        }
+        self.ui.dirty = true;
     }
-    pub(super) fn code_query(&mut self, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else { return; };
-        let Some(search) = &code.search else { return; };
-        let query: String = search.editor.value.chars().take(256).collect();
-        code.highlighter.query(&query);
-        let index = code.index_seen.as_ref().and_then(|u| u.index.clone());
-        code.match_generation = if let Some(index) = index { code.matcher.query(index, query, code.show_hidden) }
-            else { code.matcher.cancel() };
-        code.scroll.value = 0.; code.row = 0; code.retained_row = None;
-        self.cancel_preview(cx);
-        cx.ui.dirty = true;
-    }
-    /// Persist once per completed gesture/live revision, not on every pointer
-    /// motion. Keep a user's draft and only replace our own still-intact marker.
-    pub(super) fn code_reference(&mut self, remove: bool, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else {
+
+    pub(super) fn code_query(&mut self) {
+        let Some(code) = &mut self.code.view else {
             return;
         };
-        if cx.model.account.selected.as_ref() != Some(&code.session) || cx.model.identity != code.identity {
+        let Some(search) = &code.search else {
+            return;
+        };
+        let query: String = search.value.chars().take(256).collect();
+        code.highlighter.query(&query);
+        let index = code.index_seen.as_ref().and_then(|u| u.index.clone());
+        code.match_generation = if let Some(index) = index {
+            code.matcher.query(index, query, code.show_hidden)
+        } else {
+            code.matcher.cancel()
+        };
+        code.scroll.value = 0.;
+        code.row = 0;
+        code.retained_row = None;
+        self.cancel_preview();
+        self.ui.dirty = true;
+    }
+
+    /// Persist once per completed gesture/live revision, not on every pointer
+    /// motion. Keep a user's draft and only replace our own still-intact marker.
+    pub(super) fn code_reference(&mut self, remove: bool) {
+        let Some(code) = &mut self.code.view else {
+            return;
+        };
+        if self.controller.account.selected.as_ref() != Some(&code.session)
+            || self.controller.identity != code.identity
+        {
             return;
         }
         if !remove && code.error.is_some() {
@@ -567,7 +837,7 @@ impl CodeBrowser {
                 format!("{fence}{r}{fence}\n")
             })
         };
-        let Some(chat) = cx.model.chats.get(&code.session) else {
+        let Some(chat) = self.controller.chats.get(&code.session) else {
             return;
         };
         let mut draft = chat.local.draft.clone();
@@ -578,7 +848,11 @@ impl CodeBrowser {
             } else {
                 let mut matches = draft.match_indices(&old);
                 let first = matches.next().map(|(at, _)| at);
-                if matches.next().is_none() { first } else { None }
+                if matches.next().is_none() {
+                    first
+                } else {
+                    None
+                }
             };
             if let Some(start) = start {
                 let replacement = next.as_deref().unwrap_or("");
@@ -595,84 +869,108 @@ impl CodeBrowser {
             code.reference = Some((start, reference));
         }
         // Rebinding the inline editor fences all native snapshots of older markers.
-        if draft != cx.model.chats[&code.session].local.draft {
-            match cx.model.draft(draft.clone()) {
-                Ok(()) => {}
-                Err(error) => cx.model.report_error(error),
+        if draft != self.controller.chats[&code.session].local.draft {
+            if let Err(error) = self.controller.draft(draft) {
+                self.controller.report_error(error);
             }
         }
     }
-    pub(super) fn code_tick(&mut self, dt: f32, cx: &mut Context<'_>) {
-        self.prune_remembered(cx.model);
-        let active = cx.ui.window_focused && cx.ui.visible && !cx.ui.covered;
+
+    pub(super) fn code_tick(&mut self, dt: f32) {
+        self.code.prune_remembered(&self.controller);
+        let active = self.ui.window_focused && self.ui.visible && !self.modal_covers_workspace();
         let plan = if active {
-            cx.model.account.selected.clone().map(|session| (session, self.view.as_ref().and_then(|c| c.index_root.clone())))
-        } else { None };
-        if let Err(error) = cx.model.sync_file_index(plan) { cx.report(Err(error)); }
-        let Some(code) = &self.view else {
+            self.controller
+                .account
+                .selected
+                .clone()
+                .map(|session| (session, self.code.view.as_ref().and_then(|c| c.index_root.clone())))
+        } else {
+            None
+        };
+        if let Err(error) = self.controller.sync_file_index(plan) {
+            self.report(Err(error));
+        }
+        let Some(code) = &self.code.view else {
             return;
         };
-        if code.identity != cx.model.identity
-            || code.session != cx.model.account.selected.as_deref().unwrap_or("")
-            || code.lineage != cx.model.account.source_lineage
+        if code.identity != self.controller.identity
+            || code.session != self.controller.account.selected.as_deref().unwrap_or("")
+            || code.lineage != self.controller.account.source_lineage
         {
-            self.close_code(cx);
-            cx.ui.dirty = true;
+            self.close_code();
+            self.ui.dirty = true;
             return;
         }
-        let active = cx.ui.window_focused && cx.ui.visible && !cx.ui.covered;
         if !active && code.subscribed {
-            let _ = cx.model.view_files(None);
-            self.view.as_mut().unwrap().subscribed = false;
+            let _ = self.controller.view_files(None);
+            self.code.view.as_mut().unwrap().subscribed = false;
         } else if active
-            && (!code.subscribed || code.generation != cx.model.viewer_generation())
-            && cx.model.epoch.is_some()
+            && (!code.subscribed || code.generation != self.controller.viewer_generation())
+            && self.controller.epoch.is_some()
             && (code.search.is_none() || code.preview_target.is_some())
         {
-            self.code_request(cx);
+            self.code_request();
         }
-        if let Some(update) = cx.model.file_index.clone()
-            && self.view.as_ref().is_some_and(|c| update.session == c.session
-                && update.lineage == c.lineage.as_deref().unwrap_or("")
-                && c.index_seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update))) {
-            let code = self.view.as_mut().unwrap();
-            let changed = code.index_seen.as_ref().and_then(|u| u.index.as_ref()).zip(update.index.as_ref())
+        if let Some(update) = self.controller.file_index.clone()
+            && self.code.view.as_ref().is_some_and(|c| {
+                update.session == c.session
+                    && update.lineage == c.lineage.as_deref().unwrap_or("")
+                    && c.index_seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update))
+            })
+        {
+            let code = self.code.view.as_mut().unwrap();
+            let changed = code
+                .index_seen
+                .as_ref()
+                .and_then(|u| u.index.as_ref())
+                .zip(update.index.as_ref())
                 .is_none_or(|(a, b)| !Arc::ptr_eq(a, b));
             if let Some(index) = &update.index {
-                if code.search_root.is_none() && code.index_root.is_none() { code.search_root = Some(index.root.clone()); }
-                if code.directory.is_none() && code.document.is_none() { code.directory = Some(index.root.clone()); }
-                if code.search.is_some() { code.path = Some(index.root.clone()); }
+                if code.search_root.is_none() && code.index_root.is_none() {
+                    code.search_root = Some(index.root.clone());
+                }
+                if code.directory.is_none() && code.document.is_none() {
+                    code.directory = Some(index.root.clone());
+                }
+                if code.search.is_some() {
+                    code.path = Some(index.root.clone());
+                }
             }
             code.index_seen = Some(update);
             if changed && code.search.is_some() {
                 let selected = code.entry(code.row).map(|e| (e.path, code.scroll.value));
-                self.code_query(cx);
-                self.view.as_mut().unwrap().retained_row = selected;
+                self.code_query();
+                self.code.view.as_mut().unwrap().retained_row = selected;
             }
-            cx.ui.dirty = true;
+            self.ui.dirty = true;
         }
-        if let Some(code) = &mut self.view
+        if let Some(code) = &mut self.code.view
             && let Some(matches) = code.matcher.take()
-            && code.search.is_some() && matches.generation == code.match_generation {
+            && code.search.is_some()
+            && matches.generation == code.match_generation
+        {
             if let Some((path, scroll)) = code.retained_row.take()
-                && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path) {
-                code.row = row; code.scroll.value = scroll;
+                && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path)
+            {
+                code.row = row;
+                code.scroll.value = scroll;
             }
             code.matches = Some(matches);
             code.row = code.row.min(code.len().saturating_sub(1));
-            self.select_preview(cx);
-            cx.ui.dirty = true;
+            self.select_preview();
+            self.ui.dirty = true;
         }
-        let update = cx.model.file_update.clone();
+        let update = self.controller.file_update.clone();
         if let Some(update) = update
-            && self.view.as_ref().is_some_and(|c| {
+            && self.code.view.as_ref().is_some_and(|c| {
                 update.generation == c.generation
                     && update.session == c.session
                     && update.lineage == c.lineage.as_deref().unwrap_or("")
                     && c.seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update))
             })
         {
-            let code = self.view.as_mut().unwrap();
+            let code = self.code.view.as_mut().unwrap();
             code.seen = Some(update.clone());
             code.loading = false;
             let previewing = code.search.is_some();
@@ -680,12 +978,16 @@ impl CodeBrowser {
                 code.preview_loading = false;
                 match &update.response {
                     Err(error) => code.preview_error = Some(error.clone()),
-                    Ok(FileReply::Text {..} | FileReply::Unchanged {..}) => {
+                    Ok(FileReply::Text { .. } | FileReply::Unchanged { .. }) => {
                         code.preview_error = None;
                         if let Some(doc) = &update.document {
-                            if code.preview.as_ref().is_some_and(|old| old.namespace != doc.namespace) { code.clear_paint(&mut cx.services.renderer); }
+                            if code.preview.as_ref().is_some_and(|old| old.namespace != doc.namespace) {
+                                code.clear_paint(&mut self.services.renderer);
+                            }
                             code.preview = Some(doc.clone());
-                            if let Some(path) = code.preview_target.clone() { code.remember_preview(path, doc.clone()); }
+                            if let Some(path) = code.preview_target.clone() {
+                                code.remember_preview(path, doc.clone());
+                            }
                         }
                     }
                     _ => {}
@@ -693,97 +995,101 @@ impl CodeBrowser {
             }
             let mut invalidated = false;
             let mut moved = false;
-            if !previewing { match &update.response {
-                Err(error) => {
-                    code.error = Some(error.clone());
-                    code.status = "Preview unavailable · retrying".into();
-                    code.drag_anchor = None;
-                }
-                Ok(reply) => {
-                    code.error = None;
-                    match reply {
-                        FileReply::Directory { path, parent, entries, next } => {
-                            if code.search_root.is_none() {
-                                code.search_root = Some(path.clone());
+            if !previewing {
+                match &update.response {
+                    Err(error) => {
+                        code.error = Some(error.clone());
+                        code.status = "Preview unavailable · retrying".into();
+                        code.drag_anchor = None;
+                    }
+                    Ok(reply) => {
+                        code.error = None;
+                        match reply {
+                            FileReply::Directory { path, parent, entries, next } => {
+                                if code.search_root.is_none() {
+                                    code.search_root = Some(path.clone());
+                                }
+                                code.path = Some(path.clone());
+                                code.directory = Some(path.clone());
+                                code.parent = parent.clone();
+                                code.entries = entries.clone();
+                                code.next = next.clone();
+                                code.status = "Read only · ignored files remain browsable".into();
                             }
-                            code.path = Some(path.clone());
-                            code.directory = Some(path.clone());
-                            code.parent = parent.clone();
-                            code.entries = entries.clone();
-                            code.next = next.clone();
-                            code.status = "Read only · ignored files remain browsable".into();
-                        }
-                        FileReply::Index { .. } => {},
-                        FileReply::Text { path, .. } | FileReply::Unchanged { path, .. } => {
-                            if let Some(doc) = &update.document {
-                                let cursor =
-                                    code.document.as_ref().and_then(|d| d.lines.get(code.cursor)).map(|l| l.id);
-                                if let Some(cursor) = cursor
-                                    && let Some(line) = doc.position(cursor)
-                                {
-                                    code.cursor = line;
-                                }
-                                let top = code
-                                    .document
-                                    .as_ref()
-                                    .and_then(|d| d.lines.get((code.scroll.value / code.line_height) as usize))
-                                    .map(|l| l.id);
-                                if let Some(top) = top
-                                    && let Some(line) = doc.position(top)
-                                {
-                                    code.scroll.value =
-                                        line as f32 * code.line_height + code.scroll.value % code.line_height;
-                                }
-                                if let Some(selection) = &code.selection {
-                                    if selection.range(doc).is_none() {
-                                        invalidated = true;
-                                        code.selection = None;
-                                        code.drag_anchor = None;
-                                    } else {
-                                        moved = true;
+                            FileReply::Index { .. } => {}
+                            FileReply::Text { path, .. } | FileReply::Unchanged { path, .. } => {
+                                if let Some(doc) = &update.document {
+                                    let cursor = code
+                                        .document
+                                        .as_ref()
+                                        .and_then(|d| d.lines.get(code.cursor))
+                                        .map(|l| l.id);
+                                    if let Some(cursor) = cursor
+                                        && let Some(line) = doc.position(cursor)
+                                    {
+                                        code.cursor = line;
                                     }
+                                    let top = code
+                                        .document
+                                        .as_ref()
+                                        .and_then(|d| d.lines.get((code.scroll.value / code.line_height) as usize))
+                                        .map(|l| l.id);
+                                    if let Some(top) = top
+                                        && let Some(line) = doc.position(top)
+                                    {
+                                        code.scroll.value =
+                                            line as f32 * code.line_height + code.scroll.value % code.line_height;
+                                    }
+                                    if let Some(selection) = &code.selection {
+                                        if selection.range(doc).is_none() {
+                                            invalidated = true;
+                                            code.selection = None;
+                                            code.drag_anchor = None;
+                                        } else {
+                                            moved = true;
+                                        }
+                                    }
+                                    if code.document.as_ref().is_some_and(|old| old.namespace != doc.namespace) {
+                                        code.clear_paint(&mut self.services.renderer);
+                                    }
+                                    code.document = Some(doc.clone());
+                                    code.cursor = code.cursor.min(doc.lines.len() - 1);
                                 }
-                                if code.document.as_ref().is_some_and(|old| old.namespace != doc.namespace) {
-                                    code.clear_paint(&mut cx.services.renderer);
+                                code.path = Some(path.clone());
+                                code.directory = parent(path);
+                                code.status = if invalidated {
+                                    "Selected text changed · reselect to comment (draft kept)"
+                                } else {
+                                    "Read only · live · select line numbers to comment"
                                 }
-                                code.document = Some(doc.clone());
-                                code.cursor = code.cursor.min(doc.lines.len() - 1);
+                                .into();
                             }
-                            code.path = Some(path.clone());
-                            code.directory = parent(path);
-                            code.status = if invalidated {
-                                "Selected text changed · reselect to comment (draft kept)"
-                            } else {
-                                "Read only · live · select line numbers to comment"
-                            }
-                            .into();
                         }
                     }
                 }
             }
-            }
             code.row = code.row.min(code.len().saturating_sub(1));
             if invalidated {
-                self.view.as_mut().unwrap().reference_sync = Some(true);
-            } else if moved && self.view.as_ref().is_some_and(|c| c.reference.is_some()) {
-                self.view.as_mut().unwrap().reference_sync = Some(false);
+                self.code.view.as_mut().unwrap().reference_sync = Some(true);
+            } else if moved && self.code.view.as_ref().is_some_and(|c| c.reference.is_some()) {
+                self.code.view.as_mut().unwrap().reference_sync = Some(false);
             }
-            cx.ui.dirty = true;
+            self.ui.dirty = true;
         }
-        if !cx.ui.composing
-            && let Some(remove) = self.view.as_mut().and_then(|c| c.reference_sync.take())
+        if !self.composing()
+            && let Some(remove) = self.code.view.as_mut().and_then(|c| c.reference_sync.take())
         {
-            self.code_reference(remove, cx);
-            cx.ui.dirty = true;
+            self.code_reference(remove);
+            self.ui.dirty = true;
         }
         // Hold in the code body promotes scrolling to line-range selection. A
         // gutter press selects immediately, and dragging back shrinks the range.
         if active
-            && let Some(p) = &self.pointer
+            && let Some(p) = &self.code.pointer
             && p.touch
             && !p.dragged
             && p.started.elapsed().as_millis() >= 450
-            && self.view.as_ref().is_some_and(|c| {
+            && self.code.view.as_ref().is_some_and(|c| {
                 c.error.is_none()
                     && c.search.is_none()
                     && c.document.is_some()
@@ -792,31 +1098,58 @@ impl CodeBrowser {
             })
         {
             let point = p.start;
-            self.code_begin(point, cx);
-            cx.services.platform.push(PlatformAction::Haptic);
+            self.code_begin(point);
+            self.services.platform.push(PlatformAction::Haptic);
         }
-        if let Some(code) = &mut self.view
+        if let Some(code) = &mut self.code.view
             && code.drag_anchor.is_some()
-            && let Some(p) = &self.pointer
+            && let Some(p) = &self.code.pointer
         {
-            let margin = 16. * cx.ui.scale;
+            let margin = 16. * self.ui.scale;
             let delta = if p.last.y < code.viewport.y + margin {
                 p.last.y - code.viewport.y - margin
             } else {
                 (p.last.y - code.viewport.y - code.viewport.height + margin).max(0.)
             };
-            let next = (code.scroll.value + delta.clamp(-90. * cx.ui.scale, 90. * cx.ui.scale) * 12. * dt.min(0.05))
+            let next = (code.scroll.value + delta.clamp(-90. * self.ui.scale, 90. * self.ui.scale) * 12. * dt.min(0.05))
                 .clamp(0., code.scroll.max);
             if next != code.scroll.value {
                 code.scroll.value = next;
                 let point = p.last;
-                self.code_extend(point, cx);
-                cx.ui.dirty = true;
+                self.code_extend(point);
+                self.ui.dirty = true;
             }
         }
     }
-    fn code_begin(&mut self, point: Vec2, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else {
+
+    pub(super) fn update_code(&mut self, dt: f32) {
+        let Self { controller, ui, services, code, .. } = self;
+        if let Some(v) = &mut code.view {
+            ui.dirty |= v.scroll.update(dt, ui.scale);
+            ui.dirty |= v.horizontal.update(dt, ui.scale);
+            ui.dirty |= v.preview_scroll.update(dt, ui.scale);
+            ui.dirty |= v.preview_horizontal.update(dt, ui.scale);
+            if let Some(search) = &mut v.search {
+                if update_editor(
+                    search,
+                    Field::CodeSearch,
+                    true,
+                    dt,
+                    ui.scale,
+                    ui.mobile,
+                    &mut ui.interact,
+                    &mut services.renderer,
+                    &mut services.platform,
+                ) {
+                    let id = search.native_id();
+                    ui.focus_native(controller, Field::CodeSearch, id);
+                }
+            }
+        }
+    }
+
+    fn code_begin(&mut self, point: Vec2) {
+        let Some(code) = &mut self.code.view else {
             return;
         };
         let Some(line) = code.line_at(point) else {
@@ -828,15 +1161,16 @@ impl CodeBrowser {
         code.drag_anchor = Some(doc.lines[line].id);
         code.scroll.stop();
         code.horizontal.stop();
-        if let Some(c) = &mut cx.ui.capture {
-            c.target = self.surface.target;
-            c.claimed = true;
+        if let Some(p) = &mut self.ui.interact.pressed {
+            p.key = key_of(&"code_surface");
+            p.claimed = true;
         }
-        cx.ui.focus = None;
-        cx.ui.dirty = true;
+        self.ui.interact.focus = None;
+        self.ui.dirty = true;
     }
-    fn code_extend(&mut self, point: Vec2, cx: &mut Context<'_>) {
-        let Some(code) = &mut self.view else {
+
+    fn code_extend(&mut self, point: Vec2) {
+        let Some(code) = &mut self.code.view else {
             return;
         };
         let Some(end) = code.line_at(point) else {
@@ -848,13 +1182,14 @@ impl CodeBrowser {
         };
         code.selection = Some(Selection::new(doc, anchor, end));
         code.cursor = end;
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
     }
-    pub(super) fn code_press(&mut self, id: u64, point: Vec2, touch: bool, cx: &mut Context<'_>) -> bool {
-        if cx.ui.covered {
+
+    fn code_press(&mut self, id: u64, point: Vec2, touch: bool) -> bool {
+        if self.modal_covers_workspace() {
             return false;
         }
-        let Some(code) = &self.view else {
+        let Some(code) = &self.code.view else {
             return false;
         };
         if code.error.is_some()
@@ -865,114 +1200,118 @@ impl CodeBrowser {
         {
             return false;
         }
-        self.pointer = Some(Pointer {
+        let now = Instant::now();
+        self.code.pointer = Some(Pointer {
             id,
             start: point,
             last: point,
-            at: Instant::now(),
-            started: Instant::now(),
+            at: now,
+            started: now,
             dragged: false,
             touch,
         });
-        cx.ui.capture = Some(ui::Capture {
-            target: self.surface.target,
+        self.ui.interact.pressed = Some(PointerPress {
+            key: key_of(&"code_surface"),
             pointer: id,
             start: point,
             point,
             touch,
             dragged: false,
             claimed: true,
-            started: Instant::now(),
+            started: now,
         });
-        self.code_begin(point, cx);
+        self.code_begin(point);
         true
     }
-    pub(super) fn code_motion(&mut self, id: u64, point: Vec2, cx: &mut Context<'_>) -> bool {
-        if cx.ui.covered {
+
+    fn code_motion(&mut self, id: u64, point: Vec2) -> bool {
+        if self.modal_covers_workspace() {
             return false;
         }
-        let (Some(code), Some(p)) = (&mut self.view, &mut self.pointer) else {
+        let (Some(code), Some(p)) = (&mut self.code.view, &mut self.code.pointer) else {
             return false;
         };
         if p.id != id || !contains(code.viewport, p.start) {
             return false;
         }
         let selecting = code.drag_anchor.is_some();
-        p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * cx.ui.scale;
-
+        p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * self.ui.scale;
         p.last = point;
         p.at = Instant::now();
         if selecting {
-            self.code_extend(point, cx);
+            self.code_extend(point);
         }
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
         true
     }
-    pub(super) fn code_release(&mut self, id: u64, point: Vec2, cx: &mut Context<'_>) -> bool {
-        if self.view.as_ref().is_none_or(|c| c.drag_anchor.is_none())
-            || self.pointer.as_ref().is_none_or(|p| p.id != id)
+
+    fn code_release(&mut self, id: u64, point: Vec2) -> bool {
+        if self.code.view.as_ref().is_none_or(|c| c.drag_anchor.is_none())
+            || self.code.pointer.as_ref().is_none_or(|p| p.id != id)
         {
             return false;
         }
-        self.code_extend(point, cx);
-        self.view.as_mut().unwrap().drag_anchor = None;
-        self.pointer = None;
-        cx.ui.capture = None;
-        self.code_reference(false, cx);
-        if !cx.ui.mobile {
-            cx.ui.focus = cx.ui.composer;
+        self.code_extend(point);
+        self.code.view.as_mut().unwrap().drag_anchor = None;
+        self.code.pointer = None;
+        self.ui.interact.pressed = None;
+        self.code_reference(false);
+        if !self.ui.mobile {
+            self.ui.interact.focus = Some(Field::Composer);
         }
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
         true
     }
-    fn code_wheel(&mut self, event: &InputEvent<'_>, cx: &mut Context<'_>) -> bool {
-        let InputEvent::Wheel { horizontal, point, .. } = *event else { return false; };
-        let Some(code) = &mut self.view else { return false; };
-        let scroll = if code.search.is_some() && contains(code.preview_viewport, point) {
-            if horizontal { &mut code.preview_horizontal } else { &mut code.preview_scroll }
-        } else if contains(code.viewport, point) {
-            if horizontal { &mut code.horizontal } else { &mut code.scroll }
-        } else { return false; };
-        scroll.event(event, false, cx)
-    }
-    pub(super) fn code_key(&mut self, key: &str, ctrl: bool, shift: bool, cx: &mut Context<'_>) -> bool {
+
+    fn code_key(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
         if ctrl && matches!(key, "Space" | " ") {
-            self.activate(Choice::FileFind, cx);
+            let result = self.code_action(Choice::FileFind);
+            self.report(result);
             return true;
         }
-        let Some(code) = &mut self.view else {
+        let Some(code) = &mut self.code.view else {
             return false;
         };
         if key == "Escape" {
             if code.search.is_some() {
-                self.code_back(cx);
+                self.code_back();
             } else if code.selection.is_some() {
-                self.activate(Choice::FileClear, cx);
+                let result = self.code_action(Choice::FileClear);
+                self.report(result);
             } else {
-                self.code_back(cx);
+                self.code_back();
             }
-            cx.ui.dirty = true;
+            self.ui.dirty = true;
             return true;
         }
-        if cx.ui.composer.is_some() && cx.ui.focus == cx.ui.composer {
+        if self.ui.interact.focus == Some(Field::Composer) {
             return false;
         }
         if ctrl && key.eq_ignore_ascii_case("c") && code.search.is_none() {
-            self.activate(Choice::FileCopy, cx);
+            let result = self.code_action(Choice::FileCopy);
+            self.report(result);
             return true;
         }
         if code.document.is_none() || code.search.is_some() {
             let key = if code.search.is_some() {
-                if ctrl && matches!(key, "n" | "N" | "j" | "J") || key == "Tab" && !shift { "ArrowDown" }
-                else if ctrl && matches!(key, "p" | "P" | "k" | "K") || key == "Tab" && shift { "ArrowUp" }
-                else { key }
-            } else { key };
-            let row_height = if code.search.is_some() { 36. } else { 44. } * cx.ui.scale;
+                if ctrl && matches!(key, "n" | "N" | "j" | "J") || key == "Tab" && !shift {
+                    "ArrowDown"
+                } else if ctrl && matches!(key, "p" | "P" | "k" | "K") || key == "Tab" && shift {
+                    "ArrowUp"
+                } else {
+                    key
+                }
+            } else {
+                key
+            };
+            let row_height = if code.search.is_some() { 36. } else { 44. } * self.ui.scale;
             let page = (code.viewport.height / row_height).floor().max(1.) as usize;
             match key {
-                "ArrowUp" | "k" if code.search.is_none() || key == "ArrowUp" => code.row = code.row.saturating_sub(1),
+                "ArrowUp" | "k" if code.search.is_none() || key == "ArrowUp" => {
+                    code.row = code.row.saturating_sub(1);
+                }
                 "ArrowDown" | "j" if code.search.is_none() || key == "ArrowDown" => {
-                    code.row = (code.row + 1).min(code.len().saturating_sub(1))
+                    code.row = (code.row + 1).min(code.len().saturating_sub(1));
                 }
                 "PageUp" => code.row = code.row.saturating_sub(page),
                 "PageDown" => code.row = (code.row + page).min(code.len().saturating_sub(1)),
@@ -980,13 +1319,14 @@ impl CodeBrowser {
                 "End" if code.search.is_none() || ctrl => code.row = code.len().saturating_sub(1),
                 "Enter" | "l" if code.search.is_none() || key == "Enter" => {
                     if let Some(entry) = code.entry(code.row) {
-                        let action = Choice::FileOpen(entry.path.clone(), entry.directory);
-                        self.activate(action, cx);
+                        let result = self.code_action(Choice::FileOpen(entry.path, entry.directory));
+                        self.report(result);
                     }
                     return true;
                 }
                 "Backspace" | "h" if code.search.is_none() => {
-                    self.activate(Choice::FileUp, cx);
+                    let result = self.code_action(Choice::FileUp);
+                    self.report(result);
                     return true;
                 }
                 _ => return false,
@@ -997,7 +1337,7 @@ impl CodeBrowser {
             } else if top + row_height > code.scroll.value + code.viewport.height {
                 code.scroll.value = (top + row_height - code.viewport.height).min(code.scroll.max);
             }
-            self.select_preview(cx);
+            self.select_preview();
         } else {
             if code.error.is_some() && (shift || key == "v") {
                 return true;
@@ -1013,23 +1353,24 @@ impl CodeBrowser {
                 "Home" => code.cursor = 0,
                 "End" => code.cursor = doc.lines.len() - 1,
                 "ArrowLeft" => {
-                    code.horizontal.value = (code.horizontal.value - 48. * cx.ui.scale).max(0.);
-                    cx.ui.dirty = true;
+                    code.horizontal.value = (code.horizontal.value - 48. * self.ui.scale).max(0.);
+                    self.ui.dirty = true;
                     return true;
                 }
                 "ArrowRight" => {
-                    code.horizontal.value = (code.horizontal.value + 48. * cx.ui.scale).min(code.horizontal.max);
-                    cx.ui.dirty = true;
+                    code.horizontal.value = (code.horizontal.value + 48. * self.ui.scale).min(code.horizontal.max);
+                    self.ui.dirty = true;
                     return true;
                 }
                 "Backspace" | "h" => {
-                    self.activate(Choice::FileUp, cx);
+                    let result = self.code_action(Choice::FileUp);
+                    self.report(result);
                     return true;
                 }
                 "v" => {
                     code.selection = Some(Selection::new(doc, old, old));
-                    self.code_reference(false, cx);
-                    cx.ui.dirty = true;
+                    self.code_reference(false);
+                    self.ui.dirty = true;
                     return true;
                 }
                 _ => return false,
@@ -1045,177 +1386,22 @@ impl CodeBrowser {
                 code.scroll.value = (top + code.line_height - code.viewport.height).min(code.scroll.max);
             }
             if shift {
-                self.code_reference(false, cx);
+                self.code_reference(false);
             }
         }
-        cx.ui.dirty = true;
+        self.ui.dirty = true;
         true
     }
-}
 
-impl Widget for CodeBrowser {
-    fn update(&mut self, dt: f32, cx: &mut ui::Context<'_>) {
-        if let Some(code) = &mut self.view {
-            code.scroll.update(dt, cx); code.horizontal.update(dt, cx);
-            code.preview_scroll.update(dt, cx); code.preview_horizontal.update(dt, cx);
-            if let Some(field) = &mut code.search { field.update_scroll(dt, cx); }
-        }
-    }
-    fn owns(&self, target: ui::Target, model: &Controller, _ui: &ui::UiState) -> bool {
-        self.view.as_ref().is_some_and(|v| v.identity == model.identity && v.lineage == model.account.source_lineage
-            && Some(&v.session) == model.account.selected.as_ref()
-            && (self.controls.owns(target) || self.surface.target == target && v.document.is_some()
-                || [v.scroll.target, v.horizontal.target, v.preview_scroll.target, v.preview_horizontal.target].contains(&target)
-                || v.search.as_ref().is_some_and(|f| f.control.target == target)))
-    }
-
-    fn handle_event(&mut self, event: &InputEvent<'_>, cx: &mut Context<'_>) -> bool {
-        if let InputEvent::Text(text) = event
-            && cx.ui.focus.is_none()
-            && self.code_key(text, false, false, cx)
-        {
-            return true;
-        }
-        if let InputEvent::Key { key, ctrl, shift } = *event
-            && !cx.ui.composing
-            && self.code_key(key, ctrl, shift, cx)
-        {
-            return true;
-        }
-        let Some(code) = &self.view else {
-            return false;
-        };
-        if code.identity != cx.model.identity
-            || code.lineage != cx.model.account.source_lineage
-            || Some(&code.session) != cx.model.account.selected.as_ref()
-        {
-            self.close_code(cx);
-            return false;
-        }
-        if matches!(event, InputEvent::Back) {
-            self.code_back(cx);
-            return true;
-        }
-        let Some(code) = &mut self.view else {
-            return false;
-        };
-        if let Some(field) = &mut code.search {
-            let old = field.editor.value.clone();
-            let handled = field.handle_event(event, cx);
-            let changed = old != field.editor.value;
-            if changed {
-                self.code_query(cx);
-            }
-            if handled {
-                return true;
-            }
-        }
-        if self.view.as_mut().is_some_and(|v| v.search.is_some() && v.preview_scroll.bar_event(event, cx)) { return true; }
-        if self.view.as_mut().is_some_and(|v| v.scroll.bar_event(event, cx)) {
-            return true;
-        }
-        let (child, choice) = self.controls.event(event, cx);
-        if let Some(choice) = choice {
-            self.activate(choice, cx);
-            return true;
-        }
-        match *event {
-            InputEvent::Down { pointer, point, touch } => {
-                if !child && self.code_press(pointer, point, touch, cx) {
-                    return true;
-                }
-                if self.view.as_ref().is_some_and(|v| contains(v.viewport, point)) {
-                    self.pointer = Some(Pointer {
-                        id: pointer,
-                        start: point,
-                        last: point,
-                        at: Instant::now(),
-                        started: Instant::now(),
-                        dragged: false,
-                        touch,
-                    });
-                }
-            }
-            InputEvent::Move { pointer, point } => {
-                if self.view.as_ref().is_some_and(|v| v.drag_anchor.is_some()) && self.code_motion(pointer, point, cx) {
-                    return true;
-                }
-                if let Some(p) = &mut self.pointer
-                    && p.id == pointer
-                {
-                    p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * cx.ui.scale;
-                    p.last = point;
-                }
-            }
-            InputEvent::Up { pointer, point } => {
-                if self.code_release(pointer, point, cx) {
-                    return true;
-                }
-                if self.pointer.as_ref().is_some_and(|p| p.id == pointer) {
-                    self.pointer = None;
-                }
-            }
-            InputEvent::Wheel { .. } => {
-                return self.code_wheel(event, cx);
-            }
-            _ => {}
-        }
-        let Some(code) = &mut self.view else {
-            return child;
-        };
-        if code.search.is_some() {
-            let handled = ScrollState::axes_event(&mut code.preview_scroll, &mut code.preview_horizontal, event, child, cx);
-            if handled { return true; }
-        }
-        ScrollState::axes_event(&mut code.scroll, &mut code.horizontal, event, child, cx)
-    }
-
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        if self.view.is_none() {
+    pub(super) fn paint_code(&mut self, layer: &mut Layer, b: Rect) {
+        let Some(mut code) = self.code.view.take() else {
             return;
-        }
+        };
+        let s = self.ui.scale;
+        let layout = layout_code(&code, self.ui.interact.focus, self.code.composer_bottom, b, s);
 
-        self.controls.begin();
-        let b = frame.bounds;
-        let layer = &mut *frame.layer;
-        let s = cx.ui.scale;
-        let mut code = self.view.take().unwrap();
-        let comments = code.search.is_none()
-            && code.document.is_some()
-            && (code.selection.is_some() || cx.ui.composer.is_some() && cx.ui.focus == cx.ui.composer);
-        let bottom = self.composer_bottom.unwrap_or(b.y + b.height);
         layer.rect(Rect::new(b.x, b.y, b.width, 124. * s), color(0x0e141b));
-        self.controls.button(
-            cx,
-            layer,
-            Rect::new(b.x + 8. * s, b.y + 6. * s, 64. * s, 40. * s),
-            "‹ Chat",
-            Choice::FileChat,
-            ButtonStyle::Tonal,
-            frame.clip,
-        );
-        if code.search.is_some() {
-            self.controls.button(
-                cx,
-                layer,
-                Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s),
-                "Here",
-                Choice::FileFindHere,
-                ButtonStyle::Tonal,
-                frame.clip,
-            );
-        } else if code.parent.is_some() || code.document.is_some() {
-            self.controls.button(
-                cx,
-                layer,
-                Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s),
-                "Up",
-                Choice::FileUp,
-                ButtonStyle::Tonal,
-                frame.clip,
-            );
-        }
-        cx.services.renderer.label(
+        self.services.renderer.label(
             layer,
             if code.search.is_some() { "Find files" } else { "Files" },
             Rect::new(b.x + 130. * s, b.y + 15. * s, (b.width - 240. * s).max(1.), 24. * s),
@@ -1223,27 +1409,7 @@ impl Widget for CodeBrowser {
             color(0xe5eaf0),
             true,
         );
-        self.controls.button(
-            cx,
-            layer,
-            Rect::new(b.x + b.width - 104. * s, b.y + 6. * s, 60. * s, 40. * s),
-            if code.search.is_some() { "Browse" } else { "Find" },
-            Choice::FileFind,
-            if code.search.is_some() { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-            frame.clip,
-        );
-        self.controls.icon(
-            cx,
-            layer,
-            Rect::new(b.x + b.width - 44. * s, b.y + 6. * s, 40. * s, 40. * s),
-            Icon::Close,
-            18.,
-            Choice::FileClose,
-            ButtonStyle::Quiet,
-            true,
-            frame.clip,
-        );
-        cx.services.renderer.label(
+        self.services.renderer.label(
             layer,
             &display_path(code.path.as_deref().unwrap_or("Chat working directory")),
             Rect::new(b.x + 14. * s, b.y + 54. * s, b.width - 28. * s, 28. * s),
@@ -1251,10 +1417,43 @@ impl Widget for CodeBrowser {
             color(0xb7c2ce),
             false,
         );
-        let top = if let Some(search) = &mut code.search {
-            let rect = Rect::new(b.x + 12. * s, b.y + 88. * s, b.width - 24. * s, 48. * s);
-            search.visit_perframe(&mut Frame { layer, bounds: rect, clip: frame.clip }, cx);
-            cx.services.renderer.label(
+
+        if let Some(search_rect) = layout.search_rect {
+            let focused = self.ui.interact.focus == Some(Field::CodeSearch);
+            let edge = if focused { 2. * s } else { s };
+            layer.rounded_rect(search_rect, 4. * s, color(if focused { 0x67d4ff } else { 0x526170 }));
+            layer.rounded_rect(
+                Rect::new(
+                    search_rect.x + edge,
+                    search_rect.y + edge,
+                    search_rect.width - 2. * edge,
+                    search_rect.height - 2. * edge,
+                ),
+                3. * s,
+                color(0x0e141b),
+            );
+            let inner = Rect::new(
+                search_rect.x + 12. * s,
+                search_rect.y + 10. * s,
+                (search_rect.width - 24. * s).max(1.),
+                (search_rect.height - 20. * s).max(1.),
+            );
+            if let Some(search) = &mut code.search {
+                paint_editor(
+                    layer,
+                    &mut self.services.renderer,
+                    search,
+                    inner,
+                    b,
+                    16. * s,
+                    focused,
+                    false,
+                    "Find files…",
+                    false,
+                    self.ui.mobile,
+                );
+            }
+            self.services.renderer.label(
                 layer,
                 &code.search_status(),
                 Rect::new(b.x + 14. * s, b.y + 139. * s, b.width - 28. * s, 18. * s),
@@ -1262,18 +1461,14 @@ impl Widget for CodeBrowser {
                 color(0x82909f),
                 false,
             );
-            self.controls.button(
-                cx,
+            self.services.renderer.label(
                 layer,
-                Rect::new(b.x + 12. * s, b.y + 162. * s, 128. * s, 32. * s),
-                if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
-                Choice::FileHidden,
-                if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-                frame.clip,
+                if self.ui.mobile { "Tap to preview · Open" } else { "↑↓ / Ctrl-N/P · Enter open · Esc back" },
+                Rect::new(b.x + 150. * s, b.y + 170. * s, (b.width - 164. * s).max(1.), 20. * s),
+                11. * s,
+                color(0x82909f),
+                false,
             );
-            cx.services.renderer.label(layer, if cx.ui.mobile { "Tap to preview · Open" } else { "↑↓ / Ctrl-N/P · Enter open · Esc back" },
-                Rect::new(b.x + 150.*s, b.y + 170.*s, (b.width - 164.*s).max(1.), 20.*s), 11.*s, color(0x82909f), false);
-            b.y + 200. * s
         } else {
             let status = code.error.as_deref().unwrap_or(if code.loading { "Loading…" } else { &code.status });
             let label = code
@@ -1287,77 +1482,49 @@ impl Widget for CodeBrowser {
                         .map(|r| format!("Lines {}–{}", r.start + 1, r.end))
                 })
                 .flatten();
-            cx.services.renderer.label(
+            self.services.renderer.label(
                 layer,
                 label.as_deref().unwrap_or(status),
                 Rect::new(
                     b.x + 14. * s,
                     b.y + 94. * s,
-                    (b.width - if comments || code.document.is_none() { 158. * s } else { 28. * s }).max(1.),
+                    (b.width - if layout.comments || code.document.is_none() { 158. * s } else { 28. * s }).max(1.),
                     24. * s,
                 ),
                 12. * s,
                 color(if code.error.is_some() { 0xf2a6a6 } else { 0x82909f }),
                 false,
             );
-            if comments {
-                self.controls.button(
-                    cx,
-                    layer,
-                    Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 62. * s, 40. * s),
-                    "Copy",
-                    Choice::FileCopy,
-                    ButtonStyle::Tonal,
-                    frame.clip,
-                );
-                self.controls.button(
-                    cx,
-                    layer,
-                    Rect::new(b.x + b.width - 74. * s, b.y + 84. * s, 62. * s, 40. * s),
-                    "Clear",
-                    Choice::FileClear,
-                    ButtonStyle::Tonal,
-                    frame.clip,
-                );
-            }
-            if code.document.is_none() {
-                self.controls.button(
-                    cx,
-                    layer,
-                    Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 128. * s, 32. * s),
-                    if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
-                    Choice::FileHidden,
-                    if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-                    frame.clip,
-                );
-            }
-            b.y + 124. * s
-        };
-        let paging = code.search.is_none() && code.document.is_none() && (code.next.is_some() || code.pages.len() > 1);
-        let available = (bottom - top - if paging { 48. * s } else { 0. }).max(1.);
-        let row_height = if code.search.is_some() { 36.*s } else { 44.*s };
-        let list_height = if code.search.is_some() { (available * 0.45).min(8.*row_height).max(1.) } else { available };
-        code.viewport = Rect::new(b.x, top, b.width, list_height);
-        let viewport = code.viewport;
+        }
+
+        code.viewport = layout.viewport;
+        let viewport = layout.viewport;
         layer.rect(viewport, color(0x0b1118));
-        layer.rect(Rect::new(b.x, top - s, b.width, s), color(0x2a3541));
+        layer.rect(Rect::new(b.x, layout.top - s, b.width, s), color(0x2a3541));
         if let Some(doc) = &code.document
             && code.search.is_none()
         {
             let selection = code.selection.as_ref().and_then(|s| s.range(doc));
-            (code.line_height, code.gutter) = paint::document(doc, selection, &mut code.paints, &mut code.scroll, &mut code.horizontal, viewport, layer, cx);
+            (code.line_height, code.gutter) = paint::document(
+                doc,
+                selection,
+                &mut code.paints,
+                &mut code.scroll,
+                &mut code.horizontal,
+                viewport,
+                layer,
+                &mut self.services.renderer,
+                s,
+                self.ui.mobile,
+            );
         } else {
-            code.scroll.max = (code.len() as f32 * row_height - viewport.height).max(0.);
+            code.scroll.max = (code.len() as f32 * layout.row_height - viewport.height).max(0.);
             code.scroll.value = code.scroll.value.clamp(0., code.scroll.max);
-            let first = (code.scroll.value / row_height) as usize;
-            let end = (first + (viewport.height / row_height).ceil() as usize + 1).min(code.len());
-            for i in first..end {
-                let Some(entry) = code.entry(i) else { continue; };
-                let y = viewport.y + i as f32 * row_height - code.scroll.value;
-                let rect = Rect::new(viewport.x + 8. * s, y, viewport.width - 20. * s, row_height);
-                let hit = crate::render::intersect(rect, viewport);
-                if i == code.row {
-                    layer.clipped_rect(rect, color(0x172330), viewport);
+            let mut visible_rows = HashSet::new();
+            for (i, hit, entry) in &layout.row_hits {
+                visible_rows.insert(*i);
+                if *i == code.row {
+                    layer.clipped_rect(hit.rect, color(0x172330), viewport);
                 }
                 let name = if code.search.is_some() {
                     entry
@@ -1370,35 +1537,53 @@ impl Widget for CodeBrowser {
                 };
                 if code.search.is_some() {
                     let name = name.to_owned();
-                    paint::matched_label(&mut code, i, &name, Rect::new(rect.x + 10.*s, y + 9.*s, rect.width - 20.*s, row_height), viewport, layer, cx);
+                    paint::matched_label(
+                        &mut code,
+                        *i,
+                        &name,
+                        Rect::new(hit.rect.x + 10. * s, hit.rect.y + 9. * s, hit.rect.width - 20. * s, layout.row_height),
+                        viewport,
+                        layer,
+                        &mut self.services.renderer,
+                        s,
+                    );
                 } else {
-                    paint::entry_label(name, entry.directory,
-                        Rect::new(rect.x + 10. * s, y + 11. * s, rect.width - 20. * s, 24. * s),
-                        viewport, layer, cx);
+                    paint::entry_label(
+                        name,
+                        entry.directory,
+                        Rect::new(hit.rect.x + 10. * s, hit.rect.y + 11. * s, hit.rect.width - 20. * s, 24. * s),
+                        viewport,
+                        layer,
+                        &mut self.services.renderer,
+                        s,
+                    );
                 }
-                if hit.height > 0. {
-                    let action = if code.search.is_some() { Choice::FileSelect(entry.path.clone()) } else { Choice::FileOpen(entry.path.clone(), entry.directory) };
-                    self.controls.place(action, rect, viewport, false).control.highlight(layer, cx.ui, false);
-                }
+                self.ui.interact.highlight(layer, hit.key, hit.rect, hit.corners, hit.clip, hit.enabled, false);
             }
             code.paints.retain(|id, (_, paint)| {
-                let keep = (first..end).contains(&(*id as usize));
-                if !keep && let Some(p) = paint.take() { cx.services.renderer.text.drop_paint(p); }
+                let keep = visible_rows.contains(&(*id as usize));
+                if !keep && let Some(p) = paint.take() {
+                    self.services.renderer.text.drop_paint(p);
+                }
                 keep
             });
             if code.len() == 0 {
                 let text = code.error.as_deref().unwrap_or(if code.loading {
                     "Loading remote files…"
-                } else if code.search.is_some() && code.index_seen.as_ref().is_none_or(|u| u.index.is_none() || u.indexing) {
+                } else if code.search.is_some()
+                    && code.index_seen.as_ref().is_none_or(|u| u.index.is_none() || u.indexing)
+                {
                     "Syncing file names…"
-                } else if code.search.is_some() && code.matches.as_ref().is_none_or(|m| m.generation != code.match_generation) {
+                } else if code.search.is_some()
+                    && code.matches.as_ref().is_none_or(|m| m.generation != code.match_generation)
+                {
                     "Matching…"
                 } else if code.search.is_some() {
                     "No matching files"
                 } else {
                     "No visible entries on this page"
                 });
-                cx.services.renderer.label(
+                self.services.renderer.label(
                     layer,
                     text,
                     Rect::new(viewport.x + 24. * s, viewport.y + 32. * s, viewport.width - 48. * s, 100. * s),
@@ -1408,69 +1593,288 @@ impl Widget for CodeBrowser {
                 );
             }
         }
-        code.preview_viewport = Rect::new(0., 0., 0., 0.);
-        if code.search.is_some() {
-            let header_y = viewport.y + viewport.height;
-            layer.rect(Rect::new(b.x, header_y, b.width, 36.*s), color(0x111923));
+
+        code.preview_viewport = layout.preview_viewport;
+        if let Some(header_y) = layout.preview_header_y {
+            layer.rect(Rect::new(b.x, header_y, b.width, 36. * s), color(0x111923));
             let selected = code.entry(code.row);
-            let title = selected.as_ref().map(|e| e.path.strip_prefix(code.path.as_deref().unwrap_or("")).unwrap_or(&e.path).trim_start_matches('/')).unwrap_or("Preview");
-            cx.services.renderer.label(layer, title, Rect::new(b.x + 14.*s, header_y + 9.*s, (b.width - 100.*s).max(1.), 24.*s), 12.*s, color(0xb7c2ce), false);
-            if selected.is_some() {
-                self.controls.button(
-                    cx,
-                    layer,
-                    Rect::new(b.x + b.width - 76. * s, header_y + 2. * s, 64. * s, 32. * s),
-                    "Open",
-                    Choice::FileAccept,
-                    ButtonStyle::Tonal,
-                    frame.clip,
-                );
-            }
-            let preview = Rect::new(b.x, header_y + 36.*s, b.width, (bottom - header_y - 36.*s).max(1.));
-            code.preview_viewport = preview;
+            let title = selected
+                .as_ref()
+                .map(|e| {
+                    e.path
+                        .strip_prefix(code.path.as_deref().unwrap_or(""))
+                        .unwrap_or(&e.path)
+                        .trim_start_matches('/')
+                })
+                .unwrap_or("Preview");
+            self.services.renderer.label(
+                layer,
+                title,
+                Rect::new(b.x + 14. * s, header_y + 9. * s, (b.width - 100. * s).max(1.), 24. * s),
+                12. * s,
+                color(0xb7c2ce),
+                false,
+            );
+            let preview = layout.preview_viewport;
             layer.rect(preview, color(0x0b1118));
             if let Some(doc) = &code.preview {
-                paint::document(doc, None, &mut code.preview_paints, &mut code.preview_scroll, &mut code.preview_horizontal, preview, layer, cx);
+                paint::document(
+                    doc,
+                    None,
+                    &mut code.preview_paints,
+                    &mut code.preview_scroll,
+                    &mut code.preview_horizontal,
+                    preview,
+                    layer,
+                    &mut self.services.renderer,
+                    s,
+                    self.ui.mobile,
+                );
             }
             if code.preview.is_none() || code.preview_error.is_some() {
-                let text = code.preview_error.as_deref().unwrap_or(if code.preview_loading { "Loading preview…" } else { "Select a file to preview" });
-                layer.rect(Rect::new(preview.x, preview.y, preview.width, 50.*s), color(0x0b1118));
-                cx.services.renderer.clipped_label(layer, text, Rect::new(preview.x + 14.*s, preview.y + 14.*s, (preview.width - 28.*s).max(1.), 36.*s), 13.*s, color(0x82909f), false, preview);
-            }
-            code.preview_scroll.rect = preview; code.preview_horizontal.rect = preview;
-            code.preview_scroll.paint(layer, cx);
-        }
-        if paging {
-            let y = bottom - 44. * s;
-            if code.pages.len() > 1 {
-                self.controls.button(
-                    cx,
+                let text = code.preview_error.as_deref().unwrap_or(if code.preview_loading {
+                    "Loading preview…"
+                } else {
+                    "Select a file to preview"
+                });
+                layer.rect(Rect::new(preview.x, preview.y, preview.width, 50. * s), color(0x0b1118));
+                self.services.renderer.clipped_label(
                     layer,
-                    Rect::new(b.x + 12. * s, y, 88. * s, 40. * s),
-                    "Previous",
-                    Choice::FilePage(false),
-                    ButtonStyle::Tonal,
-                    frame.clip,
+                    text,
+                    Rect::new(preview.x + 14. * s, preview.y + 14. * s, (preview.width - 28. * s).max(1.), 36. * s),
+                    13. * s,
+                    color(0x82909f),
+                    false,
+                    preview,
                 );
             }
-            if code.next.is_some() {
-                self.controls.button(
-                    cx,
-                    layer,
-                    Rect::new(b.x + b.width - 100. * s, y, 88. * s, 40. * s),
-                    "Next",
-                    Choice::FilePage(true),
-                    ButtonStyle::Tonal,
-                    frame.clip,
-                );
+            code.preview_scroll.paint(layer, preview, s, &self.ui.interact, key_of(&"code_preview_v"));
+        }
+
+        for (hit, label, icon, style) in &layout.buttons {
+            paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, *icon, *style, s);
+        }
+        code.scroll.paint(layer, viewport, s, &self.ui.interact, key_of(&"code_v"));
+        let _ = (layout.bottom, layout.paging);
+        self.code.view = Some(code);
+    }
+
+    pub(super) fn route_code(&mut self, b: Rect, event: &InputEvent<'_>) -> bool {
+        if let InputEvent::Text(text) = event
+            && self.ui.interact.focus.is_none()
+            && self.code_key(text, false, false)
+        {
+            return true;
+        }
+        if let InputEvent::Key { key, ctrl, shift } = *event
+            && !self.composing()
+            && self.code_key(key, ctrl, shift)
+        {
+            return true;
+        }
+        let Some(code) = &self.code.view else {
+            return false;
+        };
+        if code.identity != self.controller.identity
+            || code.lineage != self.controller.account.source_lineage
+            || Some(&code.session) != self.controller.account.selected.as_ref()
+        {
+            self.close_code();
+            return false;
+        }
+        if matches!(event, InputEvent::Back) {
+            self.code_back();
+            return true;
+        }
+
+        let s = self.ui.scale;
+        let layout = layout_code(code, self.ui.interact.focus, self.code.composer_bottom, b, s);
+
+        if let Some(search_rect) = layout.search_rect
+            && let Some(search) = self.code.view.as_mut().and_then(|v| v.search.as_mut())
+        {
+            let inner = Rect::new(
+                search_rect.x + 12. * s,
+                search_rect.y + 10. * s,
+                (search_rect.width - 24. * s).max(1.),
+                (search_rect.height - 20. * s).max(1.),
+            );
+            let old = search.value.clone();
+            let ev = route_editor(
+                search,
+                Field::CodeSearch,
+                search_rect,
+                inner,
+                true,
+                event,
+                16. * s,
+                self.ui.mobile,
+                self.ui.pointer_shift,
+                self.ui.input_serial,
+                &mut self.ui.interact,
+                &mut self.services.renderer,
+                &mut self.services.platform,
+            );
+            let changed = old != search.value;
+            if let Some((field, native_id)) = ev.focus_native {
+                self.ui.focus_native(&self.controller, field, native_id);
+            }
+            if let Some(field) = ev.request_paste {
+                self.ui.request_paste(&self.controller, field, &mut self.services.platform);
+            }
+            if changed {
+                self.code_query();
+            }
+            if ev.handled {
+                return true;
             }
         }
-        code.scroll.rect = viewport;
-        code.horizontal.rect = viewport;
-        self.surface.rect = Some(viewport);
-        self.surface.clip = frame.clip;
-        code.scroll.paint(layer, cx);
-        self.view = Some(code);
-        self.controls.finish(cx);
+
+        if let Some(code) = &mut self.code.view {
+            if code.search.is_some()
+                && code.preview_scroll.bar_event(
+                    layout.preview_viewport,
+                    s,
+                    key_of(&"code_preview_v"),
+                    event,
+                    &mut self.ui.interact,
+                )
+            {
+                return true;
+            }
+            if code.scroll.bar_event(layout.viewport, s, key_of(&"code_v"), event, &mut self.ui.interact) {
+                return true;
+            }
+        }
+
+        let mut all_hits: Vec<ButtonHit<Choice>> = layout.buttons.into_iter().map(|(h, ..)| h).collect();
+        all_hits.extend(layout.row_hits.into_iter().map(|(_, h, _)| h));
+        let (child, clicked, _) = route_buttons(&all_hits, event, s, &mut self.ui.interact);
+        if let Some(choice) = clicked {
+            let result = self.code_action(choice);
+            self.report(result);
+            return true;
+        }
+
+        match *event {
+            InputEvent::Down { pointer, point, touch } => {
+                if !child && self.code_press(pointer, point, touch) {
+                    return true;
+                }
+                if contains(layout.viewport, point) {
+                    let now = Instant::now();
+                    self.code.pointer = Some(Pointer {
+                        id: pointer,
+                        start: point,
+                        last: point,
+                        at: now,
+                        started: now,
+                        dragged: false,
+                        touch,
+                    });
+                }
+            }
+            InputEvent::Move { pointer, point } => {
+                if self.code.view.as_ref().is_some_and(|v| v.drag_anchor.is_some())
+                    && self.code_motion(pointer, point)
+                {
+                    return true;
+                }
+                if let Some(p) = &mut self.code.pointer
+                    && p.id == pointer
+                {
+                    p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * s;
+                    p.last = point;
+                }
+            }
+            InputEvent::Up { pointer, point } => {
+                if self.code_release(pointer, point) {
+                    return true;
+                }
+                if self.code.pointer.as_ref().is_some_and(|p| p.id == pointer) {
+                    self.code.pointer = None;
+                }
+            }
+            InputEvent::Wheel { horizontal, point, .. } => {
+                let Some(code) = &mut self.code.view else {
+                    return false;
+                };
+                return if code.search.is_some() && contains(layout.preview_viewport, point) {
+                    if horizontal {
+                        code.preview_horizontal.event(
+                            layout.preview_viewport,
+                            s,
+                            key_of(&"code_preview_h"),
+                            event,
+                            false,
+                            &mut self.ui.interact,
+                        )
+                    } else {
+                        code.preview_scroll.event(
+                            layout.preview_viewport,
+                            s,
+                            key_of(&"code_preview_v"),
+                            event,
+                            false,
+                            &mut self.ui.interact,
+                        )
+                    }
+                } else if contains(layout.viewport, point) {
+                    if horizontal {
+                        code.horizontal.event(
+                            layout.viewport,
+                            s,
+                            key_of(&"code_h"),
+                            event,
+                            false,
+                            &mut self.ui.interact,
+                        )
+                    } else {
+                        code.scroll.event(
+                            layout.viewport,
+                            s,
+                            key_of(&"code_v"),
+                            event,
+                            false,
+                            &mut self.ui.interact,
+                        )
+                    }
+                } else {
+                    false
+                };
+            }
+            _ => {}
+        }
+
+        let Some(code) = &mut self.code.view else {
+            return child;
+        };
+        if code.search.is_some() {
+            let handled = Scroll::axes_event(
+                &mut code.preview_scroll,
+                &mut code.preview_horizontal,
+                layout.preview_viewport,
+                s,
+                key_of(&"code_preview_v"),
+                key_of(&"code_preview_h"),
+                event,
+                child,
+                &mut self.ui.interact,
+            );
+            if handled {
+                return true;
+            }
+        }
+        Scroll::axes_event(
+            &mut code.scroll,
+            &mut code.horizontal,
+            layout.viewport,
+            s,
+            key_of(&"code_v"),
+            key_of(&"code_h"),
+            event,
+            child,
+            &mut self.ui.interact,
+        )
     }
 }

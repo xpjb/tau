@@ -1,138 +1,122 @@
-use super::controls::Control;
-use super::{Context, Controller, Event, Frame, Id, Request, Target, UiState, Widget};
+use super::kit::{ButtonHit, key_pair, route_buttons};
+use super::Event;
 use crate::{
-    app::notices::NoticePopup,
+    app::App,
     icons::Icon,
-    render::color,
+    render::{Layer, Renderer, color, contains},
 };
 use sanscale::Rect;
 use std::time::Instant;
 
-pub(in crate::app) struct NoticeWidget {
-    pub popup: NoticePopup,
-    pub body: Control,
-    pub close: Control,
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NoticeChoice {
+    Body,
+    Close,
 }
-impl NoticeWidget {
-    pub fn new() -> Self {
-        let id = Id::new();
-        Self { popup: NoticePopup::default(), body: Control::new(id, false), close: Control::new(id, true) }
-    }
-    pub fn hide(&mut self) {
-        self.body.rect = None;
-        self.close.rect = None;
-    }
-    pub fn suspend(&mut self, cx: &mut Context<'_>) {
-        if self.popup.visible() || self.body.rect.is_some() {
-            cx.ui.detach(self.body.target.scope);
-            self.popup = NoticePopup::default();
-            self.hide();
-        }
-    }
-    fn sync(&mut self, cx: &mut Context<'_>) {
-        let changed = self.popup.observe(cx.model.notice.as_ref(), Instant::now());
-        if changed {
-            cx.ui.detach(self.body.target.scope);
-            let id = Id::new();
-            self.body = Control::new(id, false);
-            self.close = Control::new(id, true);
-            cx.ui.dirty = true;
-        }
-    }
-}
-impl Widget for NoticeWidget {
-    fn update(&mut self, _dt: f32, cx: &mut Context<'_>) {
-        self.sync(cx);
-    }
-    fn owns(&self, target: Target, _model: &Controller, _ui: &UiState) -> bool {
-        self.popup.visible() && (self.body.target == target || self.close.target == target)
-    }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        self.sync(cx);
-        if !self.popup.visible() {
+struct NoticeLayout {
+    rect: Rect,
+    text_rect: Rect,
+    close_rect: Rect,
+    size: f32,
+    hits: [ButtonHit<NoticeChoice>; 2],
+}
+
+fn layout_notice(notice: &str, renderer: &mut Renderer, bounds: Rect, scale: f32) -> NoticeLayout {
+    let s = scale;
+    let size = 16. * s;
+    let max_width = (bounds.width - 32. * s).max(1.).min(560. * s);
+    let style = sanscale::Style {
+        chain: renderer.faces.prose[0],
+        wrap_em: None,
+        align: sanscale::Align::Left,
+        line_spacing: 1.15,
+    };
+    let natural = renderer
+        .text
+        .shape_transient(notice, &style)
+        .map(|key| renderer.text.measure(key).width_em() * size)
+        .unwrap_or(max_width);
+    let width = (natural + 72. * s).max(240. * s).min(max_width);
+    let text_width = (width - 72. * s).max(1.);
+    let text_height = renderer.label_height(notice, text_width, size, false);
+    let height = (text_height + 24. * s).max(48. * s).min((bounds.height - 32. * s).max(1.));
+    let rect = Rect::new(bounds.x + (bounds.width - width) / 2., bounds.y + 16. * s, width, height);
+    let text_rect = Rect::new(rect.x + 16. * s, rect.y + ((height - text_height) / 2.).max(12. * s), text_width, text_height);
+    let close_rect = Rect::new(rect.x + width - 44. * s, rect.y + (height - 40. * s) / 2., 40. * s, 40. * s);
+    // Body first, Close second (route_buttons checks reverse order, so Close wins).
+    let hits = [
+        ButtonHit::rounded(NoticeChoice::Body, key_pair(&"notice", &NoticeChoice::Body), rect, bounds, 12. * s, true),
+        ButtonHit::pill(NoticeChoice::Close, key_pair(&"notice", &NoticeChoice::Close), close_rect, bounds, true),
+    ];
+    NoticeLayout { rect, text_rect, close_rect, size, hits }
+}
+
+impl App {
+    pub(in crate::app) fn sync_notice(&mut self) {
+        if self.notice.observe(self.controller.notice.as_ref(), Instant::now()) {
+            self.ui.dirty = true;
+        }
+    }
+    pub(in crate::app) fn paint_notice(&mut self, layer: &mut Layer, bounds: Rect) {
+        self.sync_notice();
+        if !self.notice.visible() {
+            return;
+        }
+        let Some(text) = self.controller.notice.as_deref().map(str::to_owned) else {
+            return;
+        };
+        let s = self.ui.scale;
+        let layout = layout_notice(&text, &mut self.services.renderer, bounds, s);
+        layer.above();
+        layer.rounded_rect(layout.rect, 12. * s, color(0x263340));
+        self.ui.interact.highlight(layer, layout.hits[0].key, layout.rect, [12. * s; 4], bounds, true, false);
+        self.services.renderer.clipped_label(layer, &text, layout.text_rect, layout.size, color(0xe5eaf0), false, layout.rect);
+        self.ui.interact.highlight(layer, layout.hits[1].key, layout.close_rect, [layout.close_rect.height * 0.5; 4], bounds, true, false);
+        self.services.renderer.icon(
+            layer,
+            Icon::Close,
+            Rect::new(layout.close_rect.x + 10. * s, layout.close_rect.y + 10. * s, 20. * s, 20. * s),
+            0xe5eaf0,
+        );
+    }
+    pub(in crate::app) fn route_notice(&mut self, bounds: Rect, event: &Event<'_>) -> bool {
+        self.sync_notice();
+        if !self.notice.visible() {
             return false;
         }
-        if self.close.handle(event, cx, false) {
-            if self.close.take_click() {
-                cx.model.notice = None;
-                self.hide();
-            }
-            return true;
-        }
-        if self.body.handle(event, cx, false) {
-            if self.body.take_click() {
-                if let Some(target) = cx.model.notice.as_ref().and_then(|n| n.download.clone()) {
-                    cx.ui.requests.push_back(Request::Download(target));
-                } else {
-                    cx.model.notice = None;
-                    self.hide();
+        let Some(text) = self.controller.notice.as_deref().map(str::to_owned) else {
+            return false;
+        };
+        let layout = layout_notice(&text, &mut self.services.renderer, bounds, self.ui.scale);
+        let (handled, clicked, _) = route_buttons(&layout.hits, event, self.ui.scale, &mut self.ui.interact);
+        if let Some(choice) = clicked {
+            match choice {
+                NoticeChoice::Close => {
+                    self.controller.notice = None;
+                    self.ui.dirty = true;
+                }
+                NoticeChoice::Body => {
+                    if let Some(target) = self.controller.notice.as_ref().and_then(|n| n.download.clone()) {
+                        self.controller.notice = None;
+                        let result = self.open_download_notice(target);
+                        self.report(result);
+                    } else {
+                        self.controller.notice = None;
+                        self.ui.dirty = true;
+                    }
                 }
             }
             return true;
         }
+        if handled {
+            return true;
+        }
         match *event {
             Event::Context(point) | Event::Wheel { point, .. } | Event::Middle { point, .. } => {
-                self.body.contains(point)
+                contains(layout.rect, point)
             }
             _ => false,
         }
-    }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        self.sync(cx);
-        self.hide();
-        if !self.popup.visible() {
-            return;
-        }
-        let Some(notice) = cx.model.notice.as_deref() else {
-            return;
-        };
-        let b = frame.bounds;
-        let s = cx.ui.scale;
-        let size = 16. * s;
-        let max_width = (b.width - 32. * s).max(1.).min(560. * s);
-        let style = sanscale::Style {
-            chain: cx.services.renderer.faces.prose[0],
-            wrap_em: None,
-            align: sanscale::Align::Left,
-            line_spacing: 1.15,
-        };
-        let natural = cx
-            .services
-            .renderer
-            .text
-            .shape_transient(notice, &style)
-            .map(|key| cx.services.renderer.text.measure(key).width_em() * size)
-            .unwrap_or(max_width);
-        let width = (natural + 72. * s).max(240. * s).min(max_width);
-        let text_width = (width - 72. * s).max(1.);
-        let text_height = cx.services.renderer.label_height(notice, text_width, size, false);
-        let height = (text_height + 24. * s).max(48. * s).min((b.height - 32. * s).max(1.));
-        let rect = Rect::new(b.x + (b.width - width) / 2., b.y + 16. * s, width, height);
-        self.body.rect = Some(rect);
-        self.body.clip = frame.clip;
-        frame.layer.above();
-        frame.layer.rounded_rect(rect, 12. * s, color(0x263340));
-        self.body.corners = Some([12. * s; 4]);
-        self.body.highlight(frame.layer, cx.ui, false);
-        cx.services.renderer.clipped_label(
-            frame.layer,
-            notice,
-            Rect::new(rect.x + 16. * s, rect.y + ((height - text_height) / 2.).max(12. * s), text_width, text_height),
-            size,
-            color(0xe5eaf0),
-            false,
-            rect,
-        );
-        let close = Rect::new(rect.x + width - 44. * s, rect.y + (height - 40. * s) / 2., 40. * s, 40. * s);
-        self.close.rect = Some(close);
-        self.close.clip = frame.clip;
-        self.close.highlight(frame.layer, cx.ui, false);
-        cx.services.renderer.icon(
-            frame.layer,
-            Icon::Close,
-            Rect::new(close.x + 10. * s, close.y + 10. * s, 20. * s, 20. * s),
-            0xe5eaf0,
-        );
     }
 }

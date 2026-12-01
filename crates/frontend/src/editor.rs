@@ -95,6 +95,13 @@ impl Editor {
     pub fn composer(value: String) -> Self {
         Self { center_one_line: true, ..Self::new(value) }
     }
+    pub fn at_top(mut self) -> Self {
+        self.caret = Caret { byte_index: 0, line_index: 0 };
+        self.anchor = 0;
+        self.after_edit = false;
+        self.follow_caret = false;
+        self
+    }
     pub fn range(&self) -> Range<usize> {
         self.caret.byte_index.min(self.anchor)..self.caret.byte_index.max(self.anchor)
     }

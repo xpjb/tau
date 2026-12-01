@@ -221,15 +221,14 @@ impl SettingsModal {
         for (i, def) in defs.iter().enumerate() {
             draft.field = i;
             let text = draft.text()?;
-            let mut editor = if matches!(
+            let editor = if matches!(
                 def.kind,
                 Kind::Line | Kind::Number | Kind::Bool | Kind::Model | Kind::OptionalModel | Kind::PromptModel
             ) {
                 Editor::line(text)
             } else {
-                Editor::new(text)
+                Editor::new(text).at_top()
             };
-            editor.follow_caret = false;
             self.daemon_editors.push(editor);
         }
         draft.field = 0;

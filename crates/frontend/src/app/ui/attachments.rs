@@ -1,173 +1,191 @@
-use super::controls::{ButtonStyle, Controls};
-use super::{Context, Event, Frame, Id, Request, Target, UiState, Widget};
+//! Stateless AttachmentCard paint/route functions + AttachmentBrowser side/full pane.
+use super::kit::{ButtonHit, ButtonStyle, Scroll, key_pair, paint_button, route_buttons};
+use super::Event;
 use crate::{
     app::{
-        Info, PlatformAction, SavedAction,
+        App, Info, PlatformAction, SavedAction,
         attachments::{AttachmentDisplay, Control, Progress, card_height, control_panel, format_bytes},
     },
     controller::Controller,
     icons::Icon,
-    notice::DownloadTarget,
-    render::{color, contains},
+    render::{Layer, color, contains, intersect},
 };
 use sanscale::Rect;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use tau_net::*;
 
-// Destinations belong to the mounted card, not to a second per-button route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) enum CardChoice {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CardChoice {
     Acquire,
     Save,
     UseSaved(SavedAction),
     Cancel,
     Noop,
 }
-pub(in crate::app) struct AttachmentCard {
-    pub target: DownloadTarget,
-    pub file: ChatAttachment,
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BrowserChoice {
+    Close,
+    History,
+}
+
+struct CardLayout {
+    preview: Option<(Rect, Rect, bool, Option<Rect>)>, // preview_rect, clip, cached_ok, image_rect
+    panel: Rect,
+    display: AttachmentDisplay,
+    exported: bool,
+    actions: Vec<(ButtonHit<CardChoice>, &'static str)>,
+}
+
+fn layout_card(
+    app: &mut App,
+    session: &str,
+    entry: &str,
+    file: &ChatAttachment,
     surface: &'static str,
-    pub controls: Controls<CardChoice>,
-}
-impl AttachmentCard {
-    pub fn new(session: &str, entry: &str, file: &ChatAttachment, surface: &'static str, cx: &mut Context<'_>) -> Self {
-        Self {
-            target: cx.export_target(session, entry),
-            file: file.clone(),
-            surface,
-            controls: Controls::new(Id::new()),
+    rect: Rect,
+    viewport: Rect,
+) -> CardLayout {
+    let s = app.ui.scale;
+    let image = file.kind == AttachmentKind::Image;
+    let path = app.controller.attachment_path(session, entry);
+    let key = Controller::download_key(session, entry);
+    let cached = path.is_file() && app.controller.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none());
+    let exported = app.controller.saved_download(session, entry);
+    #[cfg(not(target_os = "android"))]
+    let exported = if exported.as_ref().is_some_and(|saved| !std::path::Path::new(&saved.reference).is_file()) {
+        if let Err(error) = app.controller.forget_download(session, entry) {
+            app.controller.notice = Some(error.to_string().into());
         }
-    }
-    pub fn bind_file(&mut self, file: &ChatAttachment, cx: &mut Context<'_>) {
-        if self.file != *file {
-            cx.ui.detach(self.controls.id);
-            self.controls = Controls::new(Id::new());
-            self.file = file.clone();
-        }
-    }
-    pub fn hide(&mut self) {
-        self.controls.begin();
-    }
-}
-impl Widget for AttachmentCard {
-    fn owns(&self, target: Target, model: &Controller, _ui: &UiState) -> bool {
-        self.controls.owns(target)
-            && model.account.selected.as_ref() == Some(&self.target.session)
-            && self.target.matches_source(&model.identity, model.account.source_lineage.as_deref())
-            && model.selected().is_some_and(|chat| {
-                chat.feed
-                    .events
-                    .values()
-                    .any(|e| e.entry_id == self.target.entry && e.attachment.as_ref() == Some(&self.file))
-            })
+        None
+    } else {
+        exported
+    };
+    let info_key = format!("{surface}:{key}");
+    let x = rect.x + 14. * s;
+    let width = (rect.width - 28. * s).max(1.);
+    let panel = control_panel(rect, s);
+    let caption = file.caption.as_deref().filter(|t| !t.is_empty());
+
+    let mut preview_available = false;
+    let mut preview = None;
+    let mut actions_hits = vec![];
+    if image {
+        let pr = Rect::new(x, panel.y - (224. + if caption.is_some() { 24. } else { 0. }) * s, width, 216. * s);
+        let pclip = intersect(pr, viewport);
+        let img_rect = if cached && let Ok((w, h)) = app.services.renderer.image_size(&path) {
+            preview_available = true;
+            let fit = (width / w as f32).min(pr.height / h as f32);
+            let ir = Rect::new(x + (width - w as f32 * fit) / 2., pr.y + (pr.height - h as f32 * fit) / 2., w as f32 * fit, h as f32 * fit);
+            if pclip.width > 0. && pclip.height > 0. {
+                actions_hits.push((
+                    ButtonHit::rounded(CardChoice::Acquire, key_pair(&(&info_key, "preview"), &0u8), pr, viewport, 0., true),
+                    "",
+                ));
+            }
+            Some(ir)
+        } else {
+            None
+        };
+        preview = Some((pr, pclip, cached, img_rect));
     }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if !self.target.matches_source(&cx.model.identity, cx.model.account.source_lineage.as_deref())
-            || Some(&self.target.session) != cx.model.account.selected.as_ref()
-        {
-            return false;
-        }
-        if let Event::Context(point) = *event
-            && let Some((_, button, _)) = self.controls.items.iter().find(|(_, b, _)| b.control.contains(point))
-        {
-            if let Some(info) = &button.control.info {
-                cx.ui.requests.push_back(Request::Tip { info: info.clone(), rect: button.control.rect.unwrap() });
-            }
-            return true;
-        }
-        let (handled, choice) = self.controls.event(event, cx);
-        let session = &self.target.session;
-        let entry = &self.target.entry;
-        let result = match choice {
-            Some(CardChoice::Acquire | CardChoice::Save) => cx.download_attachment(
-                session,
-                entry,
-                &self.file.file_name,
-                self.file.kind == AttachmentKind::Image,
-                choice == Some(CardChoice::Save),
-            ),
-            Some(CardChoice::UseSaved(action)) => {
-                if let Some(saved) = cx.model.saved_download(session, entry) {
-                    let target = self.target.clone();
-                    // Claim before queueing, not on repaint or in the OS worker:
-                    // another click/card can arrive before either of those runs.
-                    #[cfg(not(target_os = "android"))]
-                    if matches!(action, SavedAction::Extract)
-                        && !cx.services.transfers.extracting_downloads.insert(target.clone())
-                    {
-                        return handled;
-                    }
-                    cx.services.platform.push(PlatformAction::UseDownload(saved, action, target));
-                }
-                Ok(())
-            }
-            Some(CardChoice::Cancel) => {
-                let key = Controller::download_key(session, entry);
-                cx.services.transfers.pending_exports.remove(&key);
-                cx.services.transfers.export_targets.remove(&key);
-                cx.model.cancel_download(&key)
-            }
-            _ => return handled,
-        };
-        cx.report(result);
-        handled
+    let mut display = AttachmentDisplay::new(
+        file,
+        cached,
+        app.controller.downloads.get(&key),
+        exported.is_some(),
+        app.services.transfers.saving_downloads.contains(&key),
+        app.services.transfers.export_errors.get(&key).map(String::as_str),
+    );
+    if display.control == Control::View && !preview_available {
+        display.status = format!("{}Preview unavailable", file.size.map(|n| format!("{} · ", format_bytes(n))).unwrap_or_default());
+        display.failed = true;
     }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        let s = cx.ui.scale;
-        self.controls.begin();
-        let session = self.target.session.clone();
-        let session = session.as_str();
-        let entry = self.target.entry.clone();
-        let entry = entry.as_str();
-        let attachment = self.file.clone();
-        let attachment = &attachment;
-        let surface = self.surface;
-        let rect = frame.bounds;
-        let viewport = frame.clip;
-        let layer = &mut *frame.layer;
-        let image = attachment.kind == AttachmentKind::Image;
-        let path = cx.model.attachment_path(session, entry);
-        let key = Controller::download_key(session, entry);
-        let cached =
-            path.is_file() && cx.model.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none());
-        let exported = cx.model.saved_download(session, entry);
+    let control = if display.control == Control::View && !preview_available { Control::Save } else { display.control };
+    let primary = match control {
+        Control::Download | Control::Retry if image && app.services.transfers.export_errors.contains_key(&key) => Some(CardChoice::Save),
+        Control::Download | Control::Retry | Control::View => Some(CardChoice::Acquire),
+        Control::Save => Some(CardChoice::Save),
+        Control::Open => Some(CardChoice::UseSaved(SavedAction::Open)),
+        Control::Cancel => Some(CardChoice::Cancel),
+        Control::Busy => None,
+    };
+    let mut specs = vec![(control.label(), Some(control.description()), primary)];
+    if exported.is_some() {
+        if image && preview_available {
+            specs.push(("View", Some("View image"), Some(CardChoice::Acquire)));
+        }
         #[cfg(not(target_os = "android"))]
-        let exported = if exported.as_ref().is_some_and(|saved| !std::path::Path::new(&saved.reference).is_file()) {
-            if let Err(error) = cx.model.forget_download(session, entry) {
-                cx.model.notice = Some(error.to_string().into());
+        if !app.ui.mobile {
+            specs.push(("Show", Some("Show in folder"), Some(CardChoice::UseSaved(SavedAction::Show))));
+            if file.file_name.to_ascii_lowercase().ends_with(".zip") {
+                let target = app.export_target(session, entry);
+                let extracting = app.services.transfers.extracting_downloads.contains(&target);
+                specs.push((
+                    if extracting { "Extracting…" } else { "Extract" },
+                    None,
+                    (!extracting).then_some(CardChoice::UseSaved(SavedAction::Extract)),
+                ));
             }
-            None
-        } else {
-            exported
-        };
-        // The same file can be visible in chat and the sidebar simultaneously.
-        let info_key = format!("{surface}:{key}");
+        }
+    } else if image && preview_available && control == Control::View {
+        specs.push(("Save", Some("Save to Downloads"), Some(CardChoice::Save)));
+    } else if image && preview_available && control == Control::Retry {
+        specs.push(("View", Some("View image"), Some(CardChoice::Acquire)));
+    }
+
+    let target_h = if app.ui.mobile { 44. } else { 40. } * s;
+    let widths: Vec<f32> = specs
+        .iter()
+        .map(|(label, _, _)| (app.services.renderer.label_width(label, 14. * s, false).ceil() + 16. * s).max(target_h))
+        .collect();
+    let total_w: f32 = widths.iter().sum();
+    let mut left = panel.x + panel.width - total_w - 4. * s;
+    for (index, ((label, description, action), w)) in specs.into_iter().zip(widths).enumerate() {
+        let r = Rect::new(left, panel.y + (60. * s - target_h) / 2., w, target_h);
+        left += w;
+        if intersect(r, viewport).width <= 0. || intersect(r, viewport).height <= 0. {
+            continue;
+        }
+        let mut hit = ButtonHit::pill(
+            action.unwrap_or(CardChoice::Noop),
+            key_pair(&(&info_key, index), &action.unwrap_or(CardChoice::Noop)),
+            r,
+            viewport,
+            action.is_some(),
+        );
+        hit.info = description.map(|desc| Info::Attachment(format!("{info_key}:action:{index}"), desc.into(), file.file_name.clone()));
+        actions_hits.push((hit, label));
+    }
+    CardLayout { preview, panel, display, exported: exported.is_some(), actions: actions_hits }
+}
+
+impl App {
+    pub(super) fn paint_attachment_card(
+        &mut self,
+        layer: &mut Layer,
+        session: &str,
+        entry: &str,
+        file: &ChatAttachment,
+        surface: &'static str,
+        rect: Rect,
+        viewport: Rect,
+        hints: &mut Vec<(Rect, Info)>,
+    ) {
+        let s = self.ui.scale;
+        let layout = layout_card(self, session, entry, file, surface, rect, viewport);
         let x = rect.x + 14. * s;
         let width = (rect.width - 28. * s).max(1.);
-        let panel = control_panel(rect, s);
-        let caption = attachment.caption.as_deref().filter(|text| !text.is_empty());
-        let mut preview_available = false;
-        if image {
-            let preview =
-                Rect::new(x, panel.y - (224. + if caption.is_some() { 24. } else { 0. }) * s, width, 216. * s);
-            let clip = crate::render::intersect(preview, viewport);
-            layer.clipped_rounded_rect(preview, 8. * s, color(0x101820), viewport);
-            if cached && let Ok((w, h)) = cx.services.renderer.image_size(&path) {
-                preview_available = true;
-                let fit = (width / w as f32).min(preview.height / h as f32);
-                let image_rect = Rect::new(
-                    x + (width - w as f32 * fit) / 2.,
-                    preview.y + (preview.height - h as f32 * fit) / 2.,
-                    w as f32 * fit,
-                    h as f32 * fit,
-                );
-                layer.images.push((path.clone(), image_rect, clip));
-                if clip.width > 0. && clip.height > 0. {
-                    self.controls.place(CardChoice::Acquire, preview, viewport, false);
-                }
+        let path = self.controller.attachment_path(session, entry);
+        let key = Controller::download_key(session, entry);
+
+        if let Some((pr, pclip, cached, img_rect)) = layout.preview {
+            layer.clipped_rounded_rect(pr, 8. * s, color(0x101820), viewport);
+            if let Some(ir) = img_rect {
+                layer.images.push((path, ir, pclip));
             } else {
-                let download = cx.model.downloads.get(&key);
+                let download = self.controller.downloads.get(&key);
                 let label = if cached {
                     "Preview unavailable · save original"
                 } else if download.is_some_and(|d| d.status.failure.is_some()) {
@@ -177,145 +195,43 @@ impl Widget for AttachmentCard {
                 } else {
                     "Download to preview"
                 };
-                cx.services.renderer.clipped_icon(
-                    layer,
-                    Icon::Image,
-                    Rect::new(x + width / 2. - 16. * s, preview.y + 74. * s, 32. * s, 32. * s),
-                    0x687e8f,
-                    clip,
-                );
-                // Center a measured one-line placeholder, rather than an off-center Loading label.
-                let label_width = cx.services.renderer.label_width(label, 12. * s, false).min(width - 16. * s);
-                cx.services.renderer.ellipsized_label(
-                    layer,
-                    label,
-                    Rect::new(x + (width - label_width) / 2., preview.y + 118. * s, label_width, 20. * s),
-                    12. * s,
-                    color(0x9eaebd),
-                    false,
-                    false,
-                    clip,
-                );
-            }
-            if !cached
-                && cx.model.content_authorized()
-                && !cx.model.downloads.contains_key(&key)
-                && let Err(error) = cx.model.download(session, entry, 10_000_000)
-            {
-                cx.model.notice = Some(error.to_string().into());
-            }
-        }
-        let mut display = AttachmentDisplay::new(
-            attachment,
-            cached,
-            cx.model.downloads.get(&key),
-            exported.is_some(),
-            cx.services.transfers.saving_downloads.contains(&key),
-            cx.services.transfers.export_errors.get(&key).map(String::as_str),
-        );
-        if display.control == Control::View && !preview_available {
-            display.status = format!(
-                "{}Preview unavailable",
-                attachment.size.map(|n| format!("{} · ", format_bytes(n))).unwrap_or_default()
-            );
-            display.failed = true;
-        }
-        let control =
-            if display.control == Control::View && !preview_available { Control::Save } else { display.control };
-        let action = match control {
-            Control::Download | Control::Retry if image && cx.services.transfers.export_errors.contains_key(&key) => {
-                Some(CardChoice::Save)
-            }
-            Control::Download | Control::Retry | Control::View => Some(CardChoice::Acquire),
-            Control::Save => Some(CardChoice::Save),
-            Control::Open => Some(CardChoice::UseSaved(SavedAction::Open)),
-            Control::Cancel => Some(CardChoice::Cancel),
-            Control::Busy => None,
-        };
-        let mut actions = vec![(control.label(), Some(control.description()), action)];
-        if exported.is_some() {
-            if image && preview_available {
-                actions.push(("View", Some("View image"), Some(CardChoice::Acquire)));
-            }
-            #[cfg(not(target_os = "android"))]
-            if !cx.ui.mobile {
-                actions.push(("Show", Some("Show in folder"), Some(CardChoice::UseSaved(SavedAction::Show))));
-                if attachment.file_name.to_ascii_lowercase().ends_with(".zip") {
-                    let extracting = cx.services.transfers.extracting_downloads.contains(&self.target);
-                    actions.push((
-                        if extracting { "Extracting…" } else { "Extract" },
-                        None,
-                        (!extracting).then(|| CardChoice::UseSaved(SavedAction::Extract)),
-                    ));
+                self.services.renderer.clipped_icon(layer, Icon::Image, Rect::new(x + width / 2. - 16. * s, pr.y + 74. * s, 32. * s, 32. * s), 0x687e8f, pclip);
+                let lw = self.services.renderer.label_width(label, 12. * s, false).min(width - 16. * s);
+                self.services.renderer.ellipsized_label(layer, label, Rect::new(x + (width - lw) / 2., pr.y + 118. * s, lw, 20. * s), 12. * s, color(0x9eaebd), false, false, pclip);
+                if !cached
+                    && self.controller.content_authorized()
+                    && !self.controller.downloads.contains_key(&key)
+                    && let Err(error) = self.controller.download(session, entry, 10_000_000)
+                {
+                    self.controller.notice = Some(error.to_string().into());
                 }
             }
-        } else if image && preview_available && control == Control::View {
-            actions.push(("Save", Some("Save to Downloads"), Some(CardChoice::Save)));
-        } else if image && preview_available && control == Control::Retry {
-            // Retrying an OS save must not hide or discard a perfectly good preview.
-            actions.push(("View", Some("View image"), Some(CardChoice::Acquire)));
         }
-        layer.clipped_rounded_rect(panel, 10. * s, color(0x101820), viewport);
-        let target = if cx.ui.mobile { 44. } else { 40. } * s;
-        // Tau1 uses text for these actions. Measure each complete label instead
-        // of reserving icon-sized slots or guessing widths from character counts.
-        let widths = actions
-            .iter()
-            .map(|(label, _, _)| (cx.services.renderer.label_width(label, 14. * s, false).ceil() + 16. * s).max(target))
-            .collect::<Vec<_>>();
-        let actions_width = widths.iter().sum::<f32>();
-        let text =
-            Rect::new(panel.x + 12. * s, panel.y + 12. * s, (panel.width - actions_width - 20. * s).max(1.), 20. * s);
-        cx.services.renderer.ellipsized_label(
+
+        layer.clipped_rounded_rect(layout.panel, 10. * s, color(0x101820), viewport);
+        let btn_total_w: f32 = layout.actions.iter().filter(|(_, l)| !l.is_empty()).map(|(h, _)| h.rect.width).sum();
+        let text_r = Rect::new(layout.panel.x + 12. * s, layout.panel.y + 12. * s, (layout.panel.width - btn_total_w - 20. * s).max(1.), 20. * s);
+        self.services.renderer.ellipsized_label(layer, &file.file_name, text_r, 13. * s, color(0xe5eaf0), true, true, viewport);
+        self.services.renderer.ellipsized_label(
             layer,
-            &attachment.file_name,
-            text,
-            13. * s,
-            color(0xe5eaf0),
-            true,
-            true,
-            viewport,
-        );
-        let status = Rect::new(text.x, panel.y + 34. * s, text.width, 18. * s);
-        cx.services.renderer.ellipsized_label(
-            layer,
-            &display.status,
-            status,
+            &layout.display.status,
+            Rect::new(text_r.x, layout.panel.y + 34. * s, text_r.width, 18. * s),
             11. * s,
-            color(if display.failed {
-                0xffb4ab
-            } else if exported.is_some() {
-                0x93cbb4
-            } else {
-                0x9eaebd
-            }),
+            color(if layout.display.failed { 0xffb4ab } else if layout.exported { 0x93cbb4 } else { 0x9eaebd }),
             false,
             false,
             viewport,
         );
-        if let Some(caption) = caption {
-            let area = Rect::new(x, panel.y - 24. * s, width, 20. * s);
-            cx.services.renderer.ellipsized_label(
-                layer,
-                caption,
-                area,
-                12. * s,
-                color(0xb7c2ce),
-                false,
-                false,
-                viewport,
-            );
+        if let Some(caption) = file.caption.as_deref().filter(|t| !t.is_empty()) {
+            self.services.renderer.ellipsized_label(layer, caption, Rect::new(x, layout.panel.y - 24. * s, width, 20. * s), 12. * s, color(0xb7c2ce), false, false, viewport);
         }
-        if let Some(progress) = display.progress {
-            let track = Rect::new(panel.x + 12. * s, panel.y + panel.height - 7. * s, panel.width - 24. * s, 3. * s);
+        if let Some(progress) = layout.display.progress {
+            let track = Rect::new(layout.panel.x + 12. * s, layout.panel.y + layout.panel.height - 7. * s, layout.panel.width - 24. * s, 3. * s);
             layer.clipped_rounded_rect(track, 1.5 * s, color(0x263947), viewport);
             let fill = match progress {
-                Progress::Known(fraction) => Rect::new(track.x, track.y, track.width * fraction, track.height),
+                Progress::Known(f) => Rect::new(track.x, track.y, track.width * f, track.height),
                 Progress::Unknown => Rect::new(
-                    track.x
-                        + track.width
-                            * (cx.services.transfers.progress_clock.elapsed().as_secs_f32() * 0.45).fract()
-                            * 0.75,
+                    track.x + track.width * (self.services.transfers.progress_clock.elapsed().as_secs_f32() * 0.45).fract() * 0.75,
                     track.y,
                     track.width * 0.25,
                     track.height,
@@ -323,303 +239,296 @@ impl Widget for AttachmentCard {
             };
             layer.clipped_rounded_rect(fill, 1.5 * s, color(0x67d4ff), viewport);
         }
-        let mut left = panel.x + panel.width - actions_width - 4. * s;
-        for (index, ((label, description, action), width)) in actions.into_iter().zip(widths).enumerate() {
-            let r = Rect::new(left, panel.y + (60. * s - target) / 2., width, target);
-            left += width;
-            let clip = crate::render::intersect(r, viewport);
-            if clip.width <= 0. || clip.height <= 0. {
-                continue;
+        for (hit, label) in &layout.actions {
+            if !label.is_empty() {
+                paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, None, ButtonStyle::Quiet, s);
             }
-            let enabled = action.is_some();
-            let button = self.controls.place_in(Some(index), action.unwrap_or(CardChoice::Noop), r, viewport, true);
-            button.control.enabled = enabled;
-            button.label = label.into();
-            button.style = ButtonStyle::Quiet;
-            button.visit_perframe(&mut Frame { layer, bounds: r, clip: viewport }, cx);
-            let control = &mut button.control;
-            control.info = description.map(|description| {
-                Info::Attachment(format!("{info_key}:action:{index}"), description.into(), attachment.file_name.clone())
-            });
+            if let Some(info) = &hit.info {
+                let r = intersect(hit.rect, viewport);
+                if r.width > 0. && r.height > 0. {
+                    hints.push((r, info.clone()));
+                }
+            }
         }
+    }
 
-        self.controls.finish(cx);
+    pub(super) fn route_attachment_card(
+        &mut self,
+        session: &str,
+        entry: &str,
+        file: &ChatAttachment,
+        surface: &'static str,
+        rect: Rect,
+        viewport: Rect,
+        event: &Event<'_>,
+    ) -> bool {
+        let layout = layout_card(self, session, entry, file, surface, rect, viewport);
+        let hits: Vec<_> = layout.actions.into_iter().map(|(h, _)| h).collect();
+        if let Event::Context(point) = *event
+            && let Some(hit) = hits.iter().rev().find(|h| h.contains(point))
+        {
+            if let Some(info) = &hit.info {
+                self.tooltips.pin(info.clone(), hit.rect);
+                self.ui.dirty = true;
+            }
+            return true;
+        }
+        let (handled, clicked, tip) = route_buttons(&hits, event, self.ui.scale, &mut self.ui.interact);
+        if let Some((info, rect)) = tip {
+            if matches!(event, Event::Hover(_)) {
+                self.ui.hint = Some((rect, info));
+            } else {
+                self.tooltips.pin(info, rect);
+                self.ui.dirty = true;
+            }
+        }
+        if let Some(choice) = clicked {
+            let result = match choice {
+                CardChoice::Acquire | CardChoice::Save => self.download_attachment(
+                    session,
+                    entry,
+                    &file.file_name,
+                    file.kind == AttachmentKind::Image,
+                    choice == CardChoice::Save,
+                ),
+                CardChoice::UseSaved(action) => {
+                    if let Some(saved) = self.controller.saved_download(session, entry) {
+                        let target = self.export_target(session, entry);
+                        #[cfg(not(target_os = "android"))]
+                        if matches!(action, SavedAction::Extract)
+                            && !self.services.transfers.extracting_downloads.insert(target.clone())
+                        {
+                            return handled;
+                        }
+                        self.services.platform.push(PlatformAction::UseDownload(saved, action, target));
+                    }
+                    Ok(())
+                }
+                CardChoice::Cancel => {
+                    let key = Controller::download_key(session, entry);
+                    self.services.transfers.pending_exports.remove(&key);
+                    self.services.transfers.export_targets.remove(&key);
+                    self.controller.cancel_download(&key)
+                }
+                CardChoice::Noop => Ok(()),
+            };
+            self.report(result);
+        }
+        handled
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BrowserChoice {
-    Close,
-    History,
-}
 pub(in crate::app) struct AttachmentBrowser {
     pub show: bool,
-    pub side: bool,
-    pub scroll: super::scroll::ScrollState,
-    pub cards: HashMap<String, AttachmentCard>,
-    form: super::controls::Controls<BrowserChoice>,
-    bounds: Rect,
-    binding: Option<(String, Option<String>, String)>,
-    history_attempt: Option<(String, String, u64, u64)>,
+    pub scroll: Scroll,
+    pub history_attempt: Option<(String, String, u64, u64)>,
     pub interests: BTreeSet<String>,
+    pub hints: Vec<(Rect, Info)>,
 }
 impl AttachmentBrowser {
     pub fn new() -> Self {
-        let id = Id::new();
         Self {
             show: false,
-            side: false,
-            scroll: super::scroll::ScrollState::new(id, false),
-            cards: HashMap::new(),
-            form: super::controls::Controls::declared(
-                id,
-                &[(BrowserChoice::Close, "Back"), (BrowserChoice::History, "Load older files")],
-            ),
-            bounds: Rect::new(0., 0., 0., 0.),
-            binding: None,
+            scroll: Scroll::new(false),
             history_attempt: None,
             interests: BTreeSet::new(),
+            hints: vec![],
         }
     }
     pub fn reset(&mut self) {
         self.scroll.stop();
         self.scroll.value = 0.;
         self.scroll.max = 0.;
-        self.cards.clear();
-        self.binding = None;
         self.history_attempt = None;
-        self.hide();
-    }
-    pub fn hide(&mut self) {
-        self.bounds = Rect::new(0., 0., 0., 0.);
-        self.scroll.rect = self.bounds;
-        for card in self.cards.values_mut() {
-            card.hide();
-        }
-        self.form.begin();
         self.interests.clear();
-    }
-    fn bound(&self, model: &Controller) -> bool {
-        self.binding.as_ref().is_some_and(|(identity, lineage, session)| {
-            identity == &model.identity
-                && lineage == &model.account.source_lineage
-                && Some(session) == model.account.selected.as_ref()
-        })
-    }
-    fn history(&mut self, cx: &mut Context<'_>) {
-        let Some((_, _, session)) = &self.binding else {
-            return;
-        };
-        let Some(feed) = cx.model.chats.get(session).map(|c| &c.feed) else {
-            return;
-        };
-        if feed.synchronized
-            && !feed.loading
-            && let (Some(before), Some(epoch)) = (feed.before.clone(), cx.model.epoch)
-        {
-            let attempt = (session.clone(), feed.generation.clone(), before, epoch);
-            if self.history_attempt.as_ref() != Some(&attempt) {
-                self.history_attempt = Some(attempt);
-                let result = cx.model.history();
-                cx.report(result);
-            }
-        }
+        self.hints.clear();
     }
 }
-impl Widget for AttachmentBrowser {
-    fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
-        if self.show && self.bound(cx.model) {
-            self.scroll.update(dt, cx);
-        }
-    }
-    fn owns(&self, target: Target, model: &Controller, ui: &UiState) -> bool {
-        self.show
-            && self.bound(model)
-            && (self.scroll.target == target
-                || self.form.owns(target)
-                || self.cards.values().any(|c| c.owns(target, model, ui)))
-    }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if !self.show || !self.bound(cx.model) {
-            return false;
-        }
-        if matches!(event, Event::Back) {
-            cx.ui.requests.push_back(Request::Attachments(false));
-            return true;
-        }
-        if self.scroll.bar_event(event, cx) {
-            return true;
-        }
-        let (handled, choice) = self.form.event_fields(event, std::iter::empty(), cx);
-        if let Some(choice) = choice {
-            match choice {
-                BrowserChoice::Close => cx.ui.requests.push_back(Request::Attachments(false)),
-                BrowserChoice::History => {
-                    self.history_attempt = None;
-                    self.history(cx);
-                }
-            }
-            return true;
-        }
-        if handled {
-            return true;
-        }
-        let child = self.cards.values_mut().any(|card| card.dispatch(event, cx));
-        let handled = self.scroll.event(event, child, cx);
-        // Header/backdrop space belongs to this pane, never the transcript behind it.
-        handled
-            || match *event {
-                Event::Down { point, .. } | Event::Up { point, .. } | Event::Context(point) => {
-                    contains(self.bounds, point)
-                }
-                _ => false,
-            }
+struct BrowserLayout {
+    side: bool,
+    viewport: Rect,
+    close_hit: ButtonHit<BrowserChoice>,
+    history_hit: Option<ButtonHit<BrowserChoice>>,
+    older: bool,
+    synchronized: bool,
+    files: Vec<(String, String, ChatAttachment, Rect)>, // event_id, entry_id, file, rect
+    history_y: f32,
+}
+
+fn layout_browser(app: &mut App, bounds: Rect, session: &str) -> BrowserLayout {
+    let s = app.ui.scale;
+    let side = bounds.width < app.ui.bounds().width;
+    let chat = &app.controller.chats[session];
+    let files_raw: Vec<(String, String, ChatAttachment)> = chat
+        .feed
+        .events
+        .values()
+        .rev()
+        .filter_map(|e| e.attachment.clone().map(|f| (e.id.clone(), e.entry_id.clone(), f)))
+        .collect();
+    let older = chat.feed.before.is_some();
+    let loading = chat.feed.loading;
+    let synchronized = chat.feed.synchronized;
+
+    let close_r = Rect::new(
+        if side { bounds.x + bounds.width - 48. * s } else { bounds.x + 8. * s },
+        bounds.y + 8. * s,
+        if side { 40. * s } else { 64. * s },
+        40. * s,
+    );
+    let close_hit = ButtonHit::pill(BrowserChoice::Close, key_pair(&"att", &BrowserChoice::Close), close_r, bounds, true);
+    let viewport = Rect::new(bounds.x + s, bounds.y + 57. * s, bounds.width - s, (bounds.height - 57. * s).max(0.));
+    let heights: Vec<f32> = files_raw.iter().map(|(_, _, f)| card_height(f) * s).collect();
+    let content: f32 = 12. * s + heights.iter().map(|h| h + 12. * s).sum::<f32>();
+    app.attachments.scroll.clamp_max((content + if older { 52. * s } else { 0. } - viewport.height).max(0.));
+
+    let mut y = viewport.y + 12. * s - app.attachments.scroll.value;
+    let mut files = vec![];
+    for ((id, entry, file), h) in files_raw.into_iter().zip(heights) {
+        let rect = Rect::new(bounds.x + 12. * s, y, bounds.width - 28. * s, h);
+        files.push((id, entry, file, rect));
+        y += h + 12. * s;
     }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        self.hide();
-        if !self.show {
-            return;
+    let history_hit = (older && !loading && synchronized && app.controller.epoch.is_some()).then(|| {
+        let r = Rect::new(bounds.x + 16. * s, y, bounds.width - 44. * s, 36. * s);
+        ButtonHit::pill(BrowserChoice::History, key_pair(&"att", &BrowserChoice::History), r, viewport, true)
+    });
+    BrowserLayout { side, viewport, close_hit, history_hit, older, synchronized, files, history_y: y }
+}
+
+impl App {
+    fn browser_history(&mut self, session: &str) {
+        let Some(feed) = self.controller.chats.get(session).map(|c| &c.feed) else { return; };
+        if feed.synchronized
+            && !feed.loading
+            && let (Some(before), Some(epoch)) = (feed.before.clone(), self.controller.epoch)
+        {
+            let attempt = (session.to_owned(), feed.generation.clone(), before, epoch);
+            if self.attachments.history_attempt.as_ref() != Some(&attempt) {
+                self.attachments.history_attempt = Some(attempt);
+                let result = self.controller.history();
+                self.report(result);
+            }
         }
-        let Some(session) = cx.model.account.selected.clone() else {
+    }
+    pub(super) fn update_attachments(&mut self, dt: f32) {
+        if self.attachments.show {
+            self.ui.dirty |= self.attachments.scroll.update(dt, self.ui.scale);
+        }
+    }
+    pub(super) fn paint_attachments(&mut self, layer: &mut Layer, bounds: Rect) {
+        self.attachments.interests.clear();
+        self.attachments.hints.clear();
+        let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
             return;
         };
-        let binding = (cx.model.identity.clone(), cx.model.account.source_lineage.clone(), session.clone());
-        if self.binding.as_ref() != Some(&binding) {
-            self.reset();
-            self.binding = Some(binding);
+        let layout = layout_browser(self, bounds, &session);
+        let s = self.ui.scale;
+        layer.rect(bounds, color(0x0e141b));
+        if layout.side {
+            layer.rect(Rect::new(bounds.x, bounds.y, s, bounds.height), color(0x2a3541));
         }
-        let Some(chat) = cx.model.chats.get(&session) else {
-            return;
-        };
-        let files = chat
-            .feed
-            .events
-            .values()
-            .rev()
-            .filter_map(|e| e.attachment.clone().map(|f| (e.id.clone(), e.entry_id.clone(), f)))
-            .collect::<Vec<_>>();
-        let older = chat.feed.before.is_some();
-        let loading = chat.feed.loading;
-        let synchronized = chat.feed.synchronized;
-        let b = frame.bounds;
-        let s = cx.ui.scale;
-        self.bounds = b;
-        frame.layer.rect(b, color(0x0e141b));
-        if self.side {
-            frame.layer.rect(Rect::new(b.x, b.y, s, b.height), color(0x2a3541));
-        }
-        frame.layer.rect(Rect::new(b.x, b.y + 56. * s, b.width, s), color(0x2a3541));
-        let tx = b.x + if self.side { 14. * s } else { 80. * s };
-        let tw = b.width - if self.side { 70. * s } else { 94. * s };
-        cx.services.renderer.label(
-            frame.layer,
-            "Attachments",
-            Rect::new(tx, b.y + 8. * s, tw, 22. * s),
-            16. * s,
-            color(0xe5eaf0),
-            true,
-        );
-        cx.services.renderer.label(
-            frame.layer,
-            &format!("{} loaded · newest first", files.len()),
-            Rect::new(tx, b.y + 30. * s, tw, 18. * s),
-            12. * s,
-            color(0x82909f),
-            false,
-        );
-        self.form.items[0].1.label = if self.side { "×" } else { "Back" }.into();
-        self.form.paint(
-            BrowserChoice::Close,
-            Rect::new(
-                if self.side { b.x + b.width - 48. * s } else { b.x + 8. * s },
-                b.y + 8. * s,
-                if self.side { 40. * s } else { 64. * s },
-                40. * s,
-            ),
-            ButtonStyle::Tonal,
-            frame,
-            cx,
-        );
-        let viewport = Rect::new(b.x + s, b.y + 57. * s, b.width - s, (b.height - 57. * s).max(0.));
-        self.scroll.rect = viewport;
-        let heights = files.iter().map(|(_, _, f)| card_height(f) * s).collect::<Vec<_>>();
-        let content = 12. * s + heights.iter().map(|h| h + 12. * s).sum::<f32>();
-        self.scroll.max = (content + if older { 52. * s } else { 0. } - viewport.height).max(0.);
-        self.scroll.set(self.scroll.value);
-        let mut y = viewport.y + 12. * s - self.scroll.value;
-        for ((id, entry, file), height) in files.iter().zip(heights) {
-            let rect = Rect::new(b.x + 12. * s, y, b.width - 28. * s, height);
-            if y + height >= viewport.y - viewport.height && y <= viewport.y + 2. * viewport.height {
-                self.interests.insert(id.clone());
+        layer.rect(Rect::new(bounds.x, bounds.y + 56. * s, bounds.width, s), color(0x2a3541));
+        let tx = bounds.x + if layout.side { 14. * s } else { 80. * s };
+        let tw = bounds.width - if layout.side { 70. * s } else { 94. * s };
+        self.services.renderer.label(layer, "Attachments", Rect::new(tx, bounds.y + 8. * s, tw, 22. * s), 16. * s, color(0xe5eaf0), true);
+        self.services.renderer.label(layer, &format!("{} loaded · newest first", layout.files.len()), Rect::new(tx, bounds.y + 30. * s, tw, 18. * s), 12. * s, color(0x82909f), false);
+        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.close_hit, if layout.side { "×" } else { "Back" }, None, ButtonStyle::Tonal, s);
+
+        let mut card_hints = vec![];
+        for (id, entry, file, rect) in &layout.files {
+            if rect.y + rect.height >= layout.viewport.y - layout.viewport.height && rect.y <= layout.viewport.y + 2. * layout.viewport.height {
+                self.attachments.interests.insert(id.clone());
             }
-            if y + height >= viewport.y && y <= viewport.y + viewport.height {
-                frame.layer.clipped_corners(rect, [12. * s; 4], color(0x18212b), viewport);
-                let card = self
-                    .cards
-                    .entry(entry.clone())
-                    .or_insert_with(|| AttachmentCard::new(&session, entry, file, "attachments", cx));
-                card.bind_file(file, cx);
-                card.visit_perframe(
-                    &mut Frame {
-                        layer: frame.layer,
-                        bounds: rect,
-                        clip: crate::render::intersect(frame.clip, viewport),
-                    },
-                    cx,
-                );
+            if rect.y + rect.height >= layout.viewport.y && rect.y <= layout.viewport.y + layout.viewport.height {
+                layer.clipped_corners(*rect, [12. * s; 4], color(0x18212b), layout.viewport);
+                self.paint_attachment_card(layer, &session, entry, file, "attachments", *rect, layout.viewport, &mut card_hints);
             }
-            y += height + 12. * s;
         }
-        if files.is_empty() {
-            let text = if cx.model.epoch.is_none() {
+        self.attachments.hints = card_hints;
+
+        if layout.files.is_empty() {
+            let text = if self.controller.epoch.is_none() {
                 "No cached attachments.\nConnect to load sent files."
-            } else if older || !synchronized {
+            } else if layout.older || !layout.synchronized {
                 "Loading attachments…"
             } else {
                 "No attachments yet.\nFiles sent in this chat appear here."
             };
-            cx.services.renderer.label(
-                frame.layer,
-                text,
-                Rect::new(b.x + 24. * s, viewport.y + 80. * s, b.width - 48. * s, 100. * s),
-                14. * s,
-                color(0xb7c2ce),
-                false,
-            );
+            self.services.renderer.label(layer, text, Rect::new(bounds.x + 24. * s, layout.viewport.y + 80. * s, bounds.width - 48. * s, 100. * s), 14. * s, color(0xb7c2ce), false);
         }
-        if older {
-            let r = Rect::new(b.x + 16. * s, y, b.width - 44. * s, 36. * s);
-            if loading || !synchronized || cx.model.epoch.is_none() {
-                cx.services.renderer.clipped_label(
-                    frame.layer,
-                    if cx.model.epoch.is_none() { "Connect to load older files" } else { "Loading older files…" },
+        if layout.older {
+            if let Some(hit) = &layout.history_hit {
+                paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, "Load older files", None, ButtonStyle::Tonal, s);
+            } else {
+                let r = Rect::new(bounds.x + 16. * s, layout.history_y, bounds.width - 44. * s, 36. * s);
+                self.services.renderer.clipped_label(
+                    layer,
+                    if self.controller.epoch.is_none() { "Connect to load older files" } else { "Loading older files…" },
                     r,
                     12. * s,
                     color(0x82909f),
                     false,
-                    viewport,
-                );
-            } else {
-                self.form.paint(
-                    BrowserChoice::History,
-                    r,
-                    ButtonStyle::Tonal,
-                    &mut Frame { layer: frame.layer, bounds: b, clip: viewport },
-                    cx,
+                    layout.viewport,
                 );
             }
-            if self.scroll.max - self.scroll.value <= 2. * viewport.height {
-                self.history(cx);
+            if self.attachments.scroll.max - self.attachments.scroll.value <= 2. * layout.viewport.height {
+                self.browser_history(&session);
             }
         }
-        self.scroll.paint(frame.layer, cx);
-        self.cards.retain(|_, card| {
-            let mounted = card.controls.items.iter().any(|(_, button, _)| button.control.rect.is_some());
-            if !mounted {
-                cx.ui.detach(card.controls.id);
+        self.attachments.scroll.paint(layer, layout.viewport, s, &self.ui.interact, key_pair(&"att-scroll", &0u8));
+    }
+    pub(super) fn route_attachments(&mut self, bounds: Rect, event: &Event<'_>) -> bool {
+        let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
+            return false;
+        };
+        if matches!(event, Event::Back) {
+            let result = self.set_attachments(false);
+            self.report(result);
+            return true;
+        }
+        let layout = layout_browser(self, bounds, &session);
+        let s = self.ui.scale;
+        let scroll_key = key_pair(&"att-scroll", &0u8);
+        if self.attachments.scroll.bar_event(layout.viewport, s, scroll_key, event, &mut self.ui.interact) {
+            return true;
+        }
+        let mut hits = vec![layout.close_hit];
+        if let Some(h) = layout.history_hit {
+            hits.push(h);
+        }
+        let (btn_handled, clicked, _) = route_buttons(&hits, event, s, &mut self.ui.interact);
+        if let Some(choice) = clicked {
+            match choice {
+                BrowserChoice::Close => {
+                    let result = self.set_attachments(false);
+                    self.report(result);
+                }
+                BrowserChoice::History => {
+                    self.attachments.history_attempt = None;
+                    self.browser_history(&session);
+                }
             }
-            mounted
-        });
+            return true;
+        }
+        if btn_handled {
+            return true;
+        }
+        let mut child = false;
+        for (_, entry, file, rect) in &layout.files {
+            if rect.y + rect.height >= layout.viewport.y && rect.y <= layout.viewport.y + layout.viewport.height
+                && self.route_attachment_card(&session, entry, file, "attachments", *rect, layout.viewport, event)
+            {
+                child = true;
+                break;
+            }
+        }
+        let handled = self.attachments.scroll.event(layout.viewport, s, scroll_key, event, child, &mut self.ui.interact);
+        handled
+            || match *event {
+                Event::Down { point, .. } | Event::Up { point, .. } | Event::Context(point) => contains(bounds, point),
+                _ => false,
+            }
     }
 }

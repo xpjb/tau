@@ -216,8 +216,48 @@ impl Scroll {
         self.max = max.max(0.);
         self.value = self.value.clamp(0., self.max);
     }
+    pub fn shift_wheel(&mut self, delta: f32) {
+        if let Some((target, _)) = &mut self.motion.wheel {
+            *target = (*target + delta).clamp(0., self.max);
+        }
+    }
     pub fn moving(&self) -> bool {
         self.motion.active() || self.candidate.is_some_and(|c| c.dragged) || self.drag.is_some()
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn axes_event(
+        vertical: &mut Self,
+        horizontal: &mut Self,
+        rect: Rect,
+        scale: f32,
+        v_key: u64,
+        h_key: u64,
+        event: &super::Event<'_>,
+        child: bool,
+        interact: &mut UiInteract,
+    ) -> bool {
+        let sideways = match *event {
+            super::Event::Wheel { horizontal, .. } => horizontal,
+            super::Event::Move { point, .. } => interact.pressed.is_some_and(|p| {
+                if p.claimed {
+                    p.key == h_key
+                } else {
+                    (point.x - p.start.x).abs() > 1.5 * (point.y - p.start.y).abs()
+                }
+            }),
+            _ => false,
+        };
+        if sideways {
+            let handled = horizontal.event(rect, scale, h_key, event, child, interact);
+            vertical.event(rect, scale, v_key, event, handled, interact)
+        } else {
+            let handled = vertical.event(rect, scale, v_key, event, child, interact);
+            if matches!(event, super::Event::Move { .. } | super::Event::Wheel { .. }) {
+                handled
+            } else {
+                horizontal.event(rect, scale, h_key, event, handled, interact)
+            }
+        }
     }
     fn coord(&self, p: Vec2) -> f32 {
         if self.horizontal { p.x } else { p.y }
@@ -561,6 +601,24 @@ pub(in crate::app) fn route_buttons<A: Clone>(
         }
         _ => (false, None, None),
     }
+}
+
+pub(in crate::app) fn held_hit<A: Clone>(items: &[ButtonHit<A>], interact: &UiInteract) -> Option<(A, Vec2)> {
+    let press = interact.pressed.filter(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() >= 450)?;
+    items.iter().rev().find(|b| b.key == press.key && b.contains(press.point)).map(|b| (b.action.clone(), press.point))
+}
+
+pub(in crate::app) fn context_hit<A: Clone>(
+    items: &[ButtonHit<A>],
+    event: &super::Event<'_>,
+    interact: &UiInteract,
+) -> Option<(A, Vec2)> {
+    let point = match *event {
+        super::Event::Context(point) => point,
+        super::Event::Up { .. } => return held_hit(items, interact),
+        _ => return None,
+    };
+    items.iter().rev().find(|b| b.contains(point)).map(|b| (b.action.clone(), point))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,12 +1,14 @@
-use super::{Context, Controller, Event, Frame, Id, Request, Target, UiState, Widget};
-use super::{composer::QuickModels, message_row::{MessageRow, ItemId, is_detail}, scroll::ScrollState};
+use super::composer::quick_models_height;
+use super::kit::{Cursor, PointerPress, Scroll, key_pair};
+use super::message_row::{ItemId, MessageRow, is_detail};
+use super::{Event, Menu, ModalSpec, Operation};
 use crate::{
-    app::{Autoscroll, PlatformAction, attachments},
+    app::{App, Autoscroll, Info, PlatformAction, attachments},
     feed::MessageId,
+    render::{Layer, color, contains},
     store::Position,
-    render::{color, contains},
 };
-use sanscale::{Rect, Vec2};
+use sanscale::Rect;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     time::Instant,
@@ -24,140 +26,56 @@ pub(in crate::app) struct Placed {
     text_keys: Vec<String>,
     overflow: f32,
 }
-// Live policy belongs to this source-bound transcript. LocalChat.position is a
-// restart/checkpoint preference, not a second controller read back on every paint.
 enum Reading {
     Position(Position),
     Disclosure(Position),
     Download(String),
 }
 pub(in crate::app) struct Transcript {
-    pub rows: Vec<MessageRow>,
+    pub(super) rows: Vec<MessageRow>,
     measured: Option<(u64, u32, u32)>,
     cached: cache::Cache,
     reconcile: bool,
     generation: String,
-    pub scroll: ScrollState,
-    pub horizontal: ScrollState,
-    pub models: QuickModels,
+    pub scroll: Scroll,
+    pub horizontal: Scroll,
     pub placed: Vec<Placed>,
     reading: Reading,
     pub history_attempt: Option<(String, String, u64, u64)>,
     pub autoscroll: Option<Autoscroll>,
     pub interests: BTreeSet<String>,
     pub window: BTreeSet<String>,
-    selection: Target,
-    pub(super) selecting: bool,
+    pub hints: Vec<(Rect, Info)>,
+    pub selecting: bool,
     binding: Option<(String, Option<String>, Option<String>)>,
 }
 impl Transcript {
     pub fn new() -> Self {
-        let id = Id::new();
         Self {
-            rows: vec![], measured: None,
-            cached: cache::Cache::default(), reconcile: true, generation: String::new(),
-            scroll: ScrollState::new(id, false),
-            horizontal: ScrollState::new(id, true),
-            models: QuickModels::new(),
+            rows: vec![],
+            measured: None,
+            cached: cache::Cache::default(),
+            reconcile: true,
+            generation: String::new(),
+            scroll: Scroll::new(false),
+            horizontal: Scroll::new(true),
             placed: vec![],
             reading: Reading::Position(Position { follow: true, ..Position::default() }),
             history_attempt: None,
             autoscroll: None,
             interests: BTreeSet::new(),
             window: BTreeSet::new(),
-            selection: Target { scope: id, widget: Id::new() },
+            hints: vec![],
             selecting: false,
             binding: None,
         }
     }
     pub fn hide(&mut self) {
-        self.scroll.rect = Rect::new(0., 0., 0., 0.);
-        self.horizontal.rect = self.scroll.rect;
         self.interests.clear();
         self.window.clear();
-        self.models.controls.begin();
+        self.hints.clear();
         for row in &mut self.rows {
-            row.hide();
-        }
-    }
-    pub fn bind(&mut self, cx: &mut Context<'_>) {
-        let next =
-            (cx.model.identity.clone(), cx.model.account.source_lineage.clone(), cx.model.account.selected.clone());
-        if self.binding.as_ref() != Some(&next) {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("transcript", "bind");
-            let result = {
-                #[cfg(not(target_os = "android"))]
-                let _scope = living_telemetry::scope!("transcript_bind", "save_previous");
-                self.save(cx)
-            };
-            cx.report(result);
-            {
-                #[cfg(not(target_os = "android"))]
-                let _scope = living_telemetry::scope!("transcript_bind", "detach_previous");
-                cx.ui.detach(self.selection.scope);
-                for row in &mut self.rows {
-                    row.detach(cx);
-                }
-                cx.services.renderer.selection = None;
-                cx.services.renderer.clear_scenes();
-            }
-            let (_same_source, cached, restored) = {
-                #[cfg(not(target_os = "android"))]
-                let _scope = living_telemetry::scope!("transcript_bind", "layout_cache");
-                let same_source = self.binding.as_ref().is_some_and(|(identity, lineage, _)|
-                    identity == &next.0 && lineage == &next.1);
-                let mut cached = std::mem::take(&mut self.cached);
-                if same_source {
-                    if let (Some((_, _, Some(session))), Some(measured)) = (&self.binding, self.measured) {
-                        cached.put(session.clone(), cache::Layout { measured, placed: std::mem::take(&mut self.placed) });
-                    }
-                } else {
-                    cached = cache::Cache::default();
-                    cx.services.renderer.retain_messages(&HashSet::new());
-                }
-                let restored = next.2.as_deref().and_then(|session| cached.take(session));
-                (same_source, cached, restored)
-            };
-            #[cfg(not(target_os = "android"))]
-            let layout_cache_hit = restored.is_some();
-            #[cfg(not(target_os = "android"))]
-            let restored_layout_rows = restored.as_ref().map_or(0, |layout| layout.placed.len());
-            {
-                #[cfg(not(target_os = "android"))]
-                let _scope = living_telemetry::scope!("transcript_bind", "reset_transcript");
-                *self = Self::new();
-                self.cached = cached;
-                if let Some(layout) = restored {
-                    self.measured = Some(layout.measured);
-                    self.placed = layout.placed;
-                }
-                self.cached.trim(self.placed.len());
-                if let Some(chat) = cx.model.selected() {
-                    self.reading = Reading::Position(chat.local.position.clone());
-                }
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                let chat = next.2.as_ref().and_then(|session| cx.model.chats.get(session));
-                living_telemetry::event("transcript", "chat_bound", vec![
-                    living_telemetry::Field::new("chat_key", next.2.as_deref().map_or(0, crate::telemetry::chat_key)),
-                    living_telemetry::Field::new("has_chat", chat.is_some()),
-                    living_telemetry::Field::new("same_source", _same_source),
-                    living_telemetry::Field::new("layout_cache_hit", layout_cache_hit),
-                    living_telemetry::Field::new("restored_layout_rows", restored_layout_rows),
-                    living_telemetry::Field::new("feed_messages", chat.map_or(0, |chat| chat.feed.order.len())),
-                    living_telemetry::Field::new("feed_events", chat.map_or(0, |chat| chat.feed.events.len())),
-                    living_telemetry::Field::new("feed_bodies", chat.map_or(0, |chat| chat.feed.bodies.len())),
-                    living_telemetry::Field::new("feed_incomplete", chat.map_or(0, |chat| chat.feed.incomplete.len())),
-                    living_telemetry::Field::new("queue_items", chat.map_or(0, |chat| chat.feed.queue.requests.len())),
-                    living_telemetry::Field::new("local_pending", chat.map_or(0, |chat| chat.local.pending.len())),
-                ]);
-            }
-            // Always reconcile identities/stamps on a return, even if a dropped
-            // and reloaded Feed happens to reuse the same numeric revision.
-            self.binding = Some(next);
-            cx.ui.dirty = true;
+            row.rect = Rect::new(0., 0., 0., 0.);
         }
     }
     pub fn cancel(&mut self) {
@@ -165,14 +83,6 @@ impl Transcript {
         self.horizontal.stop();
         self.selecting = false;
         self.autoscroll = None;
-        for row in &mut self.rows {
-            row.cancel();
-        }
-    }
-    pub fn cancel_autoscroll(&mut self, cx: &mut Context<'_>) -> bool {
-        let active = self.autoscroll.take().is_some();
-        if active { self.remember_scroll(cx); cx.ui.dirty = true; }
-        active
     }
     fn anchor<'a>(&self, key: &str, rows: impl IntoIterator<Item = &'a MessageRow>) -> Option<f32> {
         self.placed.iter().find(|p| p.key == key).map(|p| p.top).or_else(|| {
@@ -187,459 +97,534 @@ impl Transcript {
         let anchor = self.placed.iter().find(|p| p.top + p.height >= self.scroll.value)?;
         Some(Position { key: Some(anchor.key.clone()), offset: (self.scroll.value - anchor.top) / scale, follow })
     }
-    /// A pending jump or unloaded anchor never checkpoints an interim page.
-    /// Keep a row anchor's intended offset through temporary layout clamps.
-    /// Only nested disclosure anchors need a row-identity checkpoint.
-    fn checkpoint(&self, cx: &mut Context<'_>) -> Option<String> {
-        let (identity, lineage, Some(session)) = self.binding.as_ref()? else { return None; };
-        if identity != &cx.model.identity || lineage != &cx.model.account.source_lineage { return None; }
-        let position = match &self.reading {
-            Reading::Position(p) if p.follow || p.key.as_ref().is_some_and(|key| self.placed.iter().any(|row| &row.key == key)) => Some(p.clone()),
+    pub fn locating_download(&self) -> bool {
+        matches!(self.reading, Reading::Download(_))
+    }
+    fn selection_key() -> u64 {
+        key_pair(&"tr-select", &0u8)
+    }
+    fn vscroll_key() -> u64 {
+        key_pair(&"tr-scroll-v", &0u8)
+    }
+    fn hscroll_key() -> u64 {
+        key_pair(&"tr-scroll-h", &0u8)
+    }
+}
+
+impl App {
+    pub(super) fn checkpoint_transcript(&mut self) -> Option<String> {
+        let (identity, lineage, Some(session)) = self.transcript.binding.as_ref()? else { return None; };
+        if identity != &self.controller.identity || lineage != &self.controller.account.source_lineage { return None; }
+        let position = match &self.transcript.reading {
+            Reading::Position(p) if p.follow || p.key.as_ref().is_some_and(|key| self.transcript.placed.iter().any(|row| &row.key == key)) => Some(p.clone()),
             Reading::Position(p) | Reading::Disclosure(p)
-                if p.key.as_ref().is_none_or(|key| self.anchor(key, &self.rows).is_some()) => self.position(false),
+                if p.key.as_ref().is_none_or(|key| self.transcript.anchor(key, &self.transcript.rows).is_some()) => self.transcript.position(false),
             _ => None,
         };
-        let chat = cx.model.chats.get_mut(session)?;
+        let chat = self.controller.chats.get_mut(session)?;
         if let Some(position) = position { chat.local.position = position; }
         Some(session.clone())
     }
-    pub fn save(&self, cx: &mut Context<'_>) -> anyhow::Result<()> {
-        if let Some(session) = self.checkpoint(cx) { cx.model.save_chat(&session)?; }
+    pub(in crate::app) fn save_transcript(&mut self) -> anyhow::Result<()> {
+        if let Some(session) = self.checkpoint_transcript() {
+            self.controller.save_chat(&session)?;
+        }
         Ok(())
     }
-    /// Called for actual scrolling, not as a paint-time save/restore round trip.
-    pub fn remember_scroll(&mut self, cx: &mut Context<'_>) {
-        let follow = !self.scroll.moving() && self.autoscroll.is_none()
-            && !cx.model.selected().is_some_and(|chat|chat.feed.after)
-            && self.scroll.max - self.scroll.value < cx.ui.scale;
-        self.reading = Reading::Position(self.position(follow).unwrap_or_default());
-        self.checkpoint(cx);
-    }
-    pub fn tail(&mut self, cx: &mut Context<'_>) {
-        self.cancel();
-        if cx.model.selected().is_some_and(|chat|chat.feed.after) {
-            let result=cx.model.latest();
-            cx.report(result);
+    pub(in crate::app) fn bind_transcript(&mut self) {
+        let next = (self.controller.identity.clone(), self.controller.account.source_lineage.clone(), self.controller.account.selected.clone());
+        if self.transcript.binding.as_ref() != Some(&next) {
+            #[cfg(not(target_os = "android"))]
+            let _scope = living_telemetry::scope!("transcript", "bind");
+            let result = self.save_transcript();
+            self.report(result);
+            self.services.renderer.selection = None;
+            self.services.renderer.clear_scenes();
+            let same_source = self.transcript.binding.as_ref().is_some_and(|(id, lin, _)| id == &next.0 && lin == &next.1);
+            let mut cached = std::mem::take(&mut self.transcript.cached);
+            if same_source {
+                if let (Some((_, _, Some(session))), Some(measured)) = (&self.transcript.binding, self.transcript.measured) {
+                    cached.put(session.clone(), cache::Layout { measured, placed: std::mem::take(&mut self.transcript.placed) });
+                }
+            } else {
+                cached = cache::Cache::default();
+                self.services.renderer.retain_messages(&HashSet::new());
+            }
+            let restored = next.2.as_deref().and_then(|session| cached.take(session));
+            self.transcript = Transcript::new();
+            self.transcript.cached = cached;
+            if let Some(layout) = restored {
+                self.transcript.measured = Some(layout.measured);
+                self.transcript.placed = layout.placed;
+            }
+            self.transcript.cached.trim(self.transcript.placed.len());
+            if let Some(chat) = self.controller.selected() {
+                self.transcript.reading = Reading::Position(chat.local.position.clone());
+            }
+            self.transcript.binding = Some(next);
+            self.ui.dirty = true;
         }
-        self.reading = Reading::Position(Position { follow: true, ..Position::default() });
-        self.scroll.value = self.scroll.max;
-        self.checkpoint(cx);
-        cx.ui.dirty = true;
     }
-    pub fn jump_to_download(&mut self, entry: String, cx: &mut Context<'_>) {
-        self.cancel();
-        self.reading = Reading::Download(entry);
-        self.horizontal.value = 0.;
-        self.history_attempt = None;
-        cx.ui.dirty = true;
+    pub(super) fn remember_scroll(&mut self) {
+        let follow = !self.transcript.scroll.moving()
+            && self.transcript.autoscroll.is_none()
+            && !self.controller.selected().is_some_and(|chat| chat.feed.after)
+            && self.transcript.scroll.max - self.transcript.scroll.value < self.ui.scale;
+        self.transcript.reading = Reading::Position(self.transcript.position(follow).unwrap_or_default());
+        self.checkpoint_transcript();
     }
-    pub fn cancel_download_jump(&mut self, cx: &mut Context<'_>) {
-        if self.locating_download() {
-            self.reading = Reading::Position(cx.model.selected().map(|c| c.local.position.clone()).unwrap_or_default());
+    pub(super) fn tail_transcript(&mut self) {
+        self.transcript.cancel();
+        if self.controller.selected().is_some_and(|chat| chat.feed.after) {
+            let result = self.controller.latest();
+            self.report(result);
+        }
+        self.transcript.reading = Reading::Position(Position { follow: true, ..Position::default() });
+        self.transcript.scroll.value = self.transcript.scroll.max;
+        self.checkpoint_transcript();
+        self.ui.dirty = true;
+    }
+    pub(super) fn jump_to_download(&mut self, entry: String) {
+        self.transcript.cancel();
+        self.transcript.reading = Reading::Download(entry);
+        self.transcript.horizontal.value = 0.;
+        self.transcript.history_attempt = None;
+        self.ui.dirty = true;
+    }
+    pub(super) fn cancel_download_jump(&mut self) {
+        if self.transcript.locating_download() {
+            self.transcript.reading = Reading::Position(self.controller.selected().map(|c| c.local.position.clone()).unwrap_or_default());
         }
     }
-    pub fn locating_download(&self) -> bool { matches!(self.reading, Reading::Download(_)) }
-    pub fn toggle(&mut self, key: String, open: bool, cx: &mut Context<'_>) {
-        self.scroll.stop();
-        if let Some(top) = self.anchor(&key, &self.rows) {
-            let scale = f32::from_bits(self.measured.unwrap().2);
-            self.reading = Reading::Disclosure(Position {
-                key: Some(key.clone()), offset: (self.scroll.value - top) / scale, follow: false,
+    pub(super) fn toggle_disclosure(&mut self, key: String, open: bool) {
+        self.transcript.scroll.stop();
+        if let Some(top) = self.transcript.anchor(&key, &self.transcript.rows) {
+            let scale = f32::from_bits(self.transcript.measured.unwrap().2);
+            self.transcript.reading = Reading::Disclosure(Position {
+                key: Some(key.clone()),
+                offset: (self.transcript.scroll.value - top) / scale,
+                follow: false,
             });
         }
-        if let Some(chat) = cx.model.account.selected.as_ref().and_then(|s| cx.model.chats.get_mut(s)) {
+        if let Some(chat) = self.controller.account.selected.as_ref().and_then(|s| self.controller.chats.get_mut(s)) {
             chat.local.expansion.insert(key, open);
-            let result = self.save(cx);
-            cx.report(result);
+            let result = self.save_transcript();
+            self.report(result);
         }
     }
-    pub fn history_near_edge(&mut self, session: &str, near: bool, cx: &mut Context<'_>) {
-        if cx.ui.covered || !near {
-            return;
-        }
-        let feed = &cx.model.chats[session].feed;
-        if !feed.synchronized || feed.loading {
-            return;
-        }
-        if let (Some(before), Some(epoch)) = (feed.before.clone(), cx.model.epoch) {
+    fn transcript_history_near_edge(&mut self, session: &str, near: bool) {
+        if self.modal.as_ref().is_some_and(super::Modal::covers_workspace) || !near { return; }
+        let feed = &self.controller.chats[session].feed;
+        if !feed.synchronized || feed.loading { return; }
+        if let (Some(before), Some(epoch)) = (feed.before.clone(), self.controller.epoch) {
             let attempt = (session.to_owned(), feed.generation.clone(), before, epoch);
-            if self.history_attempt.as_ref() == Some(&attempt) {
-                return;
-            }
-            self.history_attempt = Some(attempt);
-            let result = cx.model.history();
-            cx.report(result);
+            if self.transcript.history_attempt.as_ref() == Some(&attempt) { return; }
+            self.transcript.history_attempt = Some(attempt);
+            let result = self.controller.history();
+            self.report(result);
         }
     }
-    fn place_reading(&mut self, session: &str, quick_models: bool, owners: &HashMap<String, MessageRow>, cx: &mut Context<'_>) {
-        let chat = &cx.model.chats[session];
-        // A removed/renamed control is not unloaded history. Resume the row
-        // checkpoint instead of seeking older pages for a dead disclosure key.
-        if let Reading::Disclosure(p) = &self.reading
-            && p.key.as_ref().is_none_or(|key| self.anchor(key, owners.values()).is_none()) {
-            self.reading = Reading::Position(chat.local.position.clone());
+    fn place_reading(&mut self, session: &str, viewport: Rect, quick_models: bool, owners: &HashMap<String, MessageRow>) {
+        let s = self.ui.scale;
+        let chat = &self.controller.chats[session];
+        if let Reading::Disclosure(p) = &self.transcript.reading
+            && p.key.as_ref().is_none_or(|key| self.transcript.anchor(key, owners.values()).is_none())
+        {
+            self.transcript.reading = Reading::Position(chat.local.position.clone());
         }
-        match &self.reading {
+        match &self.transcript.reading {
             Reading::Download(entry) => {
-                if let Some(p) = self.placed.iter().find(|p| p.item.root(chat).and_then(|id| chat.feed.event(id))
-                    .is_some_and(|e| e.entry_id == *entry && e.attachment.is_some())) {
-                    // Center the controls, not the long message/image above them.
-                    let panel = attachments::control_panel(Rect::new(0., p.top, self.scroll.rect.width, p.height), cx.ui.scale);
-                    self.scroll.set(panel.y + panel.height / 2. - self.scroll.rect.height / 2.);
+                if let Some(p) = self.transcript.placed.iter().find(|p| {
+                    p.item.root(chat).and_then(|id| chat.feed.event(id)).is_some_and(|e| e.entry_id == *entry && e.attachment.is_some())
+                }) {
+                    let panel = attachments::control_panel(Rect::new(0., p.top, viewport.width, p.height), s);
+                    self.transcript.scroll.set(panel.y + panel.height / 2. - viewport.height / 2.);
                     if p.exact {
-                        self.reading = Reading::Position(Position {
-                            key: Some(p.key.clone()), offset: (self.scroll.value - p.top) / cx.ui.scale, follow: false,
+                        self.transcript.reading = Reading::Position(Position {
+                            key: Some(p.key.clone()),
+                            offset: (self.transcript.scroll.value - p.top) / s,
+                            follow: false,
                         });
-                        self.checkpoint(cx);
+                        self.checkpoint_transcript();
                     }
                 } else {
-                    self.scroll.value = 0.;
-                    if cx.model.account.missing_chats.contains(session)
-                        || chat.feed.synchronized && !chat.feed.loading && chat.feed.before.is_none() {
-                        self.reading = Reading::Position(self.position(false).unwrap_or_default());
-                        cx.model.notice = Some("The download widget is no longer available in this chat.".into());
+                    self.transcript.scroll.value = 0.;
+                    if self.controller.account.missing_chats.contains(session)
+                        || chat.feed.synchronized && !chat.feed.loading && chat.feed.before.is_none()
+                    {
+                        self.transcript.reading = Reading::Position(self.transcript.position(false).unwrap_or_default());
+                        self.controller.notice = Some("The download widget is no longer available in this chat.".into());
                     }
                 }
             }
             Reading::Position(p) | Reading::Disclosure(p) => {
-                if p.follow && !quick_models { self.scroll.value = self.scroll.max; }
-                else if let Some(top) = p.key.as_ref().and_then(|key| self.anchor(key, owners.values())) {
-                    self.scroll.set(top + p.offset * cx.ui.scale);
+                if p.follow && !quick_models {
+                    self.transcript.scroll.value = self.transcript.scroll.max;
+                } else if let Some(top) = p.key.as_ref().and_then(|key| self.transcript.anchor(key, owners.values())) {
+                    self.transcript.scroll.set(top + p.offset * s);
                 } else {
-                    self.scroll.set(if p.key.is_some() && chat.feed.before.is_some() { 0. } else { self.scroll.value });
-                    // Keep an unresolved preference across partial/empty windows.
-                    // A complete nonempty layout can retire a deleted anchor.
+                    self.transcript.scroll.set(if p.key.is_some() && chat.feed.before.is_some() { 0. } else { self.transcript.scroll.value });
                     if chat.feed.synchronized && !chat.feed.loading && chat.feed.before.is_none()
-                        && let Some(position) = self.position(p.follow) {
-                        self.reading = Reading::Position(position);
+                        && let Some(position) = self.transcript.position(p.follow)
+                    {
+                        self.transcript.reading = Reading::Position(position);
                     }
                 }
             }
         }
     }
-
-    fn place_window(&mut self, session: &str, start: f32, quick_models: bool, owners: &HashMap<String, MessageRow>, cx: &mut Context<'_>) {
+    fn place_window(&mut self, session: &str, viewport: Rect, start: f32, quick_models: bool, owners: &HashMap<String, MessageRow>) {
+        let s = self.ui.scale;
         let mut y = start;
-        for index in 0..self.placed.len() {
-            let joins = self.placed.get(index + 1).is_some_and(|next| next.sender == self.placed[index].sender);
-            let p = &mut self.placed[index];
+        for index in 0..self.transcript.placed.len() {
+            let joins = self.transcript.placed.get(index + 1).is_some_and(|next| next.sender == self.transcript.placed[index].sender);
+            let p = &mut self.transcript.placed[index];
             p.top = y;
-            y += p.height + if joins { 0. } else { 12. * cx.ui.scale };
+            y += p.height + if joins { 0. } else { 12. * s };
         }
-        let height = self.scroll.rect.height;
-        self.scroll.max = (y - height).max(0.);
-        if y < height { for p in &mut self.placed { p.top += height - y; } }
-        self.place_reading(session, quick_models, owners, cx);
+        self.transcript.scroll.max = (y - viewport.height).max(0.);
+        if y < viewport.height {
+            for p in &mut self.transcript.placed { p.top += viewport.height - y; }
+        }
+        self.place_reading(session, viewport, quick_models, owners);
     }
-    fn measure_row(&mut self, index: usize, width: f32, session: &str, owners: &mut HashMap<String, MessageRow>, cx: &mut Context<'_>) {
-        let p = &mut self.placed[index];
+    fn measure_row(&mut self, index: usize, width: f32, session: &str, owners: &mut HashMap<String, MessageRow>) {
+        let s = self.ui.scale;
+        let p = &mut self.transcript.placed[index];
         let owner = owners.entry(p.key.clone()).or_insert_with(|| MessageRow::new(p.item.clone(), session));
         owner.item = p.item.clone();
-        p.height = owner.measure(width, session, cx);
+        p.height = owner.measure(width, session, &self.controller, &mut self.services.renderer, s);
         p.text_keys = owner.text_keys(session);
-        p.overflow = p.text_keys.iter().filter_map(|k| cx.services.renderer.messages.get(k))
-            .map(|m| m.view.width - (width - 28. * cx.ui.scale - if matches!(p.item, ItemId::Tool(_)) { 16. * cx.ui.scale } else { 0. })).fold(0., f32::max);
+        p.overflow = p
+            .text_keys
+            .iter()
+            .filter_map(|k| self.services.renderer.messages.get(k))
+            .map(|m| m.view.width - (width - 28. * s - if matches!(p.item, ItemId::Tool(_)) { 16. * s } else { 0. }))
+            .fold(0., f32::max);
         p.exact = true;
     }
-}
-impl Widget for Transcript {
-    fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
-        let capture = cx.ui.capture;
-        let old_scroll = self.scroll.value;
-        let was_scrolling = self.scroll.moving();
-        if let Some(auto) = &self.autoscroll {
-            self.scroll.set(self.scroll.value + auto.speed(cx.ui.scale) * dt.min(0.05));
+
+    pub(super) fn update_transcript(&mut self, dt: f32, viewport: Rect) {
+        let s = self.ui.scale;
+        let old_scroll = self.transcript.scroll.value;
+        let was_scrolling = self.transcript.scroll.moving();
+        if let Some(auto) = &self.transcript.autoscroll {
+            self.transcript.scroll.set(self.transcript.scroll.value + auto.speed(s) * dt.min(0.05));
         }
-        if self.selecting
-            && let Some(c) = capture.filter(|c| c.target == self.selection && c.dragged)
+        if self.transcript.selecting
+            && let Some(p) = self.ui.interact.pressed.filter(|p| p.key == Transcript::selection_key() && p.dragged)
         {
-            let margin = 16. * cx.ui.scale;
-            let r = self.scroll.rect;
-            let y = c.point.y;
-            let speed = if y < r.y + margin {
-                (y - r.y - margin) * 20.
-            } else if y > r.y + r.height - margin {
-                (y - r.y - r.height + margin) * 20.
+            let margin = 16. * s;
+            let y = p.point.y;
+            let speed = if y < viewport.y + margin {
+                (y - viewport.y - margin) * 20.
+            } else if y > viewport.y + viewport.height - margin {
+                (y - viewport.y - viewport.height + margin) * 20.
             } else {
                 0.
             };
-            self.scroll.set(self.scroll.value + speed.clamp(-1800. * cx.ui.scale, 1800. * cx.ui.scale) * dt.min(0.05));
+            self.transcript.scroll.set(self.transcript.scroll.value + speed.clamp(-1800. * s, 1800. * s) * dt.min(0.05));
         }
-        self.scroll.update(dt, cx);
-        self.horizontal.update(dt, cx);
-        for row in &mut self.rows {
-            row.update(dt, cx);
+        self.ui.dirty |= self.transcript.scroll.update(dt, s);
+        self.ui.dirty |= self.transcript.horizontal.update(dt, s);
+        let rows = self.transcript.rows.clone();
+        for row in &rows {
+            if self.check_row_long_press(row, viewport) {
+                break;
+            }
         }
-        if self.scroll.value != old_scroll || was_scrolling && !self.scroll.moving() {
-            self.remember_scroll(cx);
-            cx.ui.dirty = true;
+        if self.transcript.scroll.value != old_scroll || was_scrolling && !self.transcript.scroll.moving() {
+            self.remember_scroll();
+            self.ui.dirty = true;
         }
-    }
-    fn owns(&self, target: Target, model: &Controller, ui: &UiState) -> bool {
-        self.binding.as_ref().is_some_and(|(identity, lineage, session)| {
-            identity == &model.identity
-                && lineage == &model.account.source_lineage
-                && session == &model.account.selected
-        }) && (self.selection == target
-            || self.scroll.target == target
-            || self.horizontal.target == target
-            || model.account.selected.as_ref().is_some_and(|s| model.quick_start(s))
-                && self.models.owns(target, model, ui)
-            || self.rows.iter().any(|r| r.owns(target, model, ui)))
     }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        self.route(event, cx)
-    }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        let Some(session) = cx.model.account.selected.clone().filter(|id| cx.model.chats.contains_key(id)) else {
-            self.hide();
+    pub(super) fn paint_transcript(&mut self, layer: &mut Layer, viewport: Rect) {
+        let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
+            self.transcript.hide();
             return;
         };
-        self.bind(cx);
-        self.interests.clear();
-        self.window.clear();
-        self.models.controls.begin();
-        let s = cx.ui.scale;
-        let viewport = frame.bounds;
-        self.scroll.rect = viewport;
-        self.horizontal.rect = viewport;
+        self.bind_transcript();
+        self.transcript.interests.clear();
+        self.transcript.window.clear();
+        self.transcript.hints.clear();
+        let s = self.ui.scale;
         let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
         let x = viewport.x + (viewport.width - width) / 2.;
         let bubble_width = width * 0.9;
-        let quick_models = cx.model.quick_start(&session);
-        let quick_h = if quick_models { self.models.height(cx, width) } else { 0. };
-        let quick_top = if quick_models && cx.model.chats[&session].feed.order.is_empty() {
+        let quick_models = self.controller.quick_start(&session);
+        let quick_h = if quick_models { quick_models_height(&self.controller, s, width) } else { 0. };
+        let quick_top = if quick_models && self.controller.chats[&session].feed.order.is_empty() {
             ((viewport.height - quick_h) / 2.).max(12. * s)
-        } else { 12. * s };
-        let signature = (cx.model.chats[&session].feed.revision, bubble_width.to_bits(), s.to_bits());
-        let mut owners = std::mem::take(&mut self.rows).into_iter().map(|row| (row.key.clone(), row)).collect::<HashMap<_, _>>();
-        if self.reconcile || self.measured != Some(signature) || self.generation != cx.model.chats[&session].feed.generation {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("transcript_layout", "reconcile_rows");
-            // Presentation owns only ordered child identities. The feed already
-            // decided local/queue/history ownership; no body/action descriptions
-            // are assembled here. Details headers and each native tool are
-            // independently virtualized, rather than retaining a giant Part list.
-            let chat = &cx.model.chats[&session];
+        } else {
+            12. * s
+        };
+        let signature = (self.controller.chats[&session].feed.revision, bubble_width.to_bits(), s.to_bits());
+        let mut owners: HashMap<String, MessageRow> = std::mem::take(&mut self.transcript.rows).into_iter().map(|r| (r.key.clone(), r)).collect();
+
+        if self.transcript.reconcile || self.transcript.measured != Some(signature) || self.transcript.generation != self.controller.chats[&session].feed.generation {
+            let chat = &self.controller.chats[&session];
             let mut items = vec![];
             let mut i = 0;
             while i < chat.feed.order.len() {
                 let id = &chat.feed.order[i];
-                if !is_detail(chat, id) { items.push(ItemId::Message(id.clone())); i += 1; continue; }
-                let group = chat.feed.order[i..].iter().take_while(|id| is_detail(chat, id))
-                    .filter_map(|id| chat.feed.messages[id].event.as_deref().and_then(|id| chat.feed.event(id))).collect::<Vec<_>>();
+                if !is_detail(chat, id) {
+                    items.push(ItemId::Message(id.clone()));
+                    i += 1;
+                    continue;
+                }
+                let group: Vec<_> = chat.feed.order[i..]
+                    .iter()
+                    .take_while(|id| is_detail(chat, id))
+                    .filter_map(|id| chat.feed.messages[id].event.as_deref().and_then(|id| chat.feed.event(id)))
+                    .collect();
                 i += group.len();
                 let (key, open) = crate::feed::detail_group_state(&group, &chat.local);
                 items.push(ItemId::Details { key, first: group[0].id.clone() });
-                if open { for e in group { items.push(if e.kind == tau_net::EventKind::Tool || e.role == tau_net::EventRole::Tool {
-                    ItemId::Tool(e.id.clone())
-                } else { ItemId::Message(MessageId::Event(e.id.clone())) }); } }
+                if open {
+                    for e in group {
+                        items.push(if e.kind == tau_net::EventKind::Tool || e.role == tau_net::EventRole::Tool {
+                            ItemId::Tool(e.id.clone())
+                        } else {
+                            ItemId::Message(MessageId::Event(e.id.clone()))
+                        });
+                    }
+                }
             }
-            let mut previous = std::mem::take(&mut self.placed).into_iter().map(|p| (p.key.clone(), p)).collect::<HashMap<_, _>>();
+            let mut previous: HashMap<String, Placed> = std::mem::take(&mut self.transcript.placed).into_iter().map(|p| (p.key.clone(), p)).collect();
             for item in items {
                 let key = item.key(&session);
-                let chat = &cx.model.chats[&session];
+                let chat = &self.controller.chats[&session];
                 let stamp = item.stamp(chat);
                 let sender = item.sender(chat);
-                if let Some(mut old) = previous.remove(&key).filter(|p| p.stamp == stamp && self.measured.is_some_and(|(_, w, scale)| (w, scale) == (signature.1, signature.2))) {
-                    old.item = item; old.sender = sender; self.placed.push(old); continue;
+                if let Some(mut old) = previous.remove(&key).filter(|p| p.stamp == stamp && self.transcript.measured.is_some_and(|(_, w, sc)| (w, sc) == (signature.1, signature.2))) {
+                    old.item = item;
+                    old.sender = sender;
+                    self.transcript.placed.push(old);
+                    continue;
                 }
-                // Offscreen rows need an index, not a Markdown document. Use
-                // cheap provisional extents until the reading window reaches
-                // them. Exact heights are retained across chat switches.
                 let height = match item { ItemId::Details { .. } => 62., ItemId::Tool(_) => 36., _ => 80. } * s;
                 let text_keys = if matches!(item, ItemId::Message(_)) { vec![key.clone()] } else { vec![] };
-                self.placed.push(Placed { key, item, stamp, exact: false, top: 0., height, sender, text_keys, overflow: 0. });
+                self.transcript.placed.push(Placed { key, item, stamp, exact: false, top: 0., height, sender, text_keys, overflow: 0. });
             }
-            self.measured = Some(signature);
-            self.generation = cx.model.chats[&session].feed.generation.clone();
-            self.reconcile = false;
-            self.cached.trim(self.placed.len());
+            self.transcript.measured = Some(signature);
+            self.transcript.generation = self.controller.chats[&session].feed.generation.clone();
+            self.transcript.reconcile = false;
+            self.transcript.cached.trim(self.transcript.placed.len());
         }
-        // Refine from the reading anchor outward. Reposition after each exact
-        // height: one tall reasoning message can fill the window, so do not
-        // eagerly shape the other rows a provisional height put nearby.
-        let old_scroll = self.scroll.value;
-        {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("transcript_layout", "measure_window");
-            loop {
-                self.place_window(&session, quick_top + quick_h, quick_models, &owners, cx);
-                let top = self.scroll.value - 2. * viewport.height;
-                let bottom = self.scroll.value + 3. * viewport.height;
-                let follow = matches!(&self.reading, Reading::Position(p) if p.follow);
-                let focus = self.scroll.value + if follow { viewport.height } else { 0. };
-                // A saved offset may lie thousands of pixels into an unmeasured
-                // row. Refine that identity first, even if its provisional extent
-                // currently places it outside the estimated viewport.
-                let anchor = match &self.reading {
-                    Reading::Position(p) if !p.follow => p.key.as_ref().and_then(|key|
-                        self.placed.iter().position(|row| &row.key == key)),
-                    Reading::Disclosure(p) => p.key.as_ref().and_then(|key|
-                        self.placed.iter().position(|row| owners.get(&row.key).is_some_and(|owner| owner.anchor(key).is_some()))),
-                    _ => None,
-                }.filter(|&i| !self.placed[i].exact);
-                let candidate = anchor.or_else(|| self.placed.iter().enumerate()
+
+        let old_scroll = self.transcript.scroll.value;
+        loop {
+            self.place_window(&session, viewport, quick_top + quick_h, quick_models, &owners);
+            let top = self.transcript.scroll.value - 2. * viewport.height;
+            let bottom = self.transcript.scroll.value + 3. * viewport.height;
+            let follow = matches!(&self.transcript.reading, Reading::Position(p) if p.follow);
+            let focus = self.transcript.scroll.value + if follow { viewport.height } else { 0. };
+            let anchor = match &self.transcript.reading {
+                Reading::Position(p) if !p.follow => p.key.as_ref().and_then(|key| self.transcript.placed.iter().position(|row| &row.key == key)),
+                Reading::Disclosure(p) => p.key.as_ref().and_then(|key| self.transcript.placed.iter().position(|row| owners.get(&row.key).is_some_and(|o| o.anchor(key).is_some()))),
+                _ => None,
+            }
+            .filter(|&i| !self.transcript.placed[i].exact);
+            let candidate = anchor.or_else(|| {
+                self.transcript
+                    .placed
+                    .iter()
+                    .enumerate()
                     .filter(|(_, p)| !p.exact && p.top + p.height >= top && p.top <= bottom)
                     .min_by(|(a, p), (b, q)| {
-                        let distance = |p: &Placed| (p.top - focus).max(focus - p.top - p.height).max(0.);
-                        distance(p).total_cmp(&distance(q)).then_with(|| if follow { b.cmp(a) } else { a.cmp(b) })
-                    }).map(|(i, _)| i));
-                let Some(index) = candidate else { break; };
-                self.measure_row(index, bubble_width, &session, &mut owners, cx);
+                        let dist = |p: &Placed| (p.top - focus).max(focus - p.top - p.height).max(0.);
+                        dist(p).total_cmp(&dist(q)).then_with(|| if follow { b.cmp(a) } else { a.cmp(b) })
+                    })
+                    .map(|(i, _)| i)
+            });
+            let Some(index) = candidate else { break; };
+            self.measure_row(index, bubble_width, &session, &mut owners);
+        }
+        self.transcript.scroll.shift_wheel(self.transcript.scroll.value - old_scroll);
+        self.transcript.horizontal.max = self.transcript.placed.iter().map(|p| p.overflow).fold(0., f32::max);
+        self.transcript.horizontal.value = self.transcript.horizontal.value.clamp(0., self.transcript.horizontal.max);
+        self.services.renderer.order_messages(self.transcript.placed.iter().flat_map(|p| p.text_keys.iter().cloned()));
+        let top = self.transcript.scroll.value - 2. * viewport.height;
+        let bottom = self.transcript.scroll.value + 3. * viewport.height;
+        self.transcript_history_near_edge(&session, self.transcript.locating_download() || self.transcript.scroll.value <= 2. * viewport.height);
+
+        if quick_models {
+            self.paint_quick_models(layer, Rect::new(x, viewport.y + quick_top - self.transcript.scroll.value, width, quick_h), viewport);
+        }
+
+        let mut hints = vec![];
+        let placed_len = self.transcript.placed.len();
+        for index in 0..placed_len {
+            let p_key = self.transcript.placed[index].key.clone();
+            let p_top = self.transcript.placed[index].top;
+            let p_height = self.transcript.placed[index].height;
+            let p_sender = self.transcript.placed[index].sender;
+            let p_item = self.transcript.placed[index].item.clone();
+            let reading_anchor = matches!(&self.transcript.reading, Reading::Position(pos) if !pos.follow && pos.key.as_ref() == Some(&p_key));
+            let disc_anchor = owners.get(&p_key).is_some_and(|row| {
+                matches!(&self.transcript.reading, Reading::Disclosure(pos) if pos.key.as_ref().is_some_and(|k| row.anchor(k).is_some()))
+            });
+            if !reading_anchor && !disc_anchor && (p_top + p_height < top || p_top > bottom) {
+                continue;
             }
-        }
-        // Provisional extents may temporarily clamp the viewport. Only the
-        // final anchor adjustment may shift/clamp an in-flight wheel target.
-        self.scroll.shift_wheel(self.scroll.value - old_scroll);
-        self.horizontal.max = self.placed.iter().map(|p| p.overflow).fold(0., f32::max);
-        self.horizontal.value = self.horizontal.value.clamp(0., self.horizontal.max);
-        cx.services.renderer.order_messages(self.placed.iter().flat_map(|p| p.text_keys.iter().cloned()));
-        let top = self.scroll.value - 2. * viewport.height;
-        let bottom = self.scroll.value + 3. * viewport.height;
-        self.history_near_edge(&session, self.locating_download() || self.scroll.value <= 2. * viewport.height, cx);
-        {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("transcript_layout", "mount_rows");
-            if quick_models { self.models.visit_perframe(&mut Frame { layer: frame.layer, bounds: Rect::new(x, viewport.y + quick_top - self.scroll.value, width, quick_h), clip: viewport }, cx); }
-            for (index, p) in self.placed.iter().enumerate() {
-                // A pinned disclosure survives a temporarily tiny viewport, like capture.
-                // Keep a saved row interested even when its unloaded placeholder
-                // is shorter than the saved offset. Otherwise it can fall outside
-                // overscan and never receive the body needed to resolve that offset.
-                let reading_anchor = matches!(&self.reading, Reading::Position(position)
-                    if !position.follow && position.key.as_ref() == Some(&p.key));
-                let active = reading_anchor || owners.get(&p.key).is_some_and(|row| {
-                    cx.ui.capture.is_some_and(|c| c.target.scope == row.control.target.scope
-                        || row.attachment.as_ref().is_some_and(|a| a.controls.id == c.target.scope))
-                        || matches!(&self.reading, Reading::Disclosure(position)
-                            if position.key.as_ref().is_some_and(|key| row.anchor(key).is_some()))
-                });
-                if !active && (p.top + p.height < top || p.top > bottom) { continue; }
-                if let Some(id)=p.item.root(&cx.model.chats[&session]) {self.window.insert(id.to_owned());}
-                let mut row = if let Some(owner) = owners.remove(&p.key) { owner } else {
-                    let mut owner = MessageRow::new(p.item.clone(), &session); owner.measure(bubble_width, &session, cx); owner
-                };
-                row.item = p.item.clone(); row.hide(); row.horizontal = self.horizontal.value;
-                let upper = if index > 0 && self.placed[index - 1].sender == p.sender { 0. } else { 12. * s };
-                let lower = if self.placed.get(index + 1).is_some_and(|next| next.sender == p.sender) { 0. } else { 12. * s };
-                row.corners = [upper, upper, lower, lower];
-                if let Some(id) = row.interest(&cx.model.chats[&session]) { self.interests.insert(id); }
-                let screen_top = viewport.y + p.top - self.scroll.value;
-                if screen_top + p.height >= viewport.y && screen_top <= viewport.y + viewport.height {
-                    row.visit_perframe(&mut Frame { layer: frame.layer, bounds: Rect::new(x + if p.sender == tau_net::EventRole::User { width - bubble_width } else { 0. }, screen_top, bubble_width, p.height), clip: viewport }, cx);
-                }
-                self.rows.push(row);
+            if let Some(id) = p_item.root(&self.controller.chats[&session]) {
+                self.transcript.window.insert(id.to_owned());
             }
-            for mut removed in owners.into_values() { removed.detach(cx); }
-            // New owners may have touched existing text caches after order was set.
-            cx.services.renderer.order_messages(self.placed.iter().flat_map(|p| p.text_keys.iter().cloned()));
-            let pinned = self.rows.iter().flat_map(|row| row.text_keys(&session)).collect();
-            cx.services.renderer.trim_messages(&pinned);
+            let mut row = if let Some(owner) = owners.remove(&p_key) {
+                owner
+            } else {
+                let mut owner = MessageRow::new(p_item.clone(), &session);
+                owner.measure(bubble_width, &session, &self.controller, &mut self.services.renderer, s);
+                owner
+            };
+            row.item = p_item;
+            row.horizontal = self.transcript.horizontal.value;
+            let upper = if index > 0 && self.transcript.placed[index - 1].sender == p_sender { 0. } else { 12. * s };
+            let lower = if self.transcript.placed.get(index + 1).is_some_and(|next| next.sender == p_sender) { 0. } else { 12. * s };
+            row.corners = [upper, upper, lower, lower];
+            if let Some(id) = row.interest(&self.controller.chats[&session]) {
+                self.transcript.interests.insert(id);
+            }
+            let screen_top = viewport.y + p_top - self.transcript.scroll.value;
+            if screen_top + p_height >= viewport.y && screen_top <= viewport.y + viewport.height {
+                row.rect = Rect::new(x + if p_sender == tau_net::EventRole::User { width - bubble_width } else { 0. }, screen_top, bubble_width, p_height);
+                self.paint_row(&row, layer, viewport, &mut hints);
+            } else {
+                row.rect = Rect::new(0., 0., 0., 0.);
+            }
+            self.transcript.rows.push(row);
         }
-        // Tick/reflow can move text under a stationary held pointer. Resolve
-        // against the new scenes, not only when the host sends pointer motion.
-        if self.selecting
-            && let Some(capture) = cx.ui.capture.filter(|c| c.target == self.selection)
-            && let Some(caret) = cx.services.renderer.nearest_text(capture.point)
+        self.transcript.hints = hints;
+        self.services.renderer.order_messages(self.transcript.placed.iter().flat_map(|p| p.text_keys.iter().cloned()));
+        let pinned: HashSet<String> = self.transcript.rows.iter().flat_map(|row| row.text_keys(&session)).collect();
+        self.services.renderer.trim_messages(&pinned);
+
+        if self.transcript.selecting
+            && let Some(press) = self.ui.interact.pressed.filter(|p| p.key == Transcript::selection_key())
+            && let Some(caret) = self.services.renderer.nearest_text(press.point)
         {
-            cx.ui.dirty |= cx.services.renderer.extend_selection(caret);
+            self.ui.dirty |= self.services.renderer.extend_selection(caret);
         }
-        self.scroll.paint(frame.layer, cx);
-        if let Some(auto) = &self.autoscroll {
-            paint_autoscroll(frame.layer, auto.anchor, s, cx);
+        self.transcript.scroll.paint(layer, viewport, s, &self.ui.interact, Transcript::vscroll_key());
+        if let Some(auto) = &self.transcript.autoscroll {
+            let a = auto.anchor;
+            layer.above();
+            let radius = 13.5 * s;
+            layer.rounded_rect(Rect::new(a.x - radius, a.y - radius, radius * 2., radius * 2.), radius, color(0x67d4ff));
+            layer.rounded_rect(Rect::new(a.x - radius + 2. * s, a.y - radius + 2. * s, (radius - 2. * s) * 2., (radius - 2. * s) * 2.), radius - 2. * s, color(0x18212b));
+            let size = 24. * s;
+            self.services.renderer.icon(layer, crate::icons::Icon::Autoscroll, Rect::new(a.x - size / 2., a.y - size / 2., size, size), 0x67d4ff);
         }
     }
-}
 
-impl Transcript {
-    fn route(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if self.binding.as_ref().is_none_or(|(identity, lineage, session)| {
-            identity != &cx.model.identity
-                || lineage != &cx.model.account.source_lineage
-                || session != &cx.model.account.selected
+    pub(super) fn route_transcript(&mut self, viewport: Rect, event: &Event<'_>) -> bool {
+        let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
+            return false;
+        };
+        if self.transcript.binding.as_ref().is_none_or(|(id, lin, sel)| {
+            id != &self.controller.identity || lin != &self.controller.account.source_lineage || sel.as_deref() != Some(session.as_str())
         }) {
             return false;
         }
-        let capture = cx.ui.capture;
-        let old_scroll = self.scroll.value;
-        if let Event::Hover(point) = *event {
-            if let (Some(auto), Some(point)) = (&mut self.autoscroll, point) {
-                auto.pointer = point;
-                cx.ui.dirty = true;
-            }
+        let s = self.ui.scale;
+        let press_before = self.ui.interact.pressed;
+        let old_scroll = self.transcript.scroll.value;
+
+        if let Event::Hover(Some(point)) = *event
+            && let Some(auto) = &mut self.transcript.autoscroll
+        {
+            auto.pointer = point;
+            self.ui.dirty = true;
         }
         if let Event::Middle { pressed, point } = *event {
             if pressed {
-                if self.cancel_autoscroll(cx) { return true; }
-                if !contains(self.scroll.rect, point) || self.scroll.max <= 0. {
-                    return false;
-                }
-                self.cancel();
-                cx.ui.capture = None;
-                self.autoscroll = Some(Autoscroll { anchor: point, pointer: point, pressed: Some(Instant::now()) });
-            } else if let Some(auto) = &mut self.autoscroll
+                if self.cancel_autoscroll() { return true; }
+                if !contains(viewport, point) || self.transcript.scroll.max <= 0. { return false; }
+                self.transcript.cancel();
+                self.ui.interact.pressed = None;
+                self.transcript.autoscroll = Some(Autoscroll { anchor: point, pointer: point, pressed: Some(Instant::now()) });
+            } else if let Some(auto) = &mut self.transcript.autoscroll
                 && auto.pressed.take().is_some_and(|t| t.elapsed().as_millis() >= 220)
             {
-                self.autoscroll = None;
+                self.transcript.autoscroll = None;
             }
-            self.remember_scroll(cx);
-            cx.ui.dirty = true;
+            self.remember_scroll();
+            self.ui.dirty = true;
             return true;
         }
-        if matches!(event, Event::Key { key: "c" | "C" | "x" | "X", ctrl: true, .. }) && cx.ui.focus.is_none() {
-            if let Some(text) = cx.services.renderer.selected_text() {
-                cx.services.platform.push(PlatformAction::Copy(text));
+        if matches!(event, Event::Key { key: "c" | "C" | "x" | "X", ctrl: true, .. }) && self.ui.interact.focus.is_none() {
+            if let Some(text) = self.services.renderer.selected_text() {
+                self.services.platform.push(PlatformAction::Copy(text));
             }
             return true;
         }
-        if cx.ui.focus.is_none() && let Event::Key {key,ctrl:false,..}=*event
-            && matches!(key,"PageUp"|"PageDown"|"Home"|"End") {
-            self.cancel();self.history_attempt=None;
+        if self.ui.interact.focus.is_none()
+            && let Event::Key { key, ctrl: false, .. } = *event
+            && matches!(key, "PageUp" | "PageDown" | "Home" | "End")
+        {
+            self.transcript.cancel();
+            self.transcript.history_attempt = None;
             match key {
-                "PageUp"=>self.scroll.set(self.scroll.value-self.scroll.rect.height*0.9),
-                "PageDown"=>self.scroll.set(self.scroll.value+self.scroll.rect.height*0.9),
-                "Home"=>self.scroll.set(0.),
-                "End"=>{self.tail(cx);return true;}
-                _=>unreachable!(),
+                "PageUp" => self.transcript.scroll.set(self.transcript.scroll.value - viewport.height * 0.9),
+                "PageDown" => self.transcript.scroll.set(self.transcript.scroll.value + viewport.height * 0.9),
+                "Home" => self.transcript.scroll.set(0.),
+                "End" => { self.tail_transcript(); return true; }
+                _ => unreachable!(),
             }
-            self.remember_scroll(cx);cx.ui.dirty=true;return true;
+            self.remember_scroll();
+            self.ui.dirty = true;
+            return true;
         }
         if let Event::Down { point, .. } = *event
-            && contains(self.scroll.rect, point)
+            && contains(viewport, point)
         {
-            if self.cancel_autoscroll(cx) {
-                cx.ui.capture = None;
+            if self.cancel_autoscroll() {
+                self.ui.interact.pressed = None;
                 return true;
             }
-            self.history_attempt = None;
+            self.transcript.history_attempt = None;
         }
-        if self.scroll.bar_event(event, cx) {
-            if matches!(event, Event::Down { .. }) { self.remember_scroll(cx); }
+        if self.transcript.scroll.bar_event(viewport, s, Transcript::vscroll_key(), event, &mut self.ui.interact) {
+            if matches!(event, Event::Down { .. }) { self.remember_scroll(); }
             return true;
         }
-        let mut child = self.models.dispatch(event, cx);
+
+        let mut child = false;
+        if self.controller.quick_start(&session) {
+            let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
+            let x = viewport.x + (viewport.width - width) / 2.;
+            let quick_h = quick_models_height(&self.controller, s, width);
+            let quick_top = if self.controller.chats[&session].feed.order.is_empty() {
+                ((viewport.height - quick_h) / 2.).max(12. * s)
+            } else {
+                12. * s
+            };
+            child = self.route_quick_models(Rect::new(x, viewport.y + quick_top - self.transcript.scroll.value, width, quick_h), viewport, event);
+        }
+
         let mut toggle = None;
-        for row in self.rows.iter_mut().rev() {
-            if !child {
-                child |= row.dispatch(event, cx);
-            }
-            if let Some(choice) = row.toggle.take() {
-                toggle = Some(choice);
+        if !child {
+            let rows = self.transcript.rows.clone();
+            for row in rows.iter().rev() {
+                let (handled, t) = self.route_row(row, viewport, event);
+                if t.is_some() { toggle = t; }
+                if handled { child = true; break; }
             }
         }
         if let Some((key, open)) = toggle {
-            self.toggle(key, open, cx);
+            self.toggle_disclosure(key, open);
         }
+
+        let sel_key = Transcript::selection_key();
         match *event {
-            Event::Down { pointer, point, touch: false } if !child && contains(self.scroll.rect, point) => {
-                if let Some(caret) = cx.services.renderer.nearest_text(point) {
-                    cx.services.renderer.begin_selection(caret);
-                    self.selecting = true;
-                    cx.ui.focus = None;
-                    cx.ui.capture = Some(super::Capture {
-                        target: self.selection,
+            Event::Down { pointer, point, touch: false } if !child && contains(viewport, point) => {
+                if let Some(caret) = self.services.renderer.nearest_text(point) {
+                    self.services.renderer.begin_selection(caret);
+                    self.transcript.selecting = true;
+                    self.ui.interact.focus = None;
+                    self.ui.interact.pressed = Some(PointerPress {
+                        key: sel_key,
                         pointer,
                         start: point,
                         point,
@@ -652,90 +637,81 @@ impl Transcript {
                 }
             }
             Event::Move { pointer, point }
-                if self.selecting && capture.is_some_and(|c| c.target == self.selection && c.pointer == pointer) =>
+                if self.transcript.selecting && press_before.is_some_and(|p| p.key == sel_key && p.pointer == pointer) =>
             {
-                if let Some(caret) = cx.services.renderer.nearest_text(point) {
-                    cx.services.renderer.extend_selection(caret);
+                if let Some(caret) = self.services.renderer.nearest_text(point) {
+                    self.services.renderer.extend_selection(caret);
                 }
-                let c = cx.ui.capture.as_mut().unwrap();
-                c.point = point;
-                c.dragged |= (point.x - c.start.x).abs() + (point.y - c.start.y).abs() > 4. * cx.ui.scale;
-                cx.ui.dirty = true;
+                if let Some(p) = self.ui.interact.pressed.as_mut() {
+                    p.point = point;
+                    p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 4. * s;
+                }
+                self.ui.dirty = true;
                 return true;
             }
-            Event::Up { pointer, point }
-                if capture.is_some_and(|c| c.target == self.selection && c.pointer == pointer) =>
-            {
-                let c = cx.ui.capture.take().unwrap();
-                self.selecting = false;
-                if !c.dragged
-                    && let Some(link) = cx.services.renderer.hit_link(point)
+            Event::Up { pointer, point } if press_before.is_some_and(|p| p.key == sel_key && p.pointer == pointer) => {
+                let p = self.ui.interact.pressed.take().unwrap();
+                self.transcript.selecting = false;
+                if !p.dragged
+                    && let Some(link) = self.services.renderer.hit_link(point)
                 {
-                    cx.ui.requests.push_back(Request::Modal(super::ModalSpec::Operation(super::Operation::Link(link))));
+                    let result = self.open_modal(ModalSpec::Operation(Operation::Link(link)));
+                    self.report(result);
                 }
                 child = true;
             }
-            Event::Wheel { horizontal, point, .. } if !child && contains(self.scroll.rect, point) => {
-                self.autoscroll = None;
-                self.history_attempt = None;
+            Event::Wheel { horizontal, point, .. } if !child && contains(viewport, point) => {
+                self.transcript.autoscroll = None;
+                self.transcript.history_attempt = None;
                 let handled = if horizontal {
-                    self.horizontal.event(event, false, cx)
+                    self.transcript.horizontal.event(viewport, s, Transcript::hscroll_key(), event, false, &mut self.ui.interact)
                 } else {
-                    self.scroll.event(event, false, cx)
+                    self.transcript.scroll.event(viewport, s, Transcript::vscroll_key(), event, false, &mut self.ui.interact)
                 };
-                self.remember_scroll(cx);
+                self.remember_scroll();
                 return handled;
             }
-
-            Event::Context(point) if !child && contains(self.scroll.rect, point) => {
-                if let Some(session) = cx.model.account.selected.clone() {
-                    cx.chat_menu(&session, point);
-                }
+            Event::Context(point) if !child && contains(viewport, point) => {
+                let menu = Menu::chat_menu(&session, point, &self.controller);
+                let _ = self.open_modal(ModalSpec::Menu(menu));
                 return true;
             }
             _ => {}
         }
-        let handled = ScrollState::axes_event(&mut self.scroll, &mut self.horizontal, event, child, cx);
+        let handled = Scroll::axes_event(
+            &mut self.transcript.scroll,
+            &mut self.transcript.horizontal,
+            viewport,
+            s,
+            Transcript::vscroll_key(),
+            Transcript::hscroll_key(),
+            event,
+            child,
+            &mut self.ui.interact,
+        );
         if let Event::Up { pointer, .. } = *event
-            && capture.is_some_and(|c| c.pointer == pointer)
+            && press_before.is_some_and(|p| p.pointer == pointer)
         {
-            if capture.is_some_and(|c| c.target == self.scroll.target || c.target == self.selection && c.dragged) {
-                self.remember_scroll(cx);
+            if press_before.is_some_and(|p| p.key == Transcript::vscroll_key() || p.key == sel_key && p.dragged) {
+                self.remember_scroll();
             }
-            let result = self.save(cx);
-            cx.report(result);
+            let result = self.save_transcript();
+            self.report(result);
         }
-        if self.scroll.value != old_scroll {
-            self.remember_scroll(cx);
-            cx.ui.dirty = true;
+        if self.transcript.scroll.value != old_scroll {
+            self.remember_scroll();
+            self.ui.dirty = true;
         }
         if let Event::Hover(Some(point)) = *event
             && !child
-            && contains(self.scroll.rect, point)
+            && contains(viewport, point)
         {
-            if cx.services.renderer.hit_link(point).is_some() {
-                cx.ui.hot = Some((self.selection, super::Cursor::Pointer));
-            } else if cx.services.renderer.nearest_text(point).is_some() {
-                cx.ui.hot = Some((self.selection, super::Cursor::Text));
+            if self.services.renderer.hit_link(point).is_some() {
+                self.ui.interact.hovered = Some((sel_key, Cursor::Pointer));
+            } else if self.services.renderer.nearest_text(point).is_some() {
+                self.ui.interact.hovered = Some((sel_key, Cursor::Text));
             }
         }
         handled
     }
-}
-fn paint_autoscroll(layer: &mut crate::render::Layer, a: Vec2, s: f32, cx: &mut Context<'_>) {
-    layer.above();
-    let radius = 13.5 * s;
-    layer.rounded_rect(Rect::new(a.x - radius, a.y - radius, radius * 2., radius * 2.), radius, color(0x67d4ff));
-    layer.rounded_rect(
-        Rect::new(a.x - radius + 2. * s, a.y - radius + 2. * s, (radius - 2. * s) * 2., (radius - 2. * s) * 2.),
-        radius - 2. * s,
-        color(0x18212b),
-    );
-    let size = 24. * s;
-    cx.services.renderer.icon(
-        layer,
-        crate::icons::Icon::Autoscroll,
-        Rect::new(a.x - size / 2., a.y - size / 2., size, size),
-        0x67d4ff,
-    );
 }

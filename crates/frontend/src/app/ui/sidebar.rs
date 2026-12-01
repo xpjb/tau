@@ -1,151 +1,261 @@
-use super::{Context, Controller, Event, Frame, Id, ModalSpec, Request, SettingsTab, Target, TopicEdit, UiState, Widget};
-use super::{
-    controls::{ButtonStyle, Controls},
-    scroll::ScrollState,
+use super::kit::{
+    ButtonHit, ButtonStyle, Scroll, context_hit, held_hit, key_pair, paint_button, route_buttons,
 };
-use crate::{app::Info, icons::Icon, render::color};
+use super::{Event, Menu, ModalSpec, SettingsTab, TopicEdit};
+use crate::{
+    app::{App, Info},
+    icons::Icon,
+    render::{Layer, color, intersect},
+};
 use sanscale::Rect;
 use std::time::Instant;
 use tau_net::*;
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum Choice {
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Choice {
     Select(String),
     New,
     Settings,
-    Info(Info),
+    ConnectionInfo,
+    CacheTtl(String),
+    TopicSelect(String),
+    TopicNew,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum TopicChoice {
-    Select(String),
-    New,
-}
+
 pub(in crate::app) struct Sidebar {
-    pub controls: Controls<Choice>,
-    pub projects: ProjectTabs,
-    pub scroll: ScrollState,
-    binding: Option<(String, Option<String>)>,
-}
-pub(in crate::app) struct ProjectTabs {
-    pub controls: Controls<TopicChoice>,
-    pub scroll: ScrollState,
+    pub scroll: Scroll,
+    pub projects_scroll: Scroll,
     pub revealed: String,
     pub revealed_position: Option<usize>,
+    pub hints: Vec<(Rect, Info)>,
 }
 impl Sidebar {
     pub fn new() -> Self {
-        let id = Id::new();
         Self {
-            controls: Controls::new(id),
-            projects: ProjectTabs::new(),
-            scroll: ScrollState::new(id, false),
-            binding: None,
-        }
-    }
-    pub fn hide(&mut self) {
-        self.controls.begin();
-        self.scroll.rect = Rect::new(0., 0., 0., 0.);
-        self.projects.controls.begin();
-        self.projects.scroll.rect = self.scroll.rect;
-    }
-    pub fn hints(&self) -> impl Iterator<Item = (Rect, &Info)> {
-        self.controls.hints()
-    }
-}
-impl ProjectTabs {
-    fn new() -> Self {
-        let id = Id::new();
-        Self {
-            controls: Controls::new(id),
-            scroll: ScrollState::new(id, true),
+            scroll: Scroll::new(false),
+            projects_scroll: Scroll::new(true),
             revealed: String::new(),
             revealed_position: None,
+            hints: vec![],
         }
+    }
+    pub fn reset(&mut self) {
+        self.scroll.stop();
+        self.scroll.value = 0.;
+        self.projects_scroll.stop();
+        self.projects_scroll.value = 0.;
+        self.revealed.clear();
+        self.revealed_position = None;
+        self.hints.clear();
     }
 }
-impl Widget for Sidebar {
-    fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
-        self.projects.update(dt, cx);
-        self.scroll.update(dt, cx);
-        if let Some((Choice::Select(id), point)) = self.controls.held(cx) {
-            self.scroll.stop();
-            cx.ui.capture = None;
-            cx.chat_menu(&id, point);
+
+struct TabItem {
+    project_id: String,
+    name: String,
+    rect: Rect,
+    hit: ButtonHit<Choice>,
+}
+
+struct ChatRowItem {
+    session: SessionSummary,
+    rect: Rect,
+    hit: ButtonHit<Choice>,
+    ttl_ring: Rect,
+    ttl_hit: Option<ButtonHit<Choice>>,
+}
+
+struct SidebarLayout {
+    tabs_bounds: Rect,
+    tabs: Vec<TabItem>,
+    add_tab: Option<(Rect, ButtonHit<Choice>)>,
+    list_clip: Rect,
+    list_max: f32,
+    rows: Vec<ChatRowItem>,
+    conn_hit: ButtonHit<Choice>,
+    settings_hit: ButtonHit<Choice>,
+    new_chat_hit: ButtonHit<Choice>,
+}
+
+fn layout_sidebar(app: &mut App, bounds: Rect) -> SidebarLayout {
+    let s = app.ui.scale;
+    let b = bounds;
+
+    let indicator = Rect::new(b.x + 72. * s, b.y + 22. * s, 28. * s, 34. * s);
+    let mut conn_hit = ButtonHit::rounded(Choice::ConnectionInfo, key_pair(&"sb", &Choice::ConnectionInfo), indicator, b, 8. * s, true);
+    conn_hit.info = Some(Info::Connection);
+
+    let settings_hit = ButtonHit::pill(
+        Choice::Settings,
+        key_pair(&"sb", &Choice::Settings),
+        Rect::new(b.x + b.width - 56. * s, b.y + 16. * s, 40. * s, 40. * s),
+        b,
+        true,
+    );
+    let new_chat_hit = ButtonHit::pill(
+        Choice::New,
+        key_pair(&"sb", &Choice::New),
+        Rect::new(b.x + 16. * s, b.y + 84. * s, b.width - 32. * s, 40. * s),
+        b,
+        true,
+    );
+
+    // Project tabs
+    let tabs_bounds = Rect::new(b.x, b.y + 140. * s, b.width - s, 34. * s);
+    let style = sanscale::Style {
+        chain: app.services.renderer.faces.prose[1],
+        wrap_em: None,
+        align: sanscale::Align::Left,
+        line_spacing: 1.,
+    };
+    let widths: Vec<f32> = app
+        .controller
+        .account
+        .projects
+        .iter()
+        .map(|p| {
+            let text = app
+                .services
+                .renderer
+                .text
+                .shape_transient(&p.name, &style)
+                .map_or(70. * s, |block| app.services.renderer.text.measure(block).width_em() * 13. * s);
+            (text + 24. * s).clamp(56. * s, 220. * s)
+        })
+        .collect();
+    let tabs_max = (widths.iter().sum::<f32>() + 40. * s - tabs_bounds.width).max(0.);
+    let selected_pos = app.controller.account.projects.iter().position(|p| p.id == app.controller.account.selected_project);
+    if app.sidebar.revealed != app.controller.account.selected_project || app.sidebar.revealed_position != selected_pos {
+        app.sidebar.revealed = app.controller.account.selected_project.clone();
+        app.sidebar.revealed_position = selected_pos;
+        if let Some(i) = selected_pos {
+            let left: f32 = widths[..i].iter().sum();
+            let right = left + widths[i];
+            if left < app.sidebar.projects_scroll.value {
+                app.sidebar.projects_scroll.value = left;
+            } else if right > app.sidebar.projects_scroll.value + tabs_bounds.width {
+                app.sidebar.projects_scroll.value = right - tabs_bounds.width;
+            }
         }
     }
-    fn owns(&self, target: Target, model: &Controller, ui: &UiState) -> bool {
-        self.controls.items.iter().any(|(_, b, choice)| {
-            b.control.target == target
-                && b.control.rect.is_some()
-                && match choice {
-                    Choice::Select(id) | Choice::Info(Info::CacheTtl(id)) => model
-                        .account
-                        .sessions
-                        .iter()
-                        .any(|s| &s.id == id && s.project_id == model.account.selected_project),
-                    _ => true,
-                }
-        }) || self.scroll.target == target
-            || self.projects.owns(target, model, ui)
+    app.sidebar.projects_scroll.clamp_max(tabs_max);
+    let mut x = tabs_bounds.x + 4. * s - app.sidebar.projects_scroll.value;
+    let mut tabs = vec![];
+    for (p, w) in app.controller.account.projects.iter().zip(widths) {
+        let r = Rect::new(x, tabs_bounds.y, w, tabs_bounds.height);
+        if intersect(r, tabs_bounds).width > 0. {
+            let choice = Choice::TopicSelect(p.id.clone());
+            let key = key_pair(&"sb-tab", &p.id);
+            tabs.push(TabItem {
+                project_id: p.id.clone(),
+                name: p.name.clone(),
+                rect: r,
+                hit: ButtonHit::rounded(choice, key, r, tabs_bounds, 4. * s, true),
+            });
+        }
+        x += w;
+    }
+    let add_r = Rect::new(x, tabs_bounds.y, 36. * s, tabs_bounds.height);
+    let add_tab = (intersect(add_r, tabs_bounds).width > 0.).then(|| {
+        (add_r, ButtonHit::rounded(Choice::TopicNew, key_pair(&"sb", &Choice::TopicNew), add_r, tabs_bounds, 8. * s, true))
+    });
+
+    // Session list
+    let list_clip = Rect::new(b.x, b.y + 182. * s, b.width, (b.height - 190. * s).max(0.));
+    let sessions: Vec<SessionSummary> = app
+        .controller
+        .account
+        .sessions
+        .iter()
+        .filter(|c| c.project_id == app.controller.account.selected_project)
+        .cloned()
+        .collect();
+    let list_max = (sessions.len() as f32 * 90. * s - list_clip.height).max(0.);
+    app.sidebar.scroll.clamp_max(list_max);
+    let mut rows = vec![];
+    for (i, session) in sessions.into_iter().enumerate() {
+        let y = list_clip.y + i as f32 * 90. * s - app.sidebar.scroll.value;
+        let rect = Rect::new(b.x + 8. * s, y, b.width - 16. * s, 84. * s);
+        if y + rect.height < list_clip.y || y > list_clip.y + list_clip.height {
+            continue;
+        }
+        let hit = ButtonHit::rounded(
+            Choice::Select(session.id.clone()),
+            key_pair(&"sb-chat", &session.id),
+            rect,
+            list_clip,
+            12. * s,
+            true,
+        );
+        let clipped = intersect(rect, list_clip);
+        let ttl_ring = Rect::new(clipped.x + clipped.width - 33. * s, y + 11. * s, 18. * s, 18. * s);
+        let target = intersect(Rect::new(ttl_ring.x - 7. * s, ttl_ring.y - 7. * s, 32. * s, 32. * s), list_clip);
+        let ttl_hit = (target.height > 0.).then(|| {
+            let mut h = ButtonHit::pill(
+                Choice::CacheTtl(session.id.clone()),
+                key_pair(&"sb-ttl", &session.id),
+                target,
+                list_clip,
+                true,
+            );
+            h.info = Some(Info::CacheTtl(session.id.clone()));
+            h
+        });
+        rows.push(ChatRowItem { session, rect, hit, ttl_ring, ttl_hit });
     }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if self.binding.as_ref().is_none_or(|(identity, lineage)| {
-            identity != &cx.model.identity || lineage != &cx.model.account.source_lineage
-        }) {
-            return false;
-        }
-        if self.scroll.bar_event(event, cx) {
-            return true;
-        }
-        if self.projects.dispatch(event, cx) {
-            return true;
-        }
-        if let Some((Choice::Select(id), point)) = self.controls.context(event, cx) {
-            self.scroll.stop();
-            cx.ui.capture = None;
-            cx.chat_menu(&id, point);
-            return true;
-        }
-        let (handled, choice) = self.controls.event(event, cx);
-        match choice {
-            Some(Choice::Select(id)) => cx.ui.requests.push_back(Request::Select(id)),
-            Some(Choice::New) => cx.ui.requests.push_back(Request::NewChat),
-            Some(Choice::Settings) => cx.ui.requests.push_back(Request::Modal(ModalSpec::Settings(SettingsTab::Connection))),
-            Some(Choice::Info(info)) => {
-                if let Some((rect, _)) = self.hints().find(|(_, hint)| **hint == info) {
-                    cx.ui.requests.push_back(Request::Tip { info, rect });
-                }
-            }
-            None => {}
-        }
-        self.scroll.event(event, handled, cx)
+    SidebarLayout {
+        tabs_bounds,
+        tabs,
+        add_tab,
+        list_clip,
+        list_max,
+        rows,
+        conn_hit,
+        settings_hit,
+        new_chat_hit,
     }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        let binding = (cx.model.identity.clone(), cx.model.account.source_lineage.clone());
-        if self.binding.as_ref() != Some(&binding) {
-            cx.ui.detach(self.controls.id);
-            cx.ui.detach(self.projects.controls.id);
-            *self = Self::new();
-            self.binding = Some(binding);
+}
+
+impl App {
+    pub(super) fn update_sidebar(&mut self, dt: f32, bounds: Rect) {
+        let s = self.ui.scale;
+        self.ui.dirty |= self.sidebar.projects_scroll.update(dt, s);
+        self.ui.dirty |= self.sidebar.scroll.update(dt, s);
+        let layout = layout_sidebar(self, bounds);
+        let chat_hits: Vec<_> = layout.rows.iter().map(|r| r.hit.clone()).collect();
+        if let Some((Choice::Select(id), point)) = held_hit(&chat_hits, &self.ui.interact) {
+            self.sidebar.scroll.stop();
+            self.ui.interact.pressed = None;
+            let menu = Menu::chat_menu(&id, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
+            return;
         }
-        let s = cx.ui.scale;
-        self.controls.begin();
-        let b = frame.bounds;
-        let layer = &mut *frame.layer;
+        let tab_hits: Vec<_> = layout.tabs.iter().map(|t| t.hit.clone()).collect();
+        if let Some((Choice::TopicSelect(id), point)) = held_hit(&tab_hits, &self.ui.interact) {
+            self.sidebar.projects_scroll.stop();
+            self.ui.interact.pressed = None;
+            let menu = Menu::project_menu(&id, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
+        }
+    }
+
+    pub(super) fn paint_sidebar(&mut self, layer: &mut Layer, bounds: Rect) {
+        let layout = layout_sidebar(self, bounds);
+        let s = self.ui.scale;
+        let b = bounds;
+        self.sidebar.hints.clear();
+        self.sidebar.hints.push((layout.conn_hit.rect, Info::Connection));
+
         layer.rect(b, color(0x0e141b));
         layer.rect(Rect::new(b.x + b.width - s, b.y, s, b.height), color(0x2a3541));
-        let indicator = Rect::new(b.x + 72. * s, b.y + 22. * s, 28. * s, 34. * s);
-
-        let control = &mut self.controls.place(Choice::Info(Info::Connection), indicator, frame.clip, false).control;
-        control.info = Some(Info::Connection);
-        control.corners = Some([8. * s; 4]);
-        control.highlight(layer, cx.ui, false);
+        self.ui.interact.highlight(layer, layout.conn_hit.key, layout.conn_hit.rect, layout.conn_hit.corners, b, true, false);
         layer.rounded_rect(
             Rect::new(b.x + 82. * s, b.y + 35. * s, 8. * s, 8. * s),
             4. * s,
-            color(if cx.model.sync_error.is_some() {0xf87171} else {cx.model.health.color(Instant::now())}),
+            color(if self.controller.sync_error.is_some() { 0xf87171 } else { self.controller.health.color(Instant::now()) }),
         );
-        cx.services.renderer.label(
+        self.services.renderer.label(
             layer,
             "Tau",
             Rect::new(b.x + 16. * s, b.y + 20. * s, b.width - 140. * s, 36. * s),
@@ -153,276 +263,245 @@ impl Widget for Sidebar {
             color(0xe5eaf0),
             true,
         );
-        self.controls.icon(
-            cx,
-            layer,
-            Rect::new(b.x + b.width - 56. * s, b.y + 16. * s, 40. * s, 40. * s),
-            Icon::Gear,
-            22.,
-            Choice::Settings,
-            ButtonStyle::Quiet,
-            true,
-            frame.clip,
-        );
-        self.controls.button(
-            cx,
-            layer,
-            Rect::new(b.x + 16. * s, b.y + 84. * s, b.width - 32. * s, 40. * s),
-            "New chat",
-            Choice::New,
-            ButtonStyle::Primary,
-            frame.clip,
-        );
-        // Reserve the sidebar's rightmost column for its separator. The
-        // scrolling tabs (including the clipped add tab) must not paint over it.
-        self.projects.visit_perframe(
-            &mut Frame { layer, bounds: Rect::new(b.x, b.y + 140. * s, b.width - s, 34. * s), clip: frame.clip },
-            cx,
-        );
-        let clip = Rect::new(b.x, b.y + 182. * s, b.width, (b.height - 190. * s).max(0.));
-        self.scroll.rect = clip;
-        let sessions = cx
-            .model
-            .account
-            .sessions
-            .iter()
-            .filter(|c| c.project_id == cx.model.account.selected_project)
-            .cloned()
-            .collect::<Vec<_>>();
-        let sessions = sessions.iter();
-        self.scroll.max = (sessions.clone().count() as f32 * 90. * s - clip.height).max(0.);
-        self.scroll.value = self.scroll.value.min(self.scroll.max);
-        for (i, session) in sessions.enumerate() {
-            let y = clip.y + i as f32 * 90. * s - self.scroll.value;
-            let rect = Rect::new(b.x + 8. * s, y, b.width - 16. * s, 84. * s);
-            if y + rect.height < clip.y || y > clip.y + clip.height {
-                continue;
-            }
-            let selected = cx.model.account.selected.as_ref() == Some(&session.id);
-            let targeted = cx.ui.menu_chat.as_ref() == Some(&session.id);
-            layer.clipped_rounded_rect(rect, 12. * s,
-                color(if targeted { 0x35415a } else if selected { 0x303a66 } else { 0x0e141b }), clip);
-            let control = &mut self.controls.place(Choice::Select(session.id.clone()), rect, clip, false).control;
-            control.corners = Some([12. * s; 4]);
-            control.highlight(layer, cx.ui, false);
-            let rect = crate::render::intersect(rect, clip);
+        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.settings_hit, "", Some((Icon::Gear, 22.)), ButtonStyle::Quiet, s);
+        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.new_chat_hit, "New chat", None, ButtonStyle::Primary, s);
 
-            let unread = cx.model.unread(session);
-            let title = if cx.model.is_draft(&session.id) {
+        // Project tabs
+        for tab in &layout.tabs {
+            let selected = tab.project_id == self.controller.account.selected_project;
+            self.ui.interact.highlight(layer, tab.hit.key, tab.rect, tab.hit.corners, layout.tabs_bounds, true, false);
+            let label = Rect::new(tab.rect.x + 8. * s, tab.rect.y + 8. * s, tab.rect.width - 24. * s, 18. * s);
+            self.services.renderer.clipped_label(
+                layer,
+                &tab.name,
+                label,
+                13. * s,
+                color(if selected { 0x67d4ff } else { 0xb7c2ce }),
+                selected,
+                intersect(label, layout.tabs_bounds),
+            );
+            if self.controller.project_unread(&tab.project_id) {
+                layer.clipped_rounded_rect(
+                    Rect::new(tab.rect.x + tab.rect.width - 12. * s, tab.rect.y + 14. * s, 5. * s, 5. * s),
+                    3. * s,
+                    color(0x67d4ff),
+                    layout.tabs_bounds,
+                );
+            }
+            if selected {
+                layer.clipped_rounded_rect(
+                    Rect::new(tab.rect.x + 8. * s, tab.rect.y + tab.rect.height - 3. * s, tab.rect.width - 16. * s, 3. * s),
+                    1.5 * s,
+                    color(0x67d4ff),
+                    layout.tabs_bounds,
+                );
+            }
+        }
+        if let Some((add_r, hit)) = &layout.add_tab {
+            self.ui.interact.highlight(layer, hit.key, *add_r, hit.corners, layout.tabs_bounds, true, false);
+            self.services.renderer.clipped_label(
+                layer,
+                "+",
+                Rect::new(add_r.x + 10. * s, add_r.y + 3. * s, 24. * s, 28. * s),
+                22. * s,
+                color(0x67d4ff),
+                false,
+                layout.tabs_bounds,
+            );
+        }
+        layer.rect(Rect::new(layout.tabs_bounds.x, layout.tabs_bounds.y + layout.tabs_bounds.height, layout.tabs_bounds.width, s), color(0x2a3541));
+
+        // Chat rows
+        let menu_chat = self.modal.as_ref().and_then(|m| m.menu_chat().map(str::to_owned));
+        for row in &layout.rows {
+            let session = &row.session;
+            let selected = self.controller.account.selected.as_ref() == Some(&session.id);
+            let targeted = menu_chat.as_deref() == Some(session.id.as_str());
+            layer.clipped_rounded_rect(
+                row.rect,
+                12. * s,
+                color(if targeted { 0x35415a } else if selected { 0x303a66 } else { 0x0e141b }),
+                layout.list_clip,
+            );
+            self.ui.interact.highlight(layer, row.hit.key, row.rect, row.hit.corners, layout.list_clip, true, false);
+            let rect = intersect(row.rect, layout.list_clip);
+            let y = row.rect.y;
+            let unread = self.controller.unread(session);
+            let title = if self.controller.is_draft(&session.id) {
                 "New chat"
             } else if session.title.is_empty() {
                 "Unnamed chat"
             } else {
                 &session.title
             };
-            cx.services.renderer.clipped_label(
+            self.services.renderer.clipped_label(
                 layer,
                 title,
                 Rect::new(rect.x + 12. * s, y + 10. * s, rect.width - 56. * s, 22. * s),
                 16. * s,
                 color(0xe5eaf0),
                 unread || selected,
-                clip,
+                layout.list_clip,
             );
             if let Some(model) = &session.model {
-                cx.services.renderer.clipped_label(
+                self.services.renderer.clipped_label(
                     layer,
                     &format!("{}/{}", model.provider, model.model_id),
                     Rect::new(rect.x + 12. * s, y + 38. * s, rect.width - 24. * s, 18. * s),
                     12. * s,
                     color(0xb7c2ce),
                     false,
-                    clip,
+                    layout.list_clip,
                 );
             }
             let status = format!(
                 "{}{}",
                 if unread { "●  " } else { "" },
-                if cx.model.quick_start(&session.id)
+                if self.controller.quick_start(&session.id)
                     && !matches!(session.status, SessionStatus::Running | SessionStatus::Error)
-                    && !cx.model.chats.get(&session.id).is_some_and(|c| c.feed.queue.paused) {
+                    && !self.controller.chats.get(&session.id).is_some_and(|c| c.feed.queue.paused)
+                {
                     ""
                 } else {
                     match session.status {
                         SessionStatus::Running => "Working",
                         SessionStatus::Error => "Error",
-                        _ if cx.model.chats.get(&session.id).is_some_and(|c| c.feed.queue.paused) => "Paused",
+                        _ if self.controller.chats.get(&session.id).is_some_and(|c| c.feed.queue.paused) => "Paused",
                         SessionStatus::Idle => "Ready",
                         SessionStatus::Sleeping => "Sleeping",
                     }
                 }
             );
-            cx.services.renderer.clipped_label(
+            self.services.renderer.clipped_label(
                 layer,
                 &status,
                 Rect::new(rect.x + 12. * s, y + 58. * s, rect.width - 24. * s, 18. * s),
                 12. * s,
                 color(if session.status == SessionStatus::Running { 0x67d4ff } else { 0x82909f }),
                 false,
-                clip,
+                layout.list_clip,
             );
-            let ring = Rect::new(rect.x + rect.width - 33. * s, y + 11. * s, 18. * s, 18. * s);
-            let (ratio, tint) = cx.model.cache_ttl(session).meter();
-            cx.services.renderer.clipped_icon(layer, Icon::CacheTtl(ratio), ring, tint, clip);
-            let target = crate::render::intersect(Rect::new(ring.x - 7. * s, ring.y - 7. * s, 32. * s, 32. * s), clip);
-            if target.height > 0. {
-                let info = Info::CacheTtl(session.id.clone());
-                let control = &mut self.controls.place(Choice::Info(info.clone()), target, clip, true).control;
-                control.info = Some(info);
-                control.highlight(layer, cx.ui, false);
+            let (ratio, tint) = self.controller.cache_ttl(session).meter();
+            self.services.renderer.clipped_icon(layer, Icon::CacheTtl(ratio), row.ttl_ring, tint, layout.list_clip);
+            if let Some(ttl_hit) = &row.ttl_hit {
+                self.ui.interact.highlight(layer, ttl_hit.key, ttl_hit.rect, ttl_hit.corners, layout.list_clip, true, false);
+                if let Some(info) = &ttl_hit.info {
+                    self.sidebar.hints.push((ttl_hit.rect, info.clone()));
+                }
             }
         }
-        if self.scroll.max == 0.
-            && !cx.model.account.sessions.iter().any(|c| c.project_id == cx.model.account.selected_project)
+        if layout.list_max == 0.
+            && !self.controller.account.sessions.iter().any(|c| c.project_id == self.controller.account.selected_project)
         {
-            cx.services.renderer.clipped_label(
+            self.services.renderer.clipped_label(
                 layer,
                 "No chats in this topic yet",
-                Rect::new(b.x + 20. * s, clip.y + 20. * s, b.width - 40. * s, 40. * s),
+                Rect::new(b.x + 20. * s, layout.list_clip.y + 20. * s, b.width - 40. * s, 40. * s),
                 13. * s,
                 color(0x82909f),
                 false,
-                clip,
+                layout.list_clip,
             );
         }
-        self.scroll.paint(layer, cx);
-        self.controls.finish(cx);
-    }
-}
-impl Widget for ProjectTabs {
-    fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
-        self.scroll.update(dt, cx);
-        if let Some((TopicChoice::Select(id), point)) = self.controls.held(cx) {
-            self.scroll.stop();
-            cx.ui.capture = None;
-            cx.project_menu(&id, point);
-        }
-    }
-    fn owns(&self, target: Target, model: &Controller, _ui: &UiState) -> bool {
-        self.scroll.target == target
-            || self.controls.items.iter().any(|(_, b, choice)| {
-                b.control.target == target
-                    && b.control.rect.is_some()
-                    && match choice {
-                        TopicChoice::Select(id) => model.account.projects.iter().any(|p| &p.id == id),
-                        TopicChoice::New => true,
-                    }
-            })
+        self.sidebar.scroll.paint(layer, layout.list_clip, s, &self.ui.interact, key_pair(&"sb-scroll", &0u8));
     }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if let Some((TopicChoice::Select(id), point)) = self.controls.context(event, cx) {
-            self.scroll.stop();
-            cx.ui.capture = None;
-            cx.project_menu(&id, point);
+    pub(super) fn route_sidebar(&mut self, bounds: Rect, event: &Event<'_>) -> bool {
+        let layout = layout_sidebar(self, bounds);
+        let s = self.ui.scale;
+        let list_scroll_key = key_pair(&"sb-scroll", &0u8);
+        let tab_scroll_key = key_pair(&"sb-tab-scroll", &0u8);
+
+        if self.sidebar.scroll.bar_event(layout.list_clip, s, list_scroll_key, event, &mut self.ui.interact) {
             return true;
         }
-        let (handled, choice) = self.controls.event(event, cx);
-        match choice {
-            Some(TopicChoice::Select(id)) => cx.ui.requests.push_back(Request::Project(id)),
-            Some(TopicChoice::New) => cx.ui.requests.push_back(Request::Modal(ModalSpec::Topic(TopicEdit::New))),
-            None => {}
+
+        // Project tabs
+        let mut tab_hits: Vec<ButtonHit<Choice>> = layout.tabs.iter().map(|t| t.hit.clone()).collect();
+        if let Some((_, add_hit)) = &layout.add_tab {
+            tab_hits.push(add_hit.clone());
         }
-        self.scroll.event(event, handled, cx)
-    }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        let b = frame.bounds;
-        let layer = &mut *frame.layer;
-        self.scroll.rect = b;
-        self.controls.begin();
-        let s = cx.ui.scale;
-        let projects = &cx.model.account.projects;
-        let style = sanscale::Style {
-            chain: cx.services.renderer.faces.prose[1],
-            wrap_em: None,
-            align: sanscale::Align::Left,
-            line_spacing: 1.,
-        };
-        let widths = projects
-            .iter()
-            .map(|p| {
-                let text = cx
-                    .services
-                    .renderer
-                    .text
-                    .shape_transient(&p.name, &style)
-                    .map_or(70. * s, |block| cx.services.renderer.text.measure(block).width_em() * 13. * s);
-                (text + 24. * s).clamp(56. * s, 220. * s)
-            })
-            .collect::<Vec<_>>();
-        self.scroll.max = (widths.iter().sum::<f32>() + 40. * s - b.width).max(0.);
-        let selected_position = projects.iter().position(|p| p.id == cx.model.account.selected_project);
-        if self.revealed != cx.model.account.selected_project || self.revealed_position != selected_position {
-            // A selected topic may jump left when a chat inside it is bumped.
-            // Keep it in view without undoing intentional scrolling on every frame.
-            self.revealed = cx.model.account.selected_project.clone();
-            self.revealed_position = selected_position;
-            if let Some(i) = selected_position {
-                let left = widths[..i].iter().sum::<f32>();
-                let right = left + widths[i];
-                if left < self.scroll.value {
-                    self.scroll.value = left;
-                } else if right > self.scroll.value + b.width {
-                    self.scroll.value = right - b.width;
+        if let Some((Choice::TopicSelect(id), point)) = context_hit(&tab_hits, event, &self.ui.interact) {
+            self.sidebar.projects_scroll.stop();
+            self.ui.interact.pressed = None;
+            let menu = Menu::project_menu(&id, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
+            return true;
+        }
+        let (tab_handled, tab_clicked, _) = route_buttons(&tab_hits, event, s, &mut self.ui.interact);
+        if let Some(choice) = tab_clicked {
+            match choice {
+                Choice::TopicSelect(id) => {
+                    let result = self.navigate_project(&id);
+                    self.report(result);
                 }
+                Choice::TopicNew => {
+                    let result = self.open_modal(ModalSpec::Topic(TopicEdit::New));
+                    self.report(result);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.sidebar.projects_scroll.event(layout.tabs_bounds, s, tab_scroll_key, event, tab_handled, &mut self.ui.interact) {
+            return true;
+        }
+
+        // Chat rows & sidebar header buttons (TTL hits after chat rows so TTL wins!)
+        let chat_only: Vec<ButtonHit<Choice>> = layout.rows.iter().map(|r| r.hit.clone()).collect();
+        if let Some((Choice::Select(id), point)) = context_hit(&chat_only, event, &self.ui.interact) {
+            self.sidebar.scroll.stop();
+            self.ui.interact.pressed = None;
+            let menu = Menu::chat_menu(&id, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
+            return true;
+        }
+        let mut all_hits = vec![layout.conn_hit, layout.settings_hit, layout.new_chat_hit];
+        for row in layout.rows {
+            all_hits.push(row.hit);
+            if let Some(ttl) = row.ttl_hit {
+                all_hits.push(ttl);
             }
         }
-        self.scroll.value = self.scroll.value.clamp(0., self.scroll.max);
-        let mut x = b.x + 4. * s - self.scroll.value;
-        for (p, w) in projects.iter().zip(widths) {
-            let r = Rect::new(x, b.y, w, b.height);
-            let hit = crate::render::intersect(r, b);
-            if hit.width > 0. {
-                let selected = p.id == cx.model.account.selected_project;
-                let control = &mut self.controls.place(TopicChoice::Select(p.id.clone()), r, b, false).control;
-                control.corners = Some([4. * s; 4]);
-                control.highlight(layer, cx.ui, false);
-                let label = Rect::new(x + 8. * s, b.y + 8. * s, w - 24. * s, 18. * s);
-                cx.services.renderer.clipped_label(
-                    layer,
-                    &p.name,
-                    label,
-                    13. * s,
-                    color(if selected { 0x67d4ff } else { 0xb7c2ce }),
-                    selected,
-                    crate::render::intersect(label, b),
-                );
-                if cx.model.project_unread(&p.id) {
-                    layer.clipped_rounded_rect(
-                        Rect::new(x + w - 12. * s, b.y + 14. * s, 5. * s, 5. * s),
-                        3. * s,
-                        color(0x67d4ff),
-                        b,
-                    );
-                }
-                if selected {
-                    layer.clipped_rounded_rect(
-                        Rect::new(x + 8. * s, b.y + b.height - 3. * s, w - 16. * s, 3. * s),
-                        1.5 * s,
-                        color(0x67d4ff),
-                        b,
-                    );
-                }
+        let (btn_handled, clicked, tip) = route_buttons(&all_hits, event, s, &mut self.ui.interact);
+        if let Some((info, rect)) = tip {
+            if matches!(event, Event::Hover(_)) {
+                self.ui.hint = Some((rect, info));
+            } else {
+                self.tooltips.pin(info, rect);
+                self.ui.dirty = true;
             }
-            x += w;
         }
-        let add = Rect::new(x, b.y, 36. * s, b.height);
-        let hit = crate::render::intersect(add, b);
-        if hit.width > 0. {
-            let control = &mut self.controls.place(TopicChoice::New, add, b, false).control;
-            control.corners = Some([8. * s; 4]);
-            control.highlight(layer, cx.ui, false);
-            cx.services.renderer.clipped_label(
-                layer,
-                "+",
-                Rect::new(x + 10. * s, b.y + 3. * s, 24. * s, 28. * s),
-                22. * s,
-                color(0x67d4ff),
-                false,
-                b,
-            );
+        if let Some(choice) = clicked {
+            match choice {
+                Choice::Select(id) => {
+                    let result = self.navigate_chat(&id);
+                    self.report(result);
+                }
+                Choice::New => {
+                    let result = self.new_chat();
+                    self.report(result);
+                }
+                Choice::Settings => {
+                    let result = self.open_modal(ModalSpec::Settings(SettingsTab::Connection));
+                    self.report(result);
+                }
+                Choice::ConnectionInfo => {
+                    if let Some((rect, info)) = self.sidebar.hints.iter().find(|(_, i)| *i == Info::Connection).cloned() {
+                        self.tooltips.pin(info, rect);
+                        self.ui.dirty = true;
+                    }
+                }
+                Choice::CacheTtl(id) => {
+                    let target = Info::CacheTtl(id);
+                    if let Some((rect, info)) = self.sidebar.hints.iter().find(|(_, i)| *i == target).cloned() {
+                        self.tooltips.pin(info, rect);
+                        self.ui.dirty = true;
+                    }
+                }
+                _ => {}
+            }
         }
-        layer.rect(Rect::new(b.x, b.y + b.height, b.width, s), color(0x2a3541));
-        self.controls.finish(cx);
+        self.sidebar.scroll.event(layout.list_clip, s, list_scroll_key, event, btn_handled, &mut self.ui.interact)
     }
 }

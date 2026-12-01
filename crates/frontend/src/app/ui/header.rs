@@ -1,116 +1,114 @@
-use super::controls::{ButtonStyle, Control, Controls};
-use super::{Context, Controller, Event, Frame, Id, Request, Target, UiState, Widget};
-use crate::{icons::Icon, render::color};
+use super::kit::{ButtonHit, ButtonStyle, context_hit, held_hit, key_pair, paint_button, route_buttons};
+use super::{Event, Menu, ModalSpec};
+use crate::{
+    app::App,
+    icons::Icon,
+    render::{Layer, color},
+};
 use sanscale::Rect;
 use tau_net::*;
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum Choice {
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Choice {
+    Title,
     Back,
     Attachments,
     Files,
     Abort,
-    Queue(QueueOperation),
+    Resume(Option<String>),
 }
-pub(in crate::app) struct Header {
-    pub controls: Controls<Choice>,
-    pub title: Control,
-    pub attachments_open: bool,
-}
-impl Header {
-    pub fn new() -> Self {
-        let id = Id::new();
-        Self { controls: Controls::new(id), title: Control::new(id, false), attachments_open: false }
-    }
-    pub fn hide(&mut self) {
-        self.controls.begin();
-        self.title.rect = None;
-    }
-}
-impl Widget for Header {
-    fn update(&mut self, _dt: f32, cx: &mut Context<'_>) {
-        if let Some(point) = self.title.held(cx)
-            && let Some(session) = cx.model.account.selected.clone()
-        {
-            cx.ui.capture = None;
-            cx.chat_menu(&session, point);
-        }
-    }
-    fn owns(&self, target: Target, _model: &Controller, _ui: &UiState) -> bool {
-        self.title.target == target && self.title.rect.is_some() || self.controls.owns(target)
-    }
 
-    fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if matches!(event,Event::Context(p) if self.title.contains(*p))
-            || matches!(event, Event::Up { .. })
-                && cx.ui.capture.is_some_and(|c| {
-                    c.target == self.title.target && c.touch && !c.dragged && c.started.elapsed().as_millis() >= 450
-                })
-        {
-            let point = if let Event::Context(p) = event { *p } else { cx.ui.capture.unwrap().point };
-            cx.ui.capture = None;
-            if let Some(session) = cx.model.account.selected.clone() {
-                cx.chat_menu(&session, point);
-            }
-            return true;
-        }
-        let (handled, choice) = self.controls.event(event, cx);
-        if let Some(choice) = choice {
-            match choice {
-                Choice::Back => cx.ui.requests.push_back(Request::Back),
-                Choice::Attachments => cx.ui.requests.push_back(Request::Attachments(!self.attachments_open)),
-                Choice::Files => cx.ui.requests.push_back(Request::Files),
-                Choice::Abort => {
-                    if let Some(session_id) = cx.model.account.selected.clone() {
-                        let result = cx.model.control(ClientCommand::Abort { session_id });
-                        cx.report(result);
-                    }
-                }
-                Choice::Queue(operation) => {
-                    if let Some(session_id) = cx.model.account.selected.clone() {
-                        let generation = cx.model.chats[&session_id].feed.generation.clone();
-                        let result =
-                            cx.model.control(ClientCommand::QueueControl { session_id, generation, operation });
-                        cx.report(result);
-                    }
-                }
-            }
-            return true;
-        }
-        if handled { return true; }
-        let handled = self.title.handle(event, cx, false);
-        if self.title.take_click() && let Some(session) = cx.model.account.sessions.iter()
-            .find(|s| Some(&s.id) == cx.model.account.selected.as_ref() && s.status == SessionStatus::Error) {
-            cx.model.notice = Some(session.detail.as_deref().unwrap_or("The agent stopped without an error detail").into());
-        }
-        handled
+struct HeaderLayout {
+    title_rect: Rect,
+    hits: Vec<(ButtonHit<Choice>, Option<(Icon, f32)>, &'static str, ButtonStyle)>,
+}
+
+fn layout_header(app: &App, bounds: Rect) -> Option<(String, HeaderLayout)> {
+    let session = app.controller.account.selected.clone()?;
+    if !app.controller.chats.contains_key(&session) {
+        return None;
     }
-    fn visit_perframe(&mut self, frame: &mut Frame<'_>, cx: &mut Context<'_>) {
-        self.controls.begin();
-        let Some(session) = cx.model.account.selected.clone() else {
-            return;
+    let s = app.ui.scale;
+    let wide = app.ui.size.0 as f32 / s >= 760.;
+    let header = Rect::new(bounds.x, bounds.y, bounds.width, 56. * s);
+    let summary = app.controller.account.sessions.iter().find(|s| s.id == session);
+    let running = summary.is_some_and(|s| s.status == SessionStatus::Running);
+    let queue = &app.controller.chats[&session].feed.queue;
+    let paused = queue.paused;
+    let connected = app.controller.epoch.is_some();
+    let title_x = bounds.x + if wide { 14. * s } else { 64. * s };
+    let title_width = (bounds.x + bounds.width - if running || paused { 152. * s } else { 108. * s } - title_x).max(1.);
+    let title_rect = Rect::new(title_x, bounds.y, title_width, header.height);
+
+    let mut hits = vec![(
+        ButtonHit::rounded(Choice::Title, key_pair(&"hdr", &Choice::Title), title_rect, bounds, 0., true),
+        None,
+        "",
+        ButtonStyle::Quiet,
+    )];
+    if !wide {
+        let r = Rect::new(bounds.x + 8. * s, header.y + (header.height - 40. * s) / 2., 40. * s, 40. * s);
+        hits.push((ButtonHit::pill(Choice::Back, key_pair(&"hdr", &Choice::Back), r, bounds, true), None, "‹", ButtonStyle::Tonal));
+    }
+    let att_r = Rect::new(
+        bounds.x + bounds.width - if running || paused { 96. * s } else { 52. * s },
+        header.y + (header.height - 40. * s) / 2.,
+        40. * s,
+        40. * s,
+    );
+    hits.push((
+        ButtonHit::pill(Choice::Attachments, key_pair(&"hdr", &Choice::Attachments), att_r, bounds, true),
+        Some((Icon::Attachments, 22.)),
+        "",
+        if app.attachments.show { ButtonStyle::Primary } else { ButtonStyle::Tonal },
+    ));
+    if running || paused {
+        let r = Rect::new(bounds.x + bounds.width - 52. * s, header.y + (header.height - 40. * s) / 2., 40. * s, 40. * s);
+        let (icon, choice) = if running {
+            (Icon::Stop, Choice::Abort)
+        } else {
+            (Icon::Play, Choice::Resume(queue.run_id.clone()))
         };
-        let s = cx.ui.scale;
-        let b = frame.bounds;
-        let chrome = &mut *frame.layer;
-        let wide = cx.ui.size.0 as f32 / s >= 760.;
-        let header = Rect::new(b.x, b.y, b.width, 56. * s);
-        chrome.rect(header, color(0x0e141b));
-        chrome.rect(Rect::new(b.x, b.y + 56. * s, b.width, s), color(0x2a3541));
-        if !wide {
-            self.controls.button(
-                cx,
-                chrome,
-                Rect::new(b.x + 8. * s, header.y + (header.height - 40. * s) / 2., 40. * s, 40. * s),
-                "‹",
-                Choice::Back,
-                ButtonStyle::Tonal,
-                frame.clip,
-            );
+        let key = key_pair(&"hdr", &choice);
+        hits.push((ButtonHit::pill(choice, key, r, bounds, connected), Some((icon, 20.)), "", ButtonStyle::Tonal));
+    }
+    let files_r = Rect::new(
+        bounds.x + bounds.width - if running || paused { 140. * s } else { 96. * s },
+        header.y + (header.height - 40. * s) / 2.,
+        40. * s,
+        40. * s,
+    );
+    hits.push((
+        ButtonHit::pill(Choice::Files, key_pair(&"hdr", &Choice::Files), files_r, bounds, true),
+        Some((Icon::Folder, 22.)),
+        "",
+        ButtonStyle::Tonal,
+    ));
+    Some((session, HeaderLayout { title_rect, hits }))
+}
+
+impl App {
+    pub(super) fn update_header(&mut self, bounds: Rect) {
+        let Some((session, layout)) = layout_header(self, bounds) else { return; };
+        let title_hits = &layout.hits[..1];
+        let hits: Vec<_> = title_hits.iter().map(|(h, ..)| h.clone()).collect();
+        if let Some((Choice::Title, point)) = held_hit(&hits, &self.ui.interact) {
+            self.ui.interact.pressed = None;
+            let menu = Menu::chat_menu(&session, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
         }
-        let title_x = b.x + if wide { 14. * s } else { 64. * s };
-        let summary = cx.model.account.sessions.iter().find(|s| s.id == session).cloned();
-        let running = summary.as_ref().is_some_and(|s| s.status == SessionStatus::Running);
-        let queue = &cx.model.chats[&session].feed.queue;
+    }
+    pub(super) fn paint_header(&mut self, layer: &mut Layer, bounds: Rect) {
+        let Some((session, layout)) = layout_header(self, bounds) else { return; };
+        let s = self.ui.scale;
+        layer.rect(Rect::new(bounds.x, bounds.y, bounds.width, 56. * s), color(0x0e141b));
+        layer.rect(Rect::new(bounds.x, bounds.y + 56. * s, bounds.width, s), color(0x2a3541));
+
+        let title_hit = &layout.hits[0].0;
+        self.ui.interact.highlight(layer, title_hit.key, title_hit.rect, [0.; 4], bounds, true, false);
+        let summary = self.controller.account.sessions.iter().find(|s| s.id == session);
+        let running = summary.is_some_and(|s| s.status == SessionStatus::Running);
+        let queue = &self.controller.chats[&session].feed.queue;
         let paused = queue.paused;
         let run_hint = match queue.control.as_ref().map(|c| (c.action.as_str(), c.status.as_str())) {
             Some(("prefix", "waiting")) => "Run-through pending",
@@ -118,110 +116,105 @@ impl Widget for Header {
             Some(("prefix", "applied")) => "Finishing run-through",
             _ => "Working",
         };
-        let failed = summary.as_ref().is_some_and(|s| s.status == SessionStatus::Error);
-        let sync_failed = cx.model.sync_error.is_some();
-        let connected = cx.model.epoch.is_some();
-        let title_width = (b.x + b.width - if running || paused { 152. * s } else { 108. * s } - title_x).max(1.);
-        self.title.rect = Some(Rect::new(title_x, b.y, title_width, header.height));
-        self.title.clip = frame.clip;
-        self.title.highlight(chrome, cx.ui, false);
+        let failed = summary.is_some_and(|s| s.status == SessionStatus::Error);
+        let sync_failed = self.controller.sync_error.is_some();
+        let connected = self.controller.epoch.is_some();
         let title = summary
-            .as_ref()
             .map(|s| {
-                if cx.model.is_draft(&session) {
-                    "New chat"
-                } else if s.title.is_empty() {
-                    "Unnamed chat"
-                } else {
-                    &s.title
-                }
+                if self.controller.is_draft(&session) { "New chat" }
+                else if s.title.is_empty() { "Unnamed chat" }
+                else { &s.title }
             })
             .unwrap_or("Chat");
-        cx.services.renderer.label(
-            chrome,
+        self.services.renderer.label(
+            layer,
             title,
-            Rect::new(title_x, b.y + 8. * s, title_width, 22. * s),
+            Rect::new(layout.title_rect.x, bounds.y + 8. * s, layout.title_rect.width, 22. * s),
             16. * s,
             color(0xe5eaf0),
             true,
         );
-        cx.services.renderer.label(
-            chrome,
-            if cx.model.epoch.is_none() {
-                "Offline"
-            } else if sync_failed {
-                "Sync error · open Settings"
-            } else if cx.model.quick_start(&session) && !failed && !running && !paused {
-                ""
-            } else if failed {
-                summary.as_ref().and_then(|s| s.detail.as_deref()).unwrap_or("Error · tap for details")
-            } else if running {
-                summary.as_ref().and_then(|s| s.detail.as_deref()).unwrap_or(run_hint)
-            } else if paused {
-                "Paused · resume needed"
-            } else {
-                "Ready"
-            },
-            Rect::new(title_x, b.y + 30. * s, title_width, 18. * s),
+        let subtitle = if !connected {
+            "Offline"
+        } else if sync_failed {
+            "Sync error · open Settings"
+        } else if self.controller.quick_start(&session) && !failed && !running && !paused {
+            ""
+        } else if failed {
+            summary.and_then(|s| s.detail.as_deref()).unwrap_or("Error · tap for details")
+        } else if running {
+            summary.and_then(|s| s.detail.as_deref()).unwrap_or(run_hint)
+        } else if paused {
+            "Paused · resume needed"
+        } else {
+            "Ready"
+        };
+        let sub_color = if !connected {
+            self.controller.health.color(std::time::Instant::now())
+        } else if sync_failed || failed {
+            0xf87171
+        } else if paused && !running {
+            0xfbbf24
+        } else {
+            0x4ade80
+        };
+        self.services.renderer.label(
+            layer,
+            subtitle,
+            Rect::new(layout.title_rect.x, bounds.y + 30. * s, layout.title_rect.width, 18. * s),
             12. * s,
-            color(if !connected { cx.model.health.color(std::time::Instant::now()) } else if sync_failed || failed { 0xf87171 } else if paused && !running { 0xfbbf24 } else { 0x4ade80 }),
+            color(sub_color),
             false,
         );
-        self.controls.icon(
-            cx,
-            chrome,
-            Rect::new(
-                b.x + b.width - if running || paused { 96. * s } else { 52. * s },
-                header.y + (header.height - 40. * s) / 2.,
-                40. * s,
-                40. * s,
-            ),
-            Icon::Attachments,
-            22.,
-            Choice::Attachments,
-            if self.attachments_open { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-            true,
-            frame.clip,
-        );
-        if running || paused {
-            let (icon, action) = if running {
-                (Icon::Stop, Choice::Abort)
-            } else {
-                (
-                    Icon::Play,
-                    Choice::Queue(QueueOperation::Resume {
-                        run_id: cx.model.chats[&session].feed.queue.run_id.clone(),
-                    }),
-                )
-            };
-            self.controls.icon(
-                cx,
-                chrome,
-                Rect::new(b.x + b.width - 52. * s, header.y + (header.height - 40. * s) / 2., 40. * s, 40. * s),
-                icon,
-                20.,
-                action,
-                ButtonStyle::Tonal,
-                connected,
-                frame.clip,
-            );
+        for (hit, icon, label, style) in &layout.hits[1..] {
+            paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, *icon, *style, s);
         }
-        self.controls.icon(
-            cx,
-            chrome,
-            Rect::new(
-                b.x + b.width - if running || paused { 140. * s } else { 96. * s },
-                header.y + (header.height - 40. * s) / 2.,
-                40. * s,
-                40. * s,
-            ),
-            Icon::Folder,
-            22.,
-            Choice::Files,
-            ButtonStyle::Tonal,
-            true,
-            frame.clip,
-        );
-        self.controls.finish(cx);
+    }
+    pub(super) fn route_header(&mut self, bounds: Rect, event: &Event<'_>) -> bool {
+        let Some((session, layout)) = layout_header(self, bounds) else { return false; };
+        let title_hit = vec![layout.hits[0].0.clone()];
+        if let Some((Choice::Title, point)) = context_hit(&title_hit, event, &self.ui.interact) {
+            self.ui.interact.pressed = None;
+            let menu = Menu::chat_menu(&session, point, &self.controller);
+            let _ = self.open_modal(ModalSpec::Menu(menu));
+            return true;
+        }
+        let all_hits: Vec<_> = layout.hits.into_iter().map(|(h, ..)| h).collect();
+        let (handled, clicked, _) = route_buttons(&all_hits, event, self.ui.scale, &mut self.ui.interact);
+        if let Some(choice) = clicked {
+            match choice {
+                Choice::Back => self.go_back(),
+                Choice::Attachments => {
+                    let show = !self.attachments.show;
+                    let result = self.set_attachments(show);
+                    self.report(result);
+                }
+                Choice::Files => {
+                    let result = self.open_files();
+                    self.report(result);
+                }
+                Choice::Abort => {
+                    let result = self.controller.control(ClientCommand::Abort { session_id: session });
+                    self.report(result);
+                }
+                Choice::Resume(run_id) => {
+                    let generation = self.controller.chats[&session].feed.generation.clone();
+                    let result = self.controller.control(ClientCommand::QueueControl {
+                        session_id: session,
+                        generation,
+                        operation: QueueOperation::Resume { run_id },
+                    });
+                    self.report(result);
+                }
+                Choice::Title => {
+                    if let Some(s) = self.controller.account.sessions.iter().find(|s| s.id == session && s.status == SessionStatus::Error) {
+                        self.controller.notice = Some(s.detail.as_deref().unwrap_or("The agent stopped without an error detail").into());
+                        self.ui.dirty = true;
+                    }
+                }
+            }
+            return true;
+        }
+        handled
     }
 }
