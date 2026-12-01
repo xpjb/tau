@@ -631,7 +631,7 @@ dependencies = [
 [[package]]
 name = "chad"
 version = "0.3.0"
-source = "git+https://github.com/xpjb/chad?rev=94c66cfd2533c092c443bff589b6fc025e857898#94c66cfd2533c092c443bff589b6fc025e857898"
+source = "git+https://github.com/xpjb/chad?rev=17e142cfc04b1008c19af5ed656e2dc19299b57e#17e142cfc04b1008c19af5ed656e2dc19299b57e"
 dependencies = [
  "console_error_panic_hook",
  "console_log",

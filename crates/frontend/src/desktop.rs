@@ -5,15 +5,17 @@ use crate::{
 };
 use chad::winit::{
     cursor::CursorIcon,
+    data_transfer::{DataTransferId, TypeHint},
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ButtonSource, ElementState, Ime, MouseButton, PointerKind, PointerSource, WindowEvent},
+    event_loop::{AsyncRequestSerial, DndAction},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, UserAttentionType},
 };
 use chad::{ChadApp, Config, Ctx, wgpu};
 use sanscale::Vec2;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Instant,
@@ -44,6 +46,7 @@ pub(crate) struct Desktop {
     attention_identity: String,
     seen_finished: HashMap<String, u64>,
     attention_requested: bool,
+    pending_drops: HashSet<(DataTransferId, AsyncRequestSerial)>,
 }
 fn root() -> PathBuf {
     if let Some(path) = std::env::var_os("TAU2_DATA_DIR") {
@@ -108,6 +111,7 @@ impl Desktop {
             attention_identity,
             seen_finished: HashMap::new(),
             attention_requested: false,
+            pending_drops: HashSet::new(),
         })
     }
 }
@@ -125,7 +129,8 @@ impl ChadApp for Desktop {
         }
         let recorded_input = match event {
             WindowEvent::PointerMoved { .. } | WindowEvent::PointerButton { .. } | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_) => living_telemetry::input_received(),
+            | WindowEvent::MouseWheel { .. } | WindowEvent::Ime(_)
+            | WindowEvent::DragDropped { .. } | WindowEvent::DataTransferReceived { .. } => living_telemetry::input_received(),
             _ => false,
         };
         let force_state = matches!(event, WindowEvent::Focused(_) | WindowEvent::Occluded(_));
@@ -287,6 +292,44 @@ impl ChadApp for Desktop {
                     && !text.chars().any(char::is_control)
                 {
                     self.app.input(text);
+                }
+            }
+            WindowEvent::DragEntered { id, .. } => {
+                if let Some(el) = ctx.event_loop()
+                    && el.data_transfer(*id).is_ok_and(|t| t.has_type(&TypeHint::UriList))
+                {
+                    let _ = el.set_valid_dnd_actions(*id, &[DndAction::Copy]);
+                }
+            }
+            WindowEvent::DragDropped { id, .. } => {
+                if let Some(el) = ctx.event_loop()
+                    && let Ok(serial) = el.fetch_data_transfer(*id, &TypeHint::UriList)
+                {
+                    self.pending_drops.insert((*id, serial));
+                }
+            }
+            WindowEvent::DragLeft { id } => {
+                self.pending_drops.retain(|(drop_id, _)| drop_id != id);
+            }
+            WindowEvent::DataTransferReceived { id, serial, value }
+                if self.pending_drops.contains(&(*id, *serial)) =>
+            {
+                match value.try_as_uris() {
+                    Ok(uris) => {
+                        self.pending_drops.remove(&(*id, *serial));
+                        for uri in uris {
+                            if let Ok(url) = url::Url::parse(&uri)
+                                && let Ok(path) = url.to_file_path()
+                            {
+                                let result = self.app.controller.attach(&path, None);
+                                self.app.report(result);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        self.pending_drops.remove(&(*id, *serial));
+                    }
                 }
             }
             WindowEvent::Focused(false) => {
