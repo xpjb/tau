@@ -165,8 +165,9 @@ use crate::store::LocalChat;
 
 
 pub(crate) fn is_detail_event(event: &Event) -> bool {
-    event.attachment.is_none() && (event.kind == EventKind::Tool || event.role == EventRole::Tool
-        || event.kind == EventKind::Thinking && event.stop_reason.as_deref() == Some("error"))
+    event.attachment.is_none()
+        && (matches!(event.kind, EventKind::Thinking | EventKind::Tool)
+            || event.role == EventRole::Tool)
 }
 
 pub(crate) fn detail_group_state(group: &[&Event], local: &LocalChat) -> (String,bool) {
