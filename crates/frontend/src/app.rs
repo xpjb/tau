@@ -46,16 +46,6 @@ impl Info {
     }
 }
 
-struct Pointer {
-    id: u64,
-    start: Vec2,
-    last: Vec2,
-    at: Instant,
-    started: Instant,
-    dragged: bool,
-    touch: bool,
-}
-
 pub enum PlatformAction {
     Haptic,
     Copy(String),

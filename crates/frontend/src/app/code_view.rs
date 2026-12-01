@@ -75,147 +75,76 @@ impl View {
             identity: model.identity.clone(),
             lineage: model.account.source_lineage.clone(),
             session,
-            generation: 0,
-            subscribed: false,
-            seen: None,
-            path: None,
-            directory: None,
-            parent: None,
-            search_root: None,
+            generation: 0, subscribed: false, seen: None,
+            path: None, directory: None, parent: None, search_root: None,
             operation: FileOperation::List { after: None },
-            search: None,
-            index_root: None,
-            index_seen: None,
+            search: None, index_root: None, index_seen: None,
             matcher: tau_code_viewer::finder::Matcher::new(model.file_wake()),
-            matches: None,
-            match_generation: 0,
-            retained_row: None,
+            matches: None, match_generation: 0, retained_row: None,
             highlighter: tau_code_viewer::finder::Finder::new(""),
-            show_hidden: false,
-            search_from_chat: false,
-            browse_scroll: None,
-            preview: None,
-            preview_target: None,
-            preview_error: None,
-            preview_loading: false,
-            preview_scroll: Scroll::new(false),
-            preview_horizontal: Scroll::new(true),
-            preview_viewport: Rect::new(0., 0., 0., 0.),
-            preview_paints: HashMap::new(),
-            previews: Default::default(),
-            last_click: None,
-            entries: vec![],
-            next: None,
-            pages: vec![None],
-            row: 0,
-            document: None,
-            selection: None,
-            reference: None,
-            reference_sync: None,
-            drag_anchor: None,
-            scroll: Scroll::new(false),
-            horizontal: Scroll::new(true),
-            viewport: Rect::new(0., 0., 0., 0.),
-            line_height: 24.,
-            gutter: 52.,
-            cursor: 0,
-            loading: true,
-            error: None,
-            status: String::new(),
-            paints: HashMap::new(),
+            show_hidden: false, search_from_chat: false, browse_scroll: None,
+            preview: None, preview_target: None, preview_error: None, preview_loading: false,
+            preview_scroll: Scroll::new(false), preview_horizontal: Scroll::new(true),
+            preview_viewport: Rect::new(0., 0., 0., 0.), preview_paints: HashMap::new(),
+            previews: Default::default(), last_click: None,
+            entries: vec![], next: None, pages: vec![None], row: 0,
+            document: None, selection: None, reference: None, reference_sync: None, drag_anchor: None,
+            scroll: Scroll::new(false), horizontal: Scroll::new(true),
+            viewport: Rect::new(0., 0., 0., 0.), line_height: 24., gutter: 52.,
+            cursor: 0, loading: true, error: None, status: String::new(), paints: HashMap::new(),
         }
     }
     fn leave_search(&mut self) -> bool {
-        if self.search.take().is_none() {
-            return false;
-        }
+        if self.search.take().is_none() { return false; }
         self.path = self.document.as_ref().map(|d| d.path.clone()).or_else(|| self.directory.clone());
-        if let Some((vertical, horizontal)) = self.browse_scroll.take() {
-            self.scroll.value = vertical;
-            self.horizontal.value = horizontal;
-        }
+        if let Some((v, h)) = self.browse_scroll.take() { self.scroll.value = v; self.horizontal.value = h; }
         self.preview = None;
         self.preview_target = None;
         self.match_generation = self.matcher.cancel();
         true
     }
     fn len(&self) -> usize {
-        if self.search.is_some() {
-            self.matches.as_ref().filter(|m| m.generation == self.match_generation).map_or(0, |m| m.rows.len())
-        } else {
-            self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).count()
-        }
+        if self.search.is_some() { self.matches.as_ref().filter(|m| m.generation == self.match_generation).map_or(0, |m| m.rows.len()) }
+        else { self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).count() }
     }
     fn entry(&self, row: usize) -> Option<FileEntry> {
         if self.search.is_some() {
             let matches = self.matches.as_ref().filter(|m| m.generation == self.match_generation)?;
-            let index = *matches.rows.get(row)?;
-            let entry = &matches.index.entries[index];
-            Some(FileEntry {
-                path: matches.index.absolute(index),
-                name: entry.path.rsplit('/').next()?.into(),
-                directory: false,
-                symlink: entry.symlink,
-            })
+            let idx = *matches.rows.get(row)?;
+            let e = &matches.index.entries[idx];
+            Some(FileEntry { path: matches.index.absolute(idx), name: e.path.rsplit('/').next()?.into(), directory: false, symlink: e.symlink })
         } else {
             self.entries.iter().filter(|e| self.show_hidden || !e.name.starts_with('.')).nth(row).cloned()
         }
     }
     fn search_status(&self) -> String {
-        let Some(update) = &self.index_seen else {
-            return "Syncing file names…".into();
-        };
-        let Some(index) = &update.index else {
-            return update.error.clone().unwrap_or_else(|| "Syncing file names…".into());
-        };
+        let Some(u) = &self.index_seen else { return "Syncing file names…".into(); };
+        let Some(index) = &u.index else { return u.error.clone().unwrap_or_else(|| "Syncing file names…".into()); };
         let eligible = if self.show_hidden { index.entries.len() } else { index.visible };
         let matching = self.matches.as_ref().is_none_or(|m| m.generation != self.match_generation);
-        let state = if update.error.is_some() {
-            " · cached, sync unavailable"
-        } else if update.indexing {
-            " · indexing…"
-        } else if update.limited {
-            " · PARTIAL index; narrow with Here"
-        } else if matching {
-            " · matching…"
-        } else {
-            ""
-        };
-        format!(
-            "{} / {} files{} · .gitignore{}",
-            self.len(),
-            eligible,
-            state,
-            if self.show_hidden { "" } else { " · hidden off" }
-        )
+        let state = if u.error.is_some() { " · cached, sync unavailable" }
+            else if u.indexing { " · indexing…" }
+            else if u.limited { " · PARTIAL index; narrow with Here" }
+            else if matching { " · matching…" }
+            else { "" };
+        format!("{} / {} files{} · .gitignore{}", self.len(), eligible, state, if self.show_hidden { "" } else { " · hidden off" })
     }
     fn remember_preview(&mut self, path: String, doc: Arc<Document>) {
         self.previews.retain(|(p, _)| p != &path);
         self.previews.push_front((path, doc));
-        while self.previews.len() > 8
-            || self.previews.iter().map(|(_, d)| d.text.len()).sum::<usize>() > 8 * 1024 * 1024
-        {
+        while self.previews.len() > 8 || self.previews.iter().map(|(_, d)| d.text.len()).sum::<usize>() > 8 * 1024 * 1024 {
             self.previews.pop_back();
         }
     }
-    pub(super) fn sent(&mut self) {
-        self.selection = None;
-        self.reference = None;
-        self.reference_sync = None;
-    }
+    pub(super) fn sent(&mut self) { self.selection = None; self.reference = None; self.reference_sync = None; }
     fn line_at(&self, point: Vec2) -> Option<usize> {
         let doc = self.document.as_ref()?;
-        if self.search.is_some() || doc.lines.is_empty() {
-            return None;
-        }
-        Some(((point.y - self.viewport.y + self.scroll.value).max(0.) / self.line_height) as usize)
-            .map(|n| n.min(doc.lines.len() - 1))
+        if self.search.is_some() || doc.lines.is_empty() { return None; }
+        Some((((point.y - self.viewport.y + self.scroll.value).max(0.) / self.line_height) as usize).min(doc.lines.len() - 1))
     }
     fn clear_paint(&mut self, renderer: &mut Renderer) {
         for (_, (_, paint)) in self.paints.drain().chain(self.preview_paints.drain()) {
-            if let Some(paint) = paint {
-                renderer.text.drop_paint(paint);
-            }
+            if let Some(p) = paint { renderer.text.drop_paint(p); }
         }
     }
 }
@@ -225,116 +154,63 @@ fn parent(path: &str) -> Option<String> {
     let at = path.rfind(['/', '\\'])?;
     Some(if at == 0 { "/".into() } else { path[..at].into() })
 }
-
-fn display_path(path: &str) -> String {
-    path.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect()
-}
+fn display_path(path: &str) -> String { path.chars().map(|c| if c.is_control() { '\u{FFFD}' } else { c }).collect() }
 
 struct Source<'a>(&'a str);
 impl ParagraphSource for Source<'_> {
-    fn paragraph_text(&self, _: usize, _: ParagraphKey) -> Option<Cow<'_, str>> {
-        Some(Cow::Borrowed(self.0))
-    }
+    fn paragraph_text(&self, _: usize, _: ParagraphKey) -> Option<Cow<'_, str>> { Some(Cow::Borrowed(self.0)) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Choice {
-    Files,
-    FileClose,
-    FileChat,
-    FileHidden,
-    FileSelect(String),
-    FileAccept,
-    FileOpen(String, bool),
-    FileUp,
-    FileFindHere,
-    FileFind,
-    FileClear,
-    FileCopy,
-    FilePage(bool),
+    Files, FileClose, FileChat, FileHidden, FileSelect(String), FileAccept,
+    FileOpen(String, bool), FileUp, FileFindHere, FileFind, FileClear, FileCopy, FilePage(bool),
 }
 
 pub(in crate::app) struct CodeBrowser {
     pub view: Option<View>,
-    // A small same-source MRU, not live background viewers. Hidden buffers keep
-    // reading/selection state but release paint, picker payloads and interests.
+    // Small same-source MRU; hidden buffers release paint, picker payloads and interests.
     remembered: std::collections::VecDeque<View>,
-    pub pointer: Option<Pointer>,
+    pub pointer: Option<PointerPress>,
     pub composer_bottom: Option<f32>,
 }
 impl CodeBrowser {
-    pub fn new() -> Self {
-        Self {
-            view: None,
-            remembered: Default::default(),
-            pointer: None,
-            composer_bottom: None,
-        }
-    }
+    pub fn new() -> Self { Self { view: None, remembered: Default::default(), pointer: None, composer_bottom: None } }
     fn prune_remembered(&mut self, model: &Controller) {
-        self.remembered.retain(|view| {
-            view.identity == model.identity
-                && view.lineage == model.account.source_lineage
-                && model.account.sessions.iter().any(|s| s.id == view.session)
-        });
+        self.remembered.retain(|v| v.identity == model.identity && v.lineage == model.account.source_lineage && model.account.sessions.iter().any(|s| s.id == v.session));
     }
 }
 
 struct CodeLayout {
     top: f32,
-    bottom: f32,
-    paging: bool,
     comments: bool,
     search_rect: Option<Rect>,
     viewport: Rect,
     preview_header_y: Option<f32>,
     preview_viewport: Rect,
     row_height: f32,
-    buttons: Vec<(ButtonHit<Choice>, String, Option<(Icon, f32)>, ButtonStyle)>,
+    buttons: Vec<(ButtonHit<Choice>, &'static str, Option<(Icon, f32)>, ButtonStyle)>,
     row_hits: Vec<(usize, ButtonHit<Choice>, FileEntry)>,
 }
 
 fn layout_code(code: &View, focus: Option<Field>, composer_bottom: Option<f32>, b: Rect, s: f32) -> CodeLayout {
-    let comments = code.search.is_none()
-        && code.document.is_some()
-        && (code.selection.is_some() || focus == Some(Field::Composer));
+    let comments = code.search.is_none() && code.document.is_some() && (code.selection.is_some() || focus == Some(Field::Composer));
     let bottom = composer_bottom.unwrap_or(b.y + b.height);
     let mut buttons = Vec::new();
-    let mut push = |choice: Choice, label: &str, icon: Option<(Icon, f32)>, rect: Rect, style: ButtonStyle| {
-        let key = key_pair(&"code", &choice);
-        let hit = ButtonHit::rounded(choice, key, rect, b, 10. * s, true);
-        buttons.push((hit, label.to_owned(), icon, style));
+    let mut push = |choice: Choice, label: &'static str, icon: Option<(Icon, f32)>, rect: Rect, style: ButtonStyle| {
+        buttons.push((ButtonHit::rounded(choice.clone(), key_pair(&"code", &choice), rect, b, 10. * s, true), label, icon, style));
     };
-
     push(Choice::FileChat, "‹ Chat", None, Rect::new(b.x + 8. * s, b.y + 6. * s, 64. * s, 40. * s), ButtonStyle::Tonal);
     if code.search.is_some() {
         push(Choice::FileFindHere, "Here", None, Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s), ButtonStyle::Tonal);
     } else if code.parent.is_some() || code.document.is_some() {
         push(Choice::FileUp, "Up", None, Rect::new(b.x + 76. * s, b.y + 6. * s, 44. * s, 40. * s), ButtonStyle::Tonal);
     }
-    push(
-        Choice::FileFind,
-        if code.search.is_some() { "Browse" } else { "Find" },
-        None,
-        Rect::new(b.x + b.width - 104. * s, b.y + 6. * s, 60. * s, 40. * s),
-        if code.search.is_some() { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-    );
-    push(
-        Choice::FileClose,
-        "",
-        Some((Icon::Close, 18.)),
-        Rect::new(b.x + b.width - 44. * s, b.y + 6. * s, 40. * s, 40. * s),
-        ButtonStyle::Quiet,
-    );
+    push(Choice::FileFind, if code.search.is_some() { "Browse" } else { "Find" }, None, Rect::new(b.x + b.width - 104. * s, b.y + 6. * s, 60. * s, 40. * s), if code.search.is_some() { ButtonStyle::Primary } else { ButtonStyle::Tonal });
+    push(Choice::FileClose, "", Some((Icon::Close, 18.)), Rect::new(b.x + b.width - 44. * s, b.y + 6. * s, 40. * s, 40. * s), ButtonStyle::Quiet);
 
     let (search_rect, top) = if code.search.is_some() {
-        push(
-            Choice::FileHidden,
-            if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
-            None,
-            Rect::new(b.x + 12. * s, b.y + 162. * s, 128. * s, 32. * s),
-            if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-        );
+        push(Choice::FileHidden, if code.show_hidden { "✓ Show hidden" } else { "Show hidden" }, None, Rect::new(b.x + 12. * s, b.y + 162. * s, 128. * s, 32. * s), if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal });
         (Some(Rect::new(b.x + 12. * s, b.y + 88. * s, b.width - 24. * s, 48. * s)), b.y + 200. * s)
     } else {
         if comments {
@@ -342,40 +218,27 @@ fn layout_code(code: &View, focus: Option<Field>, composer_bottom: Option<f32>, 
             push(Choice::FileClear, "Clear", None, Rect::new(b.x + b.width - 74. * s, b.y + 84. * s, 62. * s, 40. * s), ButtonStyle::Tonal);
         }
         if code.document.is_none() {
-            push(
-                Choice::FileHidden,
-                if code.show_hidden { "✓ Show hidden" } else { "Show hidden" },
-                None,
-                Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 128. * s, 32. * s),
-                if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-            );
+            push(Choice::FileHidden, if code.show_hidden { "✓ Show hidden" } else { "Show hidden" }, None, Rect::new(b.x + b.width - 140. * s, b.y + 84. * s, 128. * s, 32. * s), if code.show_hidden { ButtonStyle::Primary } else { ButtonStyle::Tonal });
         }
         (None, b.y + 124. * s)
     };
 
     let paging = code.search.is_none() && code.document.is_none() && (code.next.is_some() || code.pages.len() > 1);
     let available = (bottom - top - if paging { 48. * s } else { 0. }).max(1.);
-    let row_height = if code.search.is_some() { 36. * s } else { 44. * s };
+    let row_height = if code.search.is_some() { 36. } else { 44. } * s;
     let list_height = if code.search.is_some() { (available * 0.45).min(8. * row_height).max(1.) } else { available };
     let viewport = Rect::new(b.x, top, b.width, list_height);
 
     let mut row_hits = Vec::new();
     if code.document.is_none() || code.search.is_some() {
-        let scroll_max = (code.len() as f32 * row_height - viewport.height).max(0.);
-        let scroll_val = code.scroll.value.clamp(0., scroll_max);
+        let scroll_val = code.scroll.value.clamp(0., (code.len() as f32 * row_height - viewport.height).max(0.));
         let first = (scroll_val / row_height) as usize;
         let end = (first + (viewport.height / row_height).ceil() as usize + 1).min(code.len());
         for i in first..end {
             let Some(entry) = code.entry(i) else { continue; };
-            let y = viewport.y + i as f32 * row_height - scroll_val;
-            let rect = Rect::new(viewport.x + 8. * s, y, viewport.width - 20. * s, row_height);
-            let hit_rect = crate::render::intersect(rect, viewport);
-            if hit_rect.height > 0. {
-                let choice = if code.search.is_some() {
-                    Choice::FileSelect(entry.path.clone())
-                } else {
-                    Choice::FileOpen(entry.path.clone(), entry.directory)
-                };
+            let rect = Rect::new(viewport.x + 8. * s, viewport.y + i as f32 * row_height - scroll_val, viewport.width - 20. * s, row_height);
+            if crate::render::intersect(rect, viewport).height > 0. {
+                let choice = if code.search.is_some() { Choice::FileSelect(entry.path.clone()) } else { Choice::FileOpen(entry.path.clone(), entry.directory) };
                 let key = key_pair(&"code_row", &choice);
                 row_hits.push((i, ButtonHit::rounded(choice, key, rect, viewport, 0., true), entry));
             }
@@ -383,132 +246,68 @@ fn layout_code(code: &View, focus: Option<Field>, composer_bottom: Option<f32>, 
     }
 
     let (preview_header_y, preview_viewport) = if code.search.is_some() {
-        let header_y = viewport.y + viewport.height;
+        let hy = viewport.y + viewport.height;
         if code.entry(code.row).is_some() {
-            push(Choice::FileAccept, "Open", None, Rect::new(b.x + b.width - 76. * s, header_y + 2. * s, 64. * s, 32. * s), ButtonStyle::Tonal);
+            push(Choice::FileAccept, "Open", None, Rect::new(b.x + b.width - 76. * s, hy + 2. * s, 64. * s, 32. * s), ButtonStyle::Tonal);
         }
-        (Some(header_y), Rect::new(b.x, header_y + 36. * s, b.width, (bottom - header_y - 36. * s).max(1.)))
+        (Some(hy), Rect::new(b.x, hy + 36. * s, b.width, (bottom - hy - 36. * s).max(1.)))
     } else {
         (None, Rect::new(0., 0., 0., 0.))
     };
-
     if paging {
         let y = bottom - 44. * s;
-        if code.pages.len() > 1 {
-            push(Choice::FilePage(false), "Previous", None, Rect::new(b.x + 12. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal);
-        }
-        if code.next.is_some() {
-            push(Choice::FilePage(true), "Next", None, Rect::new(b.x + b.width - 100. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal);
-        }
+        if code.pages.len() > 1 { push(Choice::FilePage(false), "Previous", None, Rect::new(b.x + 12. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal); }
+        if code.next.is_some() { push(Choice::FilePage(true), "Next", None, Rect::new(b.x + b.width - 100. * s, y, 88. * s, 40. * s), ButtonStyle::Tonal); }
     }
-
-    CodeLayout {
-        top,
-        bottom,
-        paging,
-        comments,
-        search_rect,
-        viewport,
-        preview_header_y,
-        preview_viewport,
-        row_height,
-        buttons,
-        row_hits,
-    }
+    CodeLayout { top, comments, search_rect, viewport, preview_header_y, preview_viewport, row_height, buttons, row_hits }
 }
 
 impl App {
     pub(super) fn cancel_code_pointer(&mut self) {
         self.code.pointer = None;
-        let surface_key = key_of(&"code_surface");
-        if self.ui.interact.pressed.is_some_and(|p| p.key == surface_key) {
-            self.ui.interact.pressed = None;
-        }
-        if let Some(code) = &mut self.code.view {
-            code.drag_anchor = None;
-            code.scroll.stop();
-            code.horizontal.stop();
-            code.preview_scroll.stop();
-            code.preview_horizontal.stop();
-            if let Some(ed) = &mut code.search {
-                ed.stop_scrolling();
-            }
+        if self.ui.interact.pressed.is_some_and(|p| p.key == key_of(&"code_surface")) { self.ui.interact.pressed = None; }
+        if let Some(c) = &mut self.code.view {
+            c.drag_anchor = None;
+            c.scroll.stop(); c.horizontal.stop(); c.preview_scroll.stop(); c.preview_horizontal.stop();
+            if let Some(ed) = &mut c.search { ed.stop_scrolling(); }
         }
     }
 
     pub(super) fn close_code(&mut self) {
-        if self.code.view.is_some() {
-            self.cancel_code_pointer();
-        }
-        if let Some(mut view) = self.code.view.take() {
-            view.clear_paint(&mut self.services.renderer);
+        if self.code.view.is_some() { self.cancel_code_pointer(); }
+        if let Some(mut v) = self.code.view.take() {
+            v.clear_paint(&mut self.services.renderer);
             let _ = self.controller.view_files(None);
-            if self.ui.interact.focus == Some(Field::CodeSearch) {
-                self.ui.interact.focus = None;
-            }
-            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                self.ui.native = None;
-            }
-            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                self.ui.paste = None;
-            }
-            view.leave_search();
-            view.subscribed = false;
-            view.seen = None;
-            view.previews.clear();
-            view.matches = None;
-            view.index_seen = None;
-            self.code.remembered.retain(|old| old.session != view.session);
-            self.code.remembered.push_front(view);
+            if self.ui.interact.focus == Some(Field::CodeSearch) { self.ui.interact.focus = None; }
+            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
+            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+            v.leave_search();
+            v.subscribed = false; v.seen = None; v.previews.clear(); v.matches = None; v.index_seen = None;
+            self.code.remembered.retain(|old| old.session != v.session);
+            self.code.remembered.push_front(v);
             self.code.remembered.truncate(4);
         }
         self.code.prune_remembered(&self.controller);
     }
 
     fn code_request(&mut self) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
+        let Some(code) = &mut self.code.view else { return; };
         let preview = code.search.is_some();
         let previous = if preview { code.preview.clone() } else { code.document.clone() };
-        let path = if preview {
-            let Some(path) = code.preview_target.clone() else {
-                return;
-            };
-            Some(path)
-        } else {
-            code.path.clone()
-        };
+        let path = if preview { let Some(p) = code.preview_target.clone() else { return; }; Some(p) } else { code.path.clone() };
         let operation = if preview || matches!(code.operation, FileOperation::Open { .. }) {
             FileOperation::Open { revision: previous.as_ref().map(|d| d.revision.clone()) }
-        } else {
-            code.operation.clone()
-        };
-        let request = FileRequest { session_id: code.session.clone(), path, operation };
+        } else { code.operation.clone() };
         code.seen = None;
-        if preview {
-            code.preview_loading = true;
-        } else {
-            code.loading = true;
-        }
-        match self.controller.view_files_preview(Some(request), previous, preview) {
+        if preview { code.preview_loading = true; } else { code.loading = true; }
+        match self.controller.view_files_preview(Some(FileRequest { session_id: code.session.clone(), path, operation }), previous, preview) {
             Ok(generation) => {
-                code.generation = generation;
-                code.subscribed = true;
-                if preview {
-                    code.preview_error = None;
-                } else {
-                    code.error = None;
-                }
+                code.generation = generation; code.subscribed = true;
+                if preview { code.preview_error = None; } else { code.error = None; }
             }
-            Err(error) => {
-                if preview {
-                    code.preview_error = Some(error.to_string());
-                    code.preview_loading = false;
-                } else {
-                    code.error = Some(error.to_string());
-                    code.loading = false;
-                }
+            Err(e) => {
+                if preview { code.preview_error = Some(e.to_string()); code.preview_loading = false; }
+                else { code.error = Some(e.to_string()); code.loading = false; }
                 code.subscribed = false;
             }
         }
@@ -518,200 +317,102 @@ impl App {
     pub(super) fn code_action(&mut self, action: Choice) -> Result<()> {
         match action {
             Choice::Files => {
-                if self.code.view.is_some() {
-                    self.close_code();
-                    return Ok(());
-                }
-                let Some(session) = self.controller.account.selected.clone() else {
-                    return Ok(());
-                };
+                if self.code.view.is_some() { self.close_code(); return Ok(()); }
+                let Some(session) = self.controller.account.selected.clone() else { return Ok(()); };
                 self.controller.save_chat(&session)?;
                 self.cancel_code_pointer();
                 self.ui.interact.focus = None;
                 self.code.prune_remembered(&self.controller);
-                self.code.view = self
-                    .code
-                    .remembered
-                    .iter()
-                    .position(|view| view.session == session)
+                self.code.view = self.code.remembered.iter().position(|v| v.session == session)
                     .and_then(|at| self.code.remembered.remove(at))
                     .or_else(|| Some(View::new(&self.controller, session)));
                 self.code_request();
             }
-            Choice::FileClose | Choice::FileChat => {
-                self.close_code();
-            }
+            Choice::FileClose | Choice::FileChat => self.close_code(),
             Choice::FileHidden => {
-                if let Some(code) = &mut self.code.view {
-                    code.show_hidden = !code.show_hidden;
-                    code.scroll.value = 0.;
-                    code.row = 0;
-                }
+                if let Some(c) = &mut self.code.view { c.show_hidden = !c.show_hidden; c.scroll.value = 0.; c.row = 0; }
                 self.code_query();
             }
             Choice::FileSelect(path) => {
-                let Some(code) = &mut self.code.view else {
-                    return Ok(());
-                };
-                let double = code
-                    .last_click
-                    .as_ref()
-                    .is_some_and(|(p, at)| p == &path && at.elapsed().as_millis() < 350);
-                code.last_click = Some((path.clone(), Instant::now()));
-                if let Some(matches) = &code.matches
-                    && matches.generation == code.match_generation
-                    && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path)
-                {
-                    code.row = row;
-                }
-                if double {
-                    self.code_action(Choice::FileOpen(path, false))?;
-                } else {
-                    self.select_preview();
-                }
+                let Some(c) = &mut self.code.view else { return Ok(()); };
+                let double = c.last_click.as_ref().is_some_and(|(p, at)| p == &path && at.elapsed().as_millis() < 350);
+                c.last_click = Some((path.clone(), Instant::now()));
+                if let Some(m) = &c.matches && m.generation == c.match_generation
+                    && let Some(row) = m.rows.iter().position(|&i| m.index.absolute(i) == path)
+                { c.row = row; }
+                if double { self.code_action(Choice::FileOpen(path, false))?; } else { self.select_preview(); }
             }
             Choice::FileAccept => {
-                if let Some(entry) = self.code.view.as_ref().and_then(|c| c.entry(c.row)) {
-                    self.code_action(Choice::FileOpen(entry.path, entry.directory))?;
+                if let Some(e) = self.code.view.as_ref().and_then(|c| c.entry(c.row)) {
+                    self.code_action(Choice::FileOpen(e.path, e.directory))?;
                 }
             }
             Choice::FileOpen(path, directory) => {
                 self.cancel_code_pointer();
-                let Some(code) = &mut self.code.view else {
-                    return Ok(());
-                };
-                code.clear_paint(&mut self.services.renderer);
-                if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                    self.ui.native = None;
-                }
-                if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                    self.ui.paste = None;
-                }
-                let cached = code.previews.iter().find(|(p, _)| p == &path).map(|(_, doc)| doc.clone());
-                code.path = Some(path);
-                code.operation = if directory {
-                    FileOperation::List { after: None }
-                } else {
-                    FileOperation::Open { revision: None }
-                };
-                code.search = None;
-                code.browse_scroll = None;
-                code.match_generation = code.matcher.cancel();
-                code.document = if directory { None } else { cached };
-                code.preview = None;
-                code.preview_target = None;
-                code.selection = None;
-                code.reference = None;
-                code.reference_sync = None;
-                code.drag_anchor = None;
-                code.entries.clear();
-                code.pages = vec![None];
-                code.next = None;
-                code.scroll.value = 0.;
-                code.horizontal.value = 0.;
-                code.row = 0;
-                code.cursor = 0;
+                let Some(c) = &mut self.code.view else { return Ok(()); };
+                c.clear_paint(&mut self.services.renderer);
+                if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
+                if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+                let cached = c.previews.iter().find(|(p, _)| p == &path).map(|(_, d)| d.clone());
+                c.path = Some(path);
+                c.operation = if directory { FileOperation::List { after: None } } else { FileOperation::Open { revision: None } };
+                c.search = None; c.browse_scroll = None; c.match_generation = c.matcher.cancel();
+                c.document = if directory { None } else { cached };
+                c.preview = None; c.preview_target = None; c.selection = None; c.reference = None;
+                c.reference_sync = None; c.drag_anchor = None; c.entries.clear(); c.pages = vec![None];
+                c.next = None; c.scroll.value = 0.; c.horizontal.value = 0.; c.row = 0; c.cursor = 0;
                 self.ui.interact.focus = None;
                 self.code_request();
             }
             Choice::FileUp => {
-                if let Some(path) = self.code.view.as_ref().and_then(|c| {
-                    if c.document.is_some() {
-                        c.path.as_deref().and_then(parent)
-                    } else {
-                        c.parent.clone()
-                    }
-                }) {
-                    self.code_action(Choice::FileOpen(path, true))?;
+                if let Some(p) = self.code.view.as_ref().and_then(|c| if c.document.is_some() { c.path.as_deref().and_then(parent) } else { c.parent.clone() }) {
+                    self.code_action(Choice::FileOpen(p, true))?;
                 }
             }
             Choice::FileFindHere => {
-                if let Some(code) = &mut self.code.view
-                    && code.search.is_some()
-                {
-                    code.index_root = code.directory.clone();
-                    code.path = code.index_root.clone();
-                    code.index_seen = None;
-                    code.matches = None;
-                    code.match_generation = code.matcher.cancel();
-                    code.retained_row = None;
-                    code.row = 0;
-                    code.scroll.value = 0.;
+                if let Some(c) = &mut self.code.view && c.search.is_some() {
+                    c.index_root = c.directory.clone(); c.path = c.index_root.clone();
+                    c.index_seen = None; c.matches = None; c.match_generation = c.matcher.cancel();
+                    c.retained_row = None; c.row = 0; c.scroll.value = 0.;
                     self.cancel_preview();
                 }
             }
             Choice::FileFind => {
                 self.cancel_code_pointer();
                 let from_chat = self.code.view.is_none();
-                if from_chat {
-                    self.code_action(Choice::Files)?;
-                }
-                let Some(code) = &mut self.code.view else {
-                    return Ok(());
-                };
-                if code.search.is_some() {
-                    code.search_from_chat = false;
-                    self.code_back();
-                    return Ok(());
-                }
-                code.search_from_chat = from_chat;
-                code.browse_scroll = Some((code.scroll.value, code.horizontal.value));
-                code.clear_paint(&mut self.services.renderer);
-                let editor = Editor::line(String::new());
-                let native_id = editor.native_id();
-                code.search = Some(editor);
-                code.path = code.search_root.clone();
-                if code.index_root.take().is_some() {
-                    code.index_seen = None;
-                    code.matches = None;
-                }
-                code.loading = false;
-                code.error = None;
-                code.row = 0;
-                code.scroll.value = 0.;
+                if from_chat { self.code_action(Choice::Files)?; }
+                let Some(c) = &mut self.code.view else { return Ok(()); };
+                if c.search.is_some() { c.search_from_chat = false; self.code_back(); return Ok(()); }
+                c.search_from_chat = from_chat;
+                c.browse_scroll = Some((c.scroll.value, c.horizontal.value));
+                c.clear_paint(&mut self.services.renderer);
+                let ed = Editor::line(String::new());
+                let native_id = ed.native_id();
+                c.search = Some(ed);
+                c.path = c.search_root.clone();
+                if c.index_root.take().is_some() { c.index_seen = None; c.matches = None; }
+                c.loading = false; c.error = None; c.row = 0; c.scroll.value = 0.;
                 self.ui.interact.focus = Some(Field::CodeSearch);
                 self.cancel_preview();
                 self.code_query();
-                if self.ui.mobile {
-                    self.ui.focus_native(&self.controller, Field::CodeSearch, native_id);
-                }
+                if self.ui.mobile { self.ui.focus_native(&self.controller, Field::CodeSearch, native_id); }
             }
             Choice::FileClear => {
-                if let Some(code) = &mut self.code.view {
-                    code.selection = None;
-                    code.reference = None;
-                    code.reference_sync = None;
-                    code.drag_anchor = None;
-                }
+                if let Some(c) = &mut self.code.view { c.selection = None; c.reference = None; c.reference_sync = None; c.drag_anchor = None; }
                 self.ui.interact.focus = None;
             }
             Choice::FileCopy => {
-                if let Some(code) = &self.code.view
-                    && let (Some(doc), Some(selection)) = (&code.document, &code.selection)
-                    && let Some(text) = doc.selected_text(selection)
-                {
+                if let Some(c) = &self.code.view && let (Some(doc), Some(sel)) = (&c.document, &c.selection) && let Some(text) = doc.selected_text(sel) {
                     self.services.platform.push(PlatformAction::Copy(text));
                 }
             }
             Choice::FilePage(next) => {
-                let Some(code) = &mut self.code.view else {
-                    return Ok(());
-                };
-                if next {
-                    if let Some(next) = code.next.clone() {
-                        code.pages.push(Some(next));
-                    } else {
-                        return Ok(());
-                    }
-                } else if code.pages.len() > 1 {
-                    code.pages.pop();
-                } else {
-                    return Ok(());
-                }
-                code.operation = FileOperation::List { after: code.pages.last().cloned().flatten() };
-                code.scroll.value = 0.;
-                code.row = 0;
-                code.entries.clear();
+                let Some(c) = &mut self.code.view else { return Ok(()); };
+                if next { let Some(n) = c.next.clone() else { return Ok(()); }; c.pages.push(Some(n)); }
+                else if c.pages.len() > 1 { c.pages.pop(); }
+                else { return Ok(()); }
+                c.operation = FileOperation::List { after: c.pages.last().cloned().flatten() };
+                c.scroll.value = 0.; c.row = 0; c.entries.clear();
                 self.code_request();
             }
         }
@@ -721,72 +422,41 @@ impl App {
 
     pub(super) fn code_back(&mut self) {
         self.cancel_code_pointer();
-        if self.code.view.as_ref().is_some_and(|c| c.search.is_some() && c.search_from_chat) {
-            self.close_code();
-            return;
-        }
-        if let Some(code) = &mut self.code.view
-            && code.leave_search()
-        {
-            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                self.ui.native = None;
-            }
-            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) {
-                self.ui.paste = None;
-            }
-            code.clear_paint(&mut self.services.renderer);
-            code.operation = if code.document.is_some() {
-                FileOperation::Open { revision: None }
-            } else {
-                FileOperation::List { after: None }
-            };
-            code.entries.clear();
-            code.pages = vec![None];
-            code.next = None;
-            code.row = 0;
+        if self.code.view.as_ref().is_some_and(|c| c.search.is_some() && c.search_from_chat) { self.close_code(); return; }
+        if let Some(c) = &mut self.code.view && c.leave_search() {
+            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
+            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+            c.clear_paint(&mut self.services.renderer);
+            c.operation = if c.document.is_some() { FileOperation::Open { revision: None } } else { FileOperation::List { after: None } };
+            c.entries.clear(); c.pages = vec![None]; c.next = None; c.row = 0;
             self.ui.interact.focus = None;
             self.code_request();
         } else if self.code.view.as_ref().is_some_and(|c| c.document.is_some()) {
-            let result = self.code_action(Choice::FileUp);
-            self.report(result);
+            let r = self.code_action(Choice::FileUp);
+            self.report(r);
         } else {
             self.close_code();
         }
     }
 
     fn cancel_preview(&mut self) {
-        if let Some(code) = &mut self.code.view {
-            if code.subscribed {
-                let _ = self.controller.view_files(None);
-            }
-            code.subscribed = false;
-            code.preview = None;
-            code.preview_target = None;
-            code.preview_error = None;
-            code.preview_loading = false;
+        if let Some(c) = &mut self.code.view {
+            if c.subscribed { let _ = self.controller.view_files(None); }
+            c.subscribed = false; c.preview = None; c.preview_target = None; c.preview_error = None; c.preview_loading = false;
         }
     }
 
     fn select_preview(&mut self) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
-        if code.search.is_none() {
-            return;
-        }
-        let path = code.entry(code.row).map(|e| e.path);
-        if code.preview_target == path {
-            return;
-        }
-        code.clear_paint(&mut self.services.renderer);
-        code.preview_scroll.value = 0.;
-        code.preview_horizontal.value = 0.;
+        let Some(c) = &mut self.code.view else { return; };
+        if c.search.is_none() { return; }
+        let path = c.entry(c.row).map(|e| e.path);
+        if c.preview_target == path { return; }
+        c.clear_paint(&mut self.services.renderer);
+        c.preview_scroll.value = 0.; c.preview_horizontal.value = 0.;
         if let Some(path) = path {
-            code.preview = code.previews.iter().find(|(p, _)| p == &path).map(|(_, d)| d.clone());
-            code.preview_target = Some(path);
-            if self.ui.window_focused && self.ui.visible && !self.modal_covers_workspace() {
-                self.code_request();
-            }
+            c.preview = c.previews.iter().find(|(p, _)| p == &path).map(|(_, d)| d.clone());
+            c.preview_target = Some(path);
+            if self.ui.window_focused && self.ui.visible && !self.modal_covers_workspace() { self.code_request(); }
         } else {
             self.cancel_preview();
         }
@@ -794,329 +464,163 @@ impl App {
     }
 
     pub(super) fn code_query(&mut self) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
-        let Some(search) = &code.search else {
-            return;
-        };
-        let query: String = search.value.chars().take(256).collect();
-        code.highlighter.query(&query);
-        let index = code.index_seen.as_ref().and_then(|u| u.index.clone());
-        code.match_generation = if let Some(index) = index {
-            code.matcher.query(index, query, code.show_hidden)
-        } else {
-            code.matcher.cancel()
-        };
-        code.scroll.value = 0.;
-        code.row = 0;
-        code.retained_row = None;
+        let Some(c) = &mut self.code.view else { return; };
+        let Some(search) = &c.search else { return; };
+        let q: String = search.value.chars().take(256).collect();
+        c.highlighter.query(&q);
+        c.match_generation = if let Some(idx) = c.index_seen.as_ref().and_then(|u| u.index.clone()) {
+            c.matcher.query(idx, q, c.show_hidden)
+        } else { c.matcher.cancel() };
+        c.scroll.value = 0.; c.row = 0; c.retained_row = None;
         self.cancel_preview();
         self.ui.dirty = true;
     }
 
-    /// Persist once per completed gesture/live revision, not on every pointer
-    /// motion. Keep a user's draft and only replace our own still-intact marker.
+    /// Persist once per completed gesture/live revision. Keep user prose and only replace our own marker.
     pub(super) fn code_reference(&mut self, remove: bool) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
-        if self.controller.account.selected.as_ref() != Some(&code.session)
-            || self.controller.identity != code.identity
-        {
-            return;
-        }
-        if !remove && code.error.is_some() {
-            return;
-        }
-        let next = if remove {
-            None
-        } else {
-            code.document.as_ref().zip(code.selection.as_ref()).and_then(|(d, s)| s.reference(d)).map(|r| {
-                let fence = "`".repeat(r.split(|c| c != '`').map(str::len).max().unwrap_or(0) + 1);
-                format!("{fence}{r}{fence}\n")
-            })
-        };
-        let Some(chat) = self.controller.chats.get(&code.session) else {
-            return;
-        };
+        let Some(c) = &mut self.code.view else { return; };
+        if self.controller.account.selected.as_ref() != Some(&c.session) || self.controller.identity != c.identity || (!remove && c.error.is_some()) { return; }
+        let next = (!remove).then(|| c.document.as_ref().zip(c.selection.as_ref()).and_then(|(d, s)| s.reference(d)).map(|r| {
+            let fence = "`".repeat(r.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1);
+            format!("{fence}{r}{fence}\n")
+        })).flatten();
+        let Some(chat) = self.controller.chats.get(&c.session) else { return; };
         let mut draft = chat.local.draft.clone();
-        let old = code.reference.take();
-        if let Some((start, old)) = old {
-            let start = if draft.get(start..start + old.len()) == Some(old.as_str()) {
-                Some(start)
-            } else {
-                let mut matches = draft.match_indices(&old);
-                let first = matches.next().map(|(at, _)| at);
-                if matches.next().is_none() {
-                    first
-                } else {
-                    None
-                }
-            };
-            if let Some(start) = start {
-                let replacement = next.as_deref().unwrap_or("");
-                draft.replace_range(start..start + old.len(), replacement);
-                code.reference = next.map(|r| (start, r));
+        if let Some((start, old)) = c.reference.take() {
+            let at = if draft.get(start..start + old.len()) == Some(old.as_str()) { Some(start) }
+                else { let mut m = draft.match_indices(&old); let first = m.next().map(|(a, _)| a); m.next().is_none().then_some(first).flatten() };
+            if let Some(start) = at {
+                draft.replace_range(start..start + old.len(), next.as_deref().unwrap_or(""));
+                c.reference = next.map(|r| (start, r));
             }
-            // A marker the user edited/removed is no longer ours to rewrite.
         } else if let Some(reference) = next {
-            if !draft.is_empty() && !draft.ends_with("\n\n") {
-                draft.push_str(if draft.ends_with('\n') { "\n" } else { "\n\n" });
-            }
+            if !draft.is_empty() && !draft.ends_with("\n\n") { draft.push_str(if draft.ends_with('\n') { "\n" } else { "\n\n" }); }
             let start = draft.len();
             draft.push_str(&reference);
-            code.reference = Some((start, reference));
+            c.reference = Some((start, reference));
         }
-        // Rebinding the inline editor fences all native snapshots of older markers.
-        if draft != self.controller.chats[&code.session].local.draft {
-            if let Err(error) = self.controller.draft(draft) {
-                self.controller.report_error(error);
-            }
+        if draft != self.controller.chats[&c.session].local.draft && let Err(e) = self.controller.draft(draft) {
+            self.controller.report_error(e);
         }
     }
 
     pub(super) fn code_tick(&mut self, dt: f32) {
         self.code.prune_remembered(&self.controller);
         let active = self.ui.window_focused && self.ui.visible && !self.modal_covers_workspace();
-        let plan = if active {
-            self.controller
-                .account
-                .selected
-                .clone()
-                .map(|session| (session, self.code.view.as_ref().and_then(|c| c.index_root.clone())))
-        } else {
-            None
-        };
-        if let Err(error) = self.controller.sync_file_index(plan) {
-            self.report(Err(error));
-        }
-        let Some(code) = &self.code.view else {
-            return;
-        };
-        if code.identity != self.controller.identity
-            || code.session != self.controller.account.selected.as_deref().unwrap_or("")
-            || code.lineage != self.controller.account.source_lineage
-        {
-            self.close_code();
-            self.ui.dirty = true;
-            return;
-        }
+        let plan = active.then(|| self.controller.account.selected.clone().map(|s| (s, self.code.view.as_ref().and_then(|c| c.index_root.clone())))).flatten();
+        if let Err(e) = self.controller.sync_file_index(plan) { self.report(Err(e)); }
+        let Some(code) = &self.code.view else { return; };
         if !active && code.subscribed {
             let _ = self.controller.view_files(None);
             self.code.view.as_mut().unwrap().subscribed = false;
-        } else if active
-            && (!code.subscribed || code.generation != self.controller.viewer_generation())
-            && self.controller.epoch.is_some()
-            && (code.search.is_none() || code.preview_target.is_some())
-        {
+        } else if active && (!code.subscribed || code.generation != self.controller.viewer_generation()) && self.controller.epoch.is_some() && (code.search.is_none() || code.preview_target.is_some()) {
             self.code_request();
         }
         if let Some(update) = self.controller.file_index.clone()
-            && self.code.view.as_ref().is_some_and(|c| {
-                update.session == c.session
-                    && update.lineage == c.lineage.as_deref().unwrap_or("")
-                    && c.index_seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update))
-            })
+            && self.code.view.as_ref().is_some_and(|c| update.session == c.session && update.lineage == c.lineage.as_deref().unwrap_or("") && c.index_seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update)))
         {
-            let code = self.code.view.as_mut().unwrap();
-            let changed = code
-                .index_seen
-                .as_ref()
-                .and_then(|u| u.index.as_ref())
-                .zip(update.index.as_ref())
-                .is_none_or(|(a, b)| !Arc::ptr_eq(a, b));
-            if let Some(index) = &update.index {
-                if code.search_root.is_none() && code.index_root.is_none() {
-                    code.search_root = Some(index.root.clone());
-                }
-                if code.directory.is_none() && code.document.is_none() {
-                    code.directory = Some(index.root.clone());
-                }
-                if code.search.is_some() {
-                    code.path = Some(index.root.clone());
-                }
+            let c = self.code.view.as_mut().unwrap();
+            let changed = c.index_seen.as_ref().and_then(|u| u.index.as_ref()).zip(update.index.as_ref()).is_none_or(|(a, b)| !Arc::ptr_eq(a, b));
+            if let Some(idx) = &update.index {
+                if c.search_root.is_none() && c.index_root.is_none() { c.search_root = Some(idx.root.clone()); }
+                if c.directory.is_none() && c.document.is_none() { c.directory = Some(idx.root.clone()); }
+                if c.search.is_some() { c.path = Some(idx.root.clone()); }
             }
-            code.index_seen = Some(update);
-            if changed && code.search.is_some() {
-                let selected = code.entry(code.row).map(|e| (e.path, code.scroll.value));
+            c.index_seen = Some(update);
+            if changed && c.search.is_some() {
+                let selected = c.entry(c.row).map(|e| (e.path, c.scroll.value));
                 self.code_query();
                 self.code.view.as_mut().unwrap().retained_row = selected;
             }
             self.ui.dirty = true;
         }
-        if let Some(code) = &mut self.code.view
-            && let Some(matches) = code.matcher.take()
-            && code.search.is_some()
-            && matches.generation == code.match_generation
-        {
-            if let Some((path, scroll)) = code.retained_row.take()
-                && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path)
-            {
-                code.row = row;
-                code.scroll.value = scroll;
+        if let Some(c) = &mut self.code.view && let Some(matches) = c.matcher.take() && c.search.is_some() && matches.generation == c.match_generation {
+            if let Some((path, scroll)) = c.retained_row.take() && let Some(row) = matches.rows.iter().position(|&i| matches.index.absolute(i) == path) {
+                c.row = row; c.scroll.value = scroll;
             }
-            code.matches = Some(matches);
-            code.row = code.row.min(code.len().saturating_sub(1));
+            c.matches = Some(matches);
+            c.row = c.row.min(c.len().saturating_sub(1));
             self.select_preview();
             self.ui.dirty = true;
         }
-        let update = self.controller.file_update.clone();
-        if let Some(update) = update
-            && self.code.view.as_ref().is_some_and(|c| {
-                update.generation == c.generation
-                    && update.session == c.session
-                    && update.lineage == c.lineage.as_deref().unwrap_or("")
-                    && c.seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update))
-            })
+        if let Some(update) = self.controller.file_update.clone()
+            && self.code.view.as_ref().is_some_and(|c| update.generation == c.generation && update.session == c.session && update.lineage == c.lineage.as_deref().unwrap_or("") && c.seen.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &update)))
         {
-            let code = self.code.view.as_mut().unwrap();
-            code.seen = Some(update.clone());
-            code.loading = false;
-            let previewing = code.search.is_some();
-            if previewing {
-                code.preview_loading = false;
+            let c = self.code.view.as_mut().unwrap();
+            c.seen = Some(update.clone());
+            c.loading = false;
+            let (mut invalidated, mut moved) = (false, false);
+            if c.search.is_some() {
+                c.preview_loading = false;
                 match &update.response {
-                    Err(error) => code.preview_error = Some(error.clone()),
+                    Err(e) => c.preview_error = Some(e.clone()),
                     Ok(FileReply::Text { .. } | FileReply::Unchanged { .. }) => {
-                        code.preview_error = None;
+                        c.preview_error = None;
                         if let Some(doc) = &update.document {
-                            if code.preview.as_ref().is_some_and(|old| old.namespace != doc.namespace) {
-                                code.clear_paint(&mut self.services.renderer);
-                            }
-                            code.preview = Some(doc.clone());
-                            if let Some(path) = code.preview_target.clone() {
-                                code.remember_preview(path, doc.clone());
-                            }
+                            if c.preview.as_ref().is_some_and(|old| old.namespace != doc.namespace) { c.clear_paint(&mut self.services.renderer); }
+                            c.preview = Some(doc.clone());
+                            if let Some(path) = c.preview_target.clone() { c.remember_preview(path, doc.clone()); }
                         }
                     }
                     _ => {}
                 }
-            }
-            let mut invalidated = false;
-            let mut moved = false;
-            if !previewing {
+            } else {
                 match &update.response {
-                    Err(error) => {
-                        code.error = Some(error.clone());
-                        code.status = "Preview unavailable · retrying".into();
-                        code.drag_anchor = None;
-                    }
+                    Err(e) => { c.error = Some(e.clone()); c.status = "Preview unavailable · retrying".into(); c.drag_anchor = None; }
                     Ok(reply) => {
-                        code.error = None;
+                        c.error = None;
                         match reply {
                             FileReply::Directory { path, parent, entries, next } => {
-                                if code.search_root.is_none() {
-                                    code.search_root = Some(path.clone());
-                                }
-                                code.path = Some(path.clone());
-                                code.directory = Some(path.clone());
-                                code.parent = parent.clone();
-                                code.entries = entries.clone();
-                                code.next = next.clone();
-                                code.status = "Read only · ignored files remain browsable".into();
+                                if c.search_root.is_none() { c.search_root = Some(path.clone()); }
+                                c.path = Some(path.clone()); c.directory = Some(path.clone()); c.parent = parent.clone();
+                                c.entries = entries.clone(); c.next = next.clone();
+                                c.status = "Read only · ignored files remain browsable".into();
                             }
                             FileReply::Index { .. } => {}
                             FileReply::Text { path, .. } | FileReply::Unchanged { path, .. } => {
                                 if let Some(doc) = &update.document {
-                                    let cursor = code
-                                        .document
-                                        .as_ref()
-                                        .and_then(|d| d.lines.get(code.cursor))
-                                        .map(|l| l.id);
-                                    if let Some(cursor) = cursor
-                                        && let Some(line) = doc.position(cursor)
-                                    {
-                                        code.cursor = line;
+                                    if let Some(id) = c.document.as_ref().and_then(|d| d.lines.get(c.cursor)).map(|l| l.id) && let Some(line) = doc.position(id) { c.cursor = line; }
+                                    if let Some(id) = c.document.as_ref().and_then(|d| d.lines.get((c.scroll.value / c.line_height) as usize)).map(|l| l.id) && let Some(line) = doc.position(id) {
+                                        c.scroll.value = line as f32 * c.line_height + c.scroll.value % c.line_height;
                                     }
-                                    let top = code
-                                        .document
-                                        .as_ref()
-                                        .and_then(|d| d.lines.get((code.scroll.value / code.line_height) as usize))
-                                        .map(|l| l.id);
-                                    if let Some(top) = top
-                                        && let Some(line) = doc.position(top)
-                                    {
-                                        code.scroll.value =
-                                            line as f32 * code.line_height + code.scroll.value % code.line_height;
+                                    if let Some(sel) = &c.selection {
+                                        if sel.range(doc).is_none() { invalidated = true; c.selection = None; c.drag_anchor = None; }
+                                        else { moved = true; }
                                     }
-                                    if let Some(selection) = &code.selection {
-                                        if selection.range(doc).is_none() {
-                                            invalidated = true;
-                                            code.selection = None;
-                                            code.drag_anchor = None;
-                                        } else {
-                                            moved = true;
-                                        }
-                                    }
-                                    if code.document.as_ref().is_some_and(|old| old.namespace != doc.namespace) {
-                                        code.clear_paint(&mut self.services.renderer);
-                                    }
-                                    code.document = Some(doc.clone());
-                                    code.cursor = code.cursor.min(doc.lines.len() - 1);
+                                    if c.document.as_ref().is_some_and(|old| old.namespace != doc.namespace) { c.clear_paint(&mut self.services.renderer); }
+                                    c.document = Some(doc.clone());
+                                    c.cursor = c.cursor.min(doc.lines.len() - 1);
                                 }
-                                code.path = Some(path.clone());
-                                code.directory = parent(path);
-                                code.status = if invalidated {
-                                    "Selected text changed · reselect to comment (draft kept)"
-                                } else {
-                                    "Read only · live · select line numbers to comment"
-                                }
-                                .into();
+                                c.path = Some(path.clone()); c.directory = parent(path);
+                                c.status = if invalidated { "Selected text changed · reselect to comment (draft kept)" } else { "Read only · live · select line numbers to comment" }.into();
                             }
                         }
                     }
                 }
             }
-            code.row = code.row.min(code.len().saturating_sub(1));
-            if invalidated {
-                self.code.view.as_mut().unwrap().reference_sync = Some(true);
-            } else if moved && self.code.view.as_ref().is_some_and(|c| c.reference.is_some()) {
-                self.code.view.as_mut().unwrap().reference_sync = Some(false);
-            }
+            c.row = c.row.min(c.len().saturating_sub(1));
+            if invalidated { c.reference_sync = Some(true); }
+            else if moved && c.reference.is_some() { c.reference_sync = Some(false); }
             self.ui.dirty = true;
         }
-        if !self.composing()
-            && let Some(remove) = self.code.view.as_mut().and_then(|c| c.reference_sync.take())
-        {
+        if !self.composing() && let Some(remove) = self.code.view.as_mut().and_then(|c| c.reference_sync.take()) {
             self.code_reference(remove);
             self.ui.dirty = true;
         }
-        // Hold in the code body promotes scrolling to line-range selection. A
-        // gutter press selects immediately, and dragging back shrinks the range.
-        if active
-            && let Some(p) = &self.code.pointer
-            && p.touch
-            && !p.dragged
-            && p.started.elapsed().as_millis() >= 450
-            && self.code.view.as_ref().is_some_and(|c| {
-                c.error.is_none()
-                    && c.search.is_none()
-                    && c.document.is_some()
-                    && contains(c.viewport, p.start)
-                    && c.drag_anchor.is_none()
-            })
+        if active && let Some(p) = self.code.pointer && p.held()
+            && self.code.view.as_ref().is_some_and(|c| c.error.is_none() && c.search.is_none() && c.document.is_some() && contains(c.viewport, p.start) && c.drag_anchor.is_none())
         {
-            let point = p.start;
-            self.code_begin(point);
+            self.code_begin(p.start);
             self.services.platform.push(PlatformAction::Haptic);
         }
-        if let Some(code) = &mut self.code.view
-            && code.drag_anchor.is_some()
-            && let Some(p) = &self.code.pointer
-        {
+        if let Some(c) = &mut self.code.view && c.drag_anchor.is_some() && let Some(p) = self.code.pointer {
             let margin = 16. * self.ui.scale;
-            let delta = if p.last.y < code.viewport.y + margin {
-                p.last.y - code.viewport.y - margin
-            } else {
-                (p.last.y - code.viewport.y - code.viewport.height + margin).max(0.)
-            };
-            let next = (code.scroll.value + delta.clamp(-90. * self.ui.scale, 90. * self.ui.scale) * 12. * dt.min(0.05))
-                .clamp(0., code.scroll.max);
-            if next != code.scroll.value {
-                code.scroll.value = next;
-                let point = p.last;
-                self.code_extend(point);
+            let delta = if p.point.y < c.viewport.y + margin { p.point.y - c.viewport.y - margin }
+                else { (p.point.y - c.viewport.y - c.viewport.height + margin).max(0.) };
+            let next = (c.scroll.value + delta.clamp(-90. * self.ui.scale, 90. * self.ui.scale) * 12. * dt.min(0.05)).clamp(0., c.scroll.max);
+            if next != c.scroll.value {
+                c.scroll.value = next;
+                self.code_extend(p.point);
                 self.ui.dirty = true;
             }
         }
@@ -1125,504 +629,215 @@ impl App {
     pub(super) fn update_code(&mut self, dt: f32) {
         let Self { controller, ui, services, code, .. } = self;
         if let Some(v) = &mut code.view {
-            ui.dirty |= v.scroll.update(dt, ui.scale);
-            ui.dirty |= v.horizontal.update(dt, ui.scale);
-            ui.dirty |= v.preview_scroll.update(dt, ui.scale);
-            ui.dirty |= v.preview_horizontal.update(dt, ui.scale);
-            if let Some(search) = &mut v.search {
-                update_editor(search, Field::CodeSearch, true, dt, controller, ui, services);
-            }
+            ui.dirty |= v.scroll.update(dt, ui.scale) | v.horizontal.update(dt, ui.scale)
+                | v.preview_scroll.update(dt, ui.scale) | v.preview_horizontal.update(dt, ui.scale);
+            if let Some(search) = &mut v.search { update_editor(search, Field::CodeSearch, true, dt, controller, ui, services); }
         }
     }
 
     fn code_begin(&mut self, point: Vec2) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
-        let Some(line) = code.line_at(point) else {
-            return;
-        };
-        let doc = code.document.as_ref().unwrap();
-        code.cursor = line;
-        code.selection = Some(Selection::new(doc, line, line));
-        code.drag_anchor = Some(doc.lines[line].id);
-        code.scroll.stop();
-        code.horizontal.stop();
-        if let Some(p) = &mut self.ui.interact.pressed {
-            p.key = key_of(&"code_surface");
-            p.claimed = true;
-        }
+        let Some(c) = &mut self.code.view else { return; };
+        let Some(line) = c.line_at(point) else { return; };
+        let doc = c.document.as_ref().unwrap();
+        c.cursor = line;
+        c.selection = Some(Selection::new(doc, line, line));
+        c.drag_anchor = Some(doc.lines[line].id);
+        c.scroll.stop(); c.horizontal.stop();
+        if let Some(p) = &mut self.ui.interact.pressed { p.key = key_of(&"code_surface"); p.claimed = true; }
         self.ui.interact.focus = None;
         self.ui.dirty = true;
     }
 
     fn code_extend(&mut self, point: Vec2) {
-        let Some(code) = &mut self.code.view else {
-            return;
-        };
-        let Some(end) = code.line_at(point) else {
-            return;
-        };
-        let doc = code.document.as_ref().unwrap();
-        let Some(anchor) = code.drag_anchor.and_then(|id| doc.position(id)) else {
-            return;
-        };
-        code.selection = Some(Selection::new(doc, anchor, end));
-        code.cursor = end;
+        let Some(c) = &mut self.code.view else { return; };
+        let Some(end) = c.line_at(point) else { return; };
+        let doc = c.document.as_ref().unwrap();
+        let Some(anchor) = c.drag_anchor.and_then(|id| doc.position(id)) else { return; };
+        c.selection = Some(Selection::new(doc, anchor, end));
+        c.cursor = end;
         self.ui.dirty = true;
     }
 
     fn code_press(&mut self, id: u64, point: Vec2, touch: bool) -> bool {
-        if self.modal_covers_workspace() {
-            return false;
-        }
-        let Some(code) = &self.code.view else {
-            return false;
-        };
-        if code.error.is_some()
-            || code.document.is_none()
-            || code.search.is_some()
-            || !contains(code.viewport, point)
-            || touch && point.x > code.viewport.x + code.gutter
-        {
-            return false;
-        }
-        let now = Instant::now();
-        self.code.pointer = Some(Pointer {
-            id,
-            start: point,
-            last: point,
-            at: now,
-            started: now,
-            dragged: false,
-            touch,
-        });
-        self.ui.interact.pressed = Some(PointerPress {
-            key: key_of(&"code_surface"),
-            pointer: id,
-            start: point,
-            point,
-            touch,
-            dragged: false,
-            claimed: true,
-            started: now,
-        });
+        let Some(c) = &self.code.view else { return false; };
+        if self.modal_covers_workspace() || c.error.is_some() || c.document.is_none() || c.search.is_some()
+            || !contains(c.viewport, point) || touch && point.x > c.viewport.x + c.gutter
+        { return false; }
+        let press = PointerPress::new(key_of(&"code_surface"), id, point, touch, true, Instant::now());
+        self.code.pointer = Some(press);
+        self.ui.interact.pressed = Some(press);
         self.code_begin(point);
         true
     }
 
     fn code_motion(&mut self, id: u64, point: Vec2) -> bool {
-        if self.modal_covers_workspace() {
-            return false;
-        }
-        let (Some(code), Some(p)) = (&mut self.code.view, &mut self.code.pointer) else {
-            return false;
-        };
-        if p.id != id || !contains(code.viewport, p.start) {
-            return false;
-        }
-        let selecting = code.drag_anchor.is_some();
-        p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * self.ui.scale;
-        p.last = point;
-        p.at = Instant::now();
-        if selecting {
-            self.code_extend(point);
-        }
+        if self.modal_covers_workspace() { return false; }
+        let (Some(c), Some(p)) = (&mut self.code.view, &mut self.code.pointer) else { return false; };
+        if p.pointer != id || !contains(c.viewport, p.start) { return false; }
+        let selecting = c.drag_anchor.is_some();
+        p.dragged |= p.past_drag(point, self.ui.scale);
+        p.point = point;
+        if selecting { self.code_extend(point); }
         self.ui.dirty = true;
         true
     }
 
     fn code_release(&mut self, id: u64, point: Vec2) -> bool {
-        if self.code.view.as_ref().is_none_or(|c| c.drag_anchor.is_none())
-            || self.code.pointer.as_ref().is_none_or(|p| p.id != id)
-        {
-            return false;
-        }
+        if self.code.view.as_ref().is_none_or(|c| c.drag_anchor.is_none()) || self.code.pointer.is_none_or(|p| p.pointer != id) { return false; }
         self.code_extend(point);
         self.code.view.as_mut().unwrap().drag_anchor = None;
         self.code.pointer = None;
         self.ui.interact.pressed = None;
         self.code_reference(false);
-        if !self.ui.mobile {
-            self.ui.interact.focus = Some(Field::Composer);
-        }
+        if !self.ui.mobile { self.ui.interact.focus = Some(Field::Composer); }
         self.ui.dirty = true;
         true
     }
 
     fn code_key(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
-        if ctrl && matches!(key, "Space" | " ") {
-            let result = self.code_action(Choice::FileFind);
-            self.report(result);
-            return true;
-        }
-        let Some(code) = &mut self.code.view else {
-            return false;
-        };
+        if ctrl && matches!(key, "Space" | " ") { let r = self.code_action(Choice::FileFind); self.report(r); return true; }
+        let Some(c) = &mut self.code.view else { return false; };
         if key == "Escape" {
-            if code.search.is_some() {
-                self.code_back();
-            } else if code.selection.is_some() {
-                let result = self.code_action(Choice::FileClear);
-                self.report(result);
-            } else {
-                self.code_back();
-            }
+            if c.search.is_some() || c.selection.is_none() { self.code_back(); }
+            else { let r = self.code_action(Choice::FileClear); self.report(r); }
             self.ui.dirty = true;
             return true;
         }
-        if self.ui.interact.focus == Some(Field::Composer) {
-            return false;
-        }
-        if ctrl && key.eq_ignore_ascii_case("c") && code.search.is_none() {
-            let result = self.code_action(Choice::FileCopy);
-            self.report(result);
-            return true;
-        }
-        if code.document.is_none() || code.search.is_some() {
-            let key = if code.search.is_some() {
-                if ctrl && matches!(key, "n" | "N" | "j" | "J") || key == "Tab" && !shift {
-                    "ArrowDown"
-                } else if ctrl && matches!(key, "p" | "P" | "k" | "K") || key == "Tab" && shift {
-                    "ArrowUp"
-                } else {
-                    key
-                }
-            } else {
-                key
-            };
-            let row_height = if code.search.is_some() { 36. } else { 44. } * self.ui.scale;
-            let page = (code.viewport.height / row_height).floor().max(1.) as usize;
+        if self.ui.interact.focus == Some(Field::Composer) { return false; }
+        if ctrl && key.eq_ignore_ascii_case("c") && c.search.is_none() { let r = self.code_action(Choice::FileCopy); self.report(r); return true; }
+        if c.document.is_none() || c.search.is_some() {
+            let key = if c.search.is_some() {
+                if ctrl && matches!(key, "n" | "N" | "j" | "J") || key == "Tab" && !shift { "ArrowDown" }
+                else if ctrl && matches!(key, "p" | "P" | "k" | "K") || key == "Tab" && shift { "ArrowUp" }
+                else { key }
+            } else { key };
+            let rh = if c.search.is_some() { 36. } else { 44. } * self.ui.scale;
+            let page = (c.viewport.height / rh).floor().max(1.) as usize;
             match key {
-                "ArrowUp" | "k" if code.search.is_none() || key == "ArrowUp" => {
-                    code.row = code.row.saturating_sub(1);
-                }
-                "ArrowDown" | "j" if code.search.is_none() || key == "ArrowDown" => {
-                    code.row = (code.row + 1).min(code.len().saturating_sub(1));
-                }
-                "PageUp" => code.row = code.row.saturating_sub(page),
-                "PageDown" => code.row = (code.row + page).min(code.len().saturating_sub(1)),
-                "Home" if code.search.is_none() || ctrl => code.row = 0,
-                "End" if code.search.is_none() || ctrl => code.row = code.len().saturating_sub(1),
-                "Enter" | "l" if code.search.is_none() || key == "Enter" => {
-                    if let Some(entry) = code.entry(code.row) {
-                        let result = self.code_action(Choice::FileOpen(entry.path, entry.directory));
-                        self.report(result);
-                    }
+                "ArrowUp" | "k" if c.search.is_none() || key == "ArrowUp" => c.row = c.row.saturating_sub(1),
+                "ArrowDown" | "j" if c.search.is_none() || key == "ArrowDown" => c.row = (c.row + 1).min(c.len().saturating_sub(1)),
+                "PageUp" => c.row = c.row.saturating_sub(page),
+                "PageDown" => c.row = (c.row + page).min(c.len().saturating_sub(1)),
+                "Home" if c.search.is_none() || ctrl => c.row = 0,
+                "End" if c.search.is_none() || ctrl => c.row = c.len().saturating_sub(1),
+                "Enter" | "l" if c.search.is_none() || key == "Enter" => {
+                    if let Some(e) = c.entry(c.row) { let r = self.code_action(Choice::FileOpen(e.path, e.directory)); self.report(r); }
                     return true;
                 }
-                "Backspace" | "h" if code.search.is_none() => {
-                    let result = self.code_action(Choice::FileUp);
-                    self.report(result);
-                    return true;
-                }
+                "Backspace" | "h" if c.search.is_none() => { let r = self.code_action(Choice::FileUp); self.report(r); return true; }
                 _ => return false,
             }
-            let top = code.row as f32 * row_height;
-            if top < code.scroll.value {
-                code.scroll.value = top;
-            } else if top + row_height > code.scroll.value + code.viewport.height {
-                code.scroll.value = (top + row_height - code.viewport.height).min(code.scroll.max);
-            }
+            let top = c.row as f32 * rh;
+            if top < c.scroll.value { c.scroll.value = top; }
+            else if top + rh > c.scroll.value + c.viewport.height { c.scroll.value = (top + rh - c.viewport.height).min(c.scroll.max); }
             self.select_preview();
         } else {
-            if code.error.is_some() && (shift || key == "v") {
-                return true;
-            }
-            let doc = code.document.as_ref().unwrap();
-            let old = code.cursor;
-            let page = (code.viewport.height / code.line_height).floor().max(1.) as usize;
+            if c.error.is_some() && (shift || key == "v") { return true; }
+            let doc = c.document.as_ref().unwrap();
+            let old = c.cursor;
+            let page = (c.viewport.height / c.line_height).floor().max(1.) as usize;
             match key {
-                "ArrowUp" | "k" => code.cursor = old.saturating_sub(1),
-                "ArrowDown" | "j" => code.cursor = (old + 1).min(doc.lines.len() - 1),
-                "PageUp" => code.cursor = old.saturating_sub(page),
-                "PageDown" => code.cursor = (old + page).min(doc.lines.len() - 1),
-                "Home" => code.cursor = 0,
-                "End" => code.cursor = doc.lines.len() - 1,
-                "ArrowLeft" => {
-                    code.horizontal.value = (code.horizontal.value - 48. * self.ui.scale).max(0.);
-                    self.ui.dirty = true;
-                    return true;
-                }
-                "ArrowRight" => {
-                    code.horizontal.value = (code.horizontal.value + 48. * self.ui.scale).min(code.horizontal.max);
-                    self.ui.dirty = true;
-                    return true;
-                }
-                "Backspace" | "h" => {
-                    let result = self.code_action(Choice::FileUp);
-                    self.report(result);
-                    return true;
-                }
-                "v" => {
-                    code.selection = Some(Selection::new(doc, old, old));
-                    self.code_reference(false);
-                    self.ui.dirty = true;
-                    return true;
-                }
+                "ArrowUp" | "k" => c.cursor = old.saturating_sub(1),
+                "ArrowDown" | "j" => c.cursor = (old + 1).min(doc.lines.len() - 1),
+                "PageUp" => c.cursor = old.saturating_sub(page),
+                "PageDown" => c.cursor = (old + page).min(doc.lines.len() - 1),
+                "Home" => c.cursor = 0,
+                "End" => c.cursor = doc.lines.len() - 1,
+                "ArrowLeft" => { c.horizontal.value = (c.horizontal.value - 48. * self.ui.scale).max(0.); self.ui.dirty = true; return true; }
+                "ArrowRight" => { c.horizontal.value = (c.horizontal.value + 48. * self.ui.scale).min(c.horizontal.max); self.ui.dirty = true; return true; }
+                "Backspace" | "h" => { let r = self.code_action(Choice::FileUp); self.report(r); return true; }
+                "v" => { c.selection = Some(Selection::new(doc, old, old)); self.code_reference(false); self.ui.dirty = true; return true; }
                 _ => return false,
             }
             if shift {
-                let anchor = code.selection.as_ref().and_then(|s| doc.position(s.anchor)).unwrap_or(old);
-                code.selection = Some(Selection::new(doc, anchor, code.cursor));
+                let anchor = c.selection.as_ref().and_then(|s| doc.position(s.anchor)).unwrap_or(old);
+                c.selection = Some(Selection::new(doc, anchor, c.cursor));
             }
-            let top = code.cursor as f32 * code.line_height;
-            if top < code.scroll.value {
-                code.scroll.value = top;
-            } else if top + code.line_height > code.scroll.value + code.viewport.height {
-                code.scroll.value = (top + code.line_height - code.viewport.height).min(code.scroll.max);
-            }
-            if shift {
-                self.code_reference(false);
-            }
+            let top = c.cursor as f32 * c.line_height;
+            if top < c.scroll.value { c.scroll.value = top; }
+            else if top + c.line_height > c.scroll.value + c.viewport.height { c.scroll.value = (top + c.line_height - c.viewport.height).min(c.scroll.max); }
+            if shift { self.code_reference(false); }
         }
         self.ui.dirty = true;
         true
     }
 
     pub(super) fn paint_code(&mut self, layer: &mut Layer, b: Rect) {
-        let Some(mut code) = self.code.view.take() else {
-            return;
-        };
+        let Some(mut code) = self.code.view.take() else { return; };
         let s = self.ui.scale;
         let layout = layout_code(&code, self.ui.interact.focus, self.code.composer_bottom, b, s);
 
         layer.rect(Rect::new(b.x, b.y, b.width, 124. * s), color(0x0e141b));
-        self.services.renderer.label(
-            layer,
-            if code.search.is_some() { "Find files" } else { "Files" },
-            Rect::new(b.x + 130. * s, b.y + 15. * s, (b.width - 240. * s).max(1.), 24. * s),
-            16. * s,
-            color(0xe5eaf0),
-            true,
-        );
-        self.services.renderer.label(
-            layer,
-            &display_path(code.path.as_deref().unwrap_or("Chat working directory")),
-            Rect::new(b.x + 14. * s, b.y + 54. * s, b.width - 28. * s, 28. * s),
-            13. * s,
-            color(0xb7c2ce),
-            false,
-        );
+        self.services.renderer.label(layer, if code.search.is_some() { "Find files" } else { "Files" }, Rect::new(b.x + 130. * s, b.y + 15. * s, (b.width - 240. * s).max(1.), 24. * s), 16. * s, color(0xe5eaf0), true);
+        self.services.renderer.label(layer, &display_path(code.path.as_deref().unwrap_or("Chat working directory")), Rect::new(b.x + 14. * s, b.y + 54. * s, b.width - 28. * s, 28. * s), 13. * s, color(0xb7c2ce), false);
 
-        if let Some(search_rect) = layout.search_rect {
+        if let Some(sr) = layout.search_rect {
             let focused = self.ui.interact.focus == Some(Field::CodeSearch);
-            paint_field_box(layer, search_rect, focused, s);
-            let inner = Rect::new(
-                search_rect.x + 12. * s,
-                search_rect.y + 10. * s,
-                (search_rect.width - 24. * s).max(1.),
-                (search_rect.height - 20. * s).max(1.),
-            );
+            paint_field_box(layer, sr, focused, s);
+            let inner = Rect::new(sr.x + 12. * s, sr.y + 10. * s, (sr.width - 24. * s).max(1.), (sr.height - 20. * s).max(1.));
             if let Some(search) = &mut code.search {
-                paint_editor(
-                    layer,
-                    &mut self.services.renderer,
-                    search,
-                    inner,
-                    b,
-                    16. * s,
-                    focused,
-                    false,
-                    "Find files…",
-                    false,
-                    self.ui.mobile,
-                );
+                paint_editor(layer, &mut self.services.renderer, search, inner, b, 16. * s, focused, false, "Find files…", false, self.ui.mobile);
             }
-            self.services.renderer.label(
-                layer,
-                &code.search_status(),
-                Rect::new(b.x + 14. * s, b.y + 139. * s, b.width - 28. * s, 18. * s),
-                11. * s,
-                color(0x82909f),
-                false,
-            );
-            self.services.renderer.label(
-                layer,
-                if self.ui.mobile { "Tap to preview · Open" } else { "↑↓ / Ctrl-N/P · Enter open · Esc back" },
-                Rect::new(b.x + 150. * s, b.y + 170. * s, (b.width - 164. * s).max(1.), 20. * s),
-                11. * s,
-                color(0x82909f),
-                false,
-            );
+            self.services.renderer.label(layer, &code.search_status(), Rect::new(b.x + 14. * s, b.y + 139. * s, b.width - 28. * s, 18. * s), 11. * s, color(0x82909f), false);
+            self.services.renderer.label(layer, if self.ui.mobile { "Tap to preview · Open" } else { "↑↓ / Ctrl-N/P · Enter open · Esc back" }, Rect::new(b.x + 150. * s, b.y + 170. * s, (b.width - 164. * s).max(1.), 20. * s), 11. * s, color(0x82909f), false);
         } else {
             let status = code.error.as_deref().unwrap_or(if code.loading { "Loading…" } else { &code.status });
-            let label = code
-                .error
-                .is_none()
-                .then(|| {
-                    code.selection
-                        .as_ref()
-                        .zip(code.document.as_ref())
-                        .and_then(|(selection, doc)| selection.range(doc))
-                        .map(|r| format!("Lines {}–{}", r.start + 1, r.end))
-                })
-                .flatten();
-            self.services.renderer.label(
-                layer,
-                label.as_deref().unwrap_or(status),
-                Rect::new(
-                    b.x + 14. * s,
-                    b.y + 94. * s,
-                    (b.width - if layout.comments || code.document.is_none() { 158. * s } else { 28. * s }).max(1.),
-                    24. * s,
-                ),
-                12. * s,
-                color(if code.error.is_some() { 0xf2a6a6 } else { 0x82909f }),
-                false,
-            );
+            let range = code.error.is_none().then(|| code.selection.as_ref().zip(code.document.as_ref()).and_then(|(sel, d)| sel.range(d)).map(|r| format!("Lines {}–{}", r.start + 1, r.end))).flatten();
+            let sw = (b.width - if layout.comments || code.document.is_none() { 158. * s } else { 28. * s }).max(1.);
+            self.services.renderer.label(layer, range.as_deref().unwrap_or(status), Rect::new(b.x + 14. * s, b.y + 94. * s, sw, 24. * s), 12. * s, color(if code.error.is_some() { 0xf2a6a6 } else { 0x82909f }), false);
         }
 
         code.viewport = layout.viewport;
-        let viewport = layout.viewport;
-        layer.rect(viewport, color(0x0b1118));
+        let vp = layout.viewport;
+        layer.rect(vp, color(0x0b1118));
         layer.rect(Rect::new(b.x, layout.top - s, b.width, s), color(0x2a3541));
-        if let Some(doc) = &code.document
-            && code.search.is_none()
-        {
-            let selection = code.selection.as_ref().and_then(|s| s.range(doc));
-            (code.line_height, code.gutter) = paint::document(
-                doc,
-                selection,
-                &mut code.paints,
-                &mut code.scroll,
-                &mut code.horizontal,
-                viewport,
-                layer,
-                &mut self.services.renderer,
-                s,
-                self.ui.mobile,
-            );
+        if let Some(doc) = &code.document && code.search.is_none() {
+            let sel = code.selection.as_ref().and_then(|s| s.range(doc));
+            (code.line_height, code.gutter) = paint::document(doc, sel, &mut code.paints, &mut code.scroll, &mut code.horizontal, vp, layer, &mut self.services.renderer, s, self.ui.mobile);
         } else {
-            code.scroll.max = (code.len() as f32 * layout.row_height - viewport.height).max(0.);
-            code.scroll.value = code.scroll.value.clamp(0., code.scroll.max);
+            code.scroll.clamp_max((code.len() as f32 * layout.row_height - vp.height).max(0.));
             let mut visible_rows = HashSet::new();
             for (i, hit, entry) in &layout.row_hits {
                 visible_rows.insert(*i);
-                if *i == code.row {
-                    layer.clipped_rect(hit.rect, color(0x172330), viewport);
-                }
-                let name = if code.search.is_some() {
-                    entry
-                        .path
-                        .strip_prefix(code.path.as_deref().unwrap_or(""))
-                        .unwrap_or(&entry.path)
-                        .trim_start_matches('/')
-                } else {
-                    &entry.name
-                };
+                if *i == code.row { layer.clipped_rect(hit.rect, color(0x172330), vp); }
                 if code.search.is_some() {
-                    let name = name.to_owned();
-                    paint::matched_label(
-                        &mut code,
-                        *i,
-                        &name,
-                        Rect::new(hit.rect.x + 10. * s, hit.rect.y + 9. * s, hit.rect.width - 20. * s, layout.row_height),
-                        viewport,
-                        layer,
-                        &mut self.services.renderer,
-                        s,
-                    );
+                    let name = entry.path.strip_prefix(code.path.as_deref().unwrap_or("")).unwrap_or(&entry.path).trim_start_matches('/').to_owned();
+                    paint::matched_label(&mut code, *i, &name, Rect::new(hit.rect.x + 10. * s, hit.rect.y + 9. * s, hit.rect.width - 20. * s, layout.row_height), vp, layer, &mut self.services.renderer, s);
                 } else {
-                    paint::entry_label(
-                        name,
-                        entry.directory,
-                        Rect::new(hit.rect.x + 10. * s, hit.rect.y + 11. * s, hit.rect.width - 20. * s, 24. * s),
-                        viewport,
-                        layer,
-                        &mut self.services.renderer,
-                        s,
-                    );
+                    paint::entry_label(&entry.name, entry.directory, Rect::new(hit.rect.x + 10. * s, hit.rect.y + 11. * s, hit.rect.width - 20. * s, 24. * s), vp, layer, &mut self.services.renderer, s);
                 }
                 self.ui.interact.highlight(layer, hit.key, hit.rect, hit.corners, hit.clip, hit.enabled, false);
             }
             code.paints.retain(|id, (_, paint)| {
                 let keep = visible_rows.contains(&(*id as usize));
-                if !keep && let Some(p) = paint.take() {
-                    self.services.renderer.text.drop_paint(p);
-                }
+                if !keep && let Some(p) = paint.take() { self.services.renderer.text.drop_paint(p); }
                 keep
             });
             if code.len() == 0 {
-                let text = code.error.as_deref().unwrap_or(if code.loading {
-                    "Loading remote files…"
-                } else if code.search.is_some()
-                    && code.index_seen.as_ref().is_none_or(|u| u.index.is_none() || u.indexing)
-                {
-                    "Syncing file names…"
-                } else if code.search.is_some()
-                    && code.matches.as_ref().is_none_or(|m| m.generation != code.match_generation)
-                {
-                    "Matching…"
-                } else if code.search.is_some() {
-                    "No matching files"
-                } else {
-                    "No visible entries on this page"
-                });
-                self.services.renderer.label(
-                    layer,
-                    text,
-                    Rect::new(viewport.x + 24. * s, viewport.y + 32. * s, viewport.width - 48. * s, 100. * s),
-                    14. * s,
-                    color(0x82909f),
-                    false,
-                );
+                let text = code.error.as_deref().unwrap_or(if code.loading { "Loading remote files…" }
+                    else if code.search.is_some() && code.index_seen.as_ref().is_none_or(|u| u.index.is_none() || u.indexing) { "Syncing file names…" }
+                    else if code.search.is_some() && code.matches.as_ref().is_none_or(|m| m.generation != code.match_generation) { "Matching…" }
+                    else if code.search.is_some() { "No matching files" }
+                    else { "No visible entries on this page" });
+                self.services.renderer.label(layer, text, Rect::new(vp.x + 24. * s, vp.y + 32. * s, vp.width - 48. * s, 100. * s), 14. * s, color(0x82909f), false);
             }
         }
 
         code.preview_viewport = layout.preview_viewport;
-        if let Some(header_y) = layout.preview_header_y {
-            layer.rect(Rect::new(b.x, header_y, b.width, 36. * s), color(0x111923));
+        if let Some(hy) = layout.preview_header_y {
+            layer.rect(Rect::new(b.x, hy, b.width, 36. * s), color(0x111923));
             let selected = code.entry(code.row);
-            let title = selected
-                .as_ref()
-                .map(|e| {
-                    e.path
-                        .strip_prefix(code.path.as_deref().unwrap_or(""))
-                        .unwrap_or(&e.path)
-                        .trim_start_matches('/')
-                })
-                .unwrap_or("Preview");
-            self.services.renderer.label(
-                layer,
-                title,
-                Rect::new(b.x + 14. * s, header_y + 9. * s, (b.width - 100. * s).max(1.), 24. * s),
-                12. * s,
-                color(0xb7c2ce),
-                false,
-            );
+            let title = selected.as_ref().map(|e| e.path.strip_prefix(code.path.as_deref().unwrap_or("")).unwrap_or(&e.path).trim_start_matches('/')).unwrap_or("Preview");
+            self.services.renderer.label(layer, title, Rect::new(b.x + 14. * s, hy + 9. * s, (b.width - 100. * s).max(1.), 24. * s), 12. * s, color(0xb7c2ce), false);
             let preview = layout.preview_viewport;
             layer.rect(preview, color(0x0b1118));
             if let Some(doc) = &code.preview {
-                paint::document(
-                    doc,
-                    None,
-                    &mut code.preview_paints,
-                    &mut code.preview_scroll,
-                    &mut code.preview_horizontal,
-                    preview,
-                    layer,
-                    &mut self.services.renderer,
-                    s,
-                    self.ui.mobile,
-                );
+                paint::document(doc, None, &mut code.preview_paints, &mut code.preview_scroll, &mut code.preview_horizontal, preview, layer, &mut self.services.renderer, s, self.ui.mobile);
             }
             if code.preview.is_none() || code.preview_error.is_some() {
-                let text = code.preview_error.as_deref().unwrap_or(if code.preview_loading {
-                    "Loading preview…"
-                } else {
-                    "Select a file to preview"
-                });
+                let text = code.preview_error.as_deref().unwrap_or(if code.preview_loading { "Loading preview…" } else { "Select a file to preview" });
                 layer.rect(Rect::new(preview.x, preview.y, preview.width, 50. * s), color(0x0b1118));
-                self.services.renderer.clipped_label(
-                    layer,
-                    text,
-                    Rect::new(preview.x + 14. * s, preview.y + 14. * s, (preview.width - 28. * s).max(1.), 36. * s),
-                    13. * s,
-                    color(0x82909f),
-                    false,
-                    preview,
-                );
+                self.services.renderer.clipped_label(layer, text, Rect::new(preview.x + 14. * s, preview.y + 14. * s, (preview.width - 28. * s).max(1.), 36. * s), 13. * s, color(0x82909f), false, preview);
             }
             code.preview_scroll.paint(layer, preview, s, &self.ui.interact, key_of(&"code_preview_v"));
         }
@@ -1630,203 +845,70 @@ impl App {
         for (hit, label, icon, style) in &layout.buttons {
             paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, *icon, *style, s);
         }
-        code.scroll.paint(layer, viewport, s, &self.ui.interact, key_of(&"code_v"));
-        let _ = (layout.bottom, layout.paging);
+        code.scroll.paint(layer, vp, s, &self.ui.interact, key_of(&"code_v"));
         self.code.view = Some(code);
     }
 
     pub(super) fn route_code(&mut self, b: Rect, event: &InputEvent<'_>) -> bool {
-        if let InputEvent::Text(text) = event
-            && self.ui.interact.focus.is_none()
-            && self.code_key(text, false, false)
-        {
-            return true;
-        }
-        if let InputEvent::Key { key, ctrl, shift } = *event
-            && !self.composing()
-            && self.code_key(key, ctrl, shift)
-        {
-            return true;
-        }
-        let Some(code) = &self.code.view else {
-            return false;
-        };
-        if code.identity != self.controller.identity
-            || code.lineage != self.controller.account.source_lineage
-            || Some(&code.session) != self.controller.account.selected.as_ref()
-        {
-            self.close_code();
-            return false;
-        }
-        if matches!(event, InputEvent::Back) {
-            self.code_back();
-            return true;
-        }
+        if let InputEvent::Text(text) = event && self.ui.interact.focus.is_none() && self.code_key(text, false, false) { return true; }
+        if let InputEvent::Key { key, ctrl, shift } = *event && !self.composing() && self.code_key(key, ctrl, shift) { return true; }
+        let Some(code) = &self.code.view else { return false; };
+        if matches!(event, InputEvent::Back) { self.code_back(); return true; }
 
         let s = self.ui.scale;
         let layout = layout_code(code, self.ui.interact.focus, self.code.composer_bottom, b, s);
 
-        if let Some(search_rect) = layout.search_rect
-            && self.code.view.as_ref().is_some_and(|v| v.search.is_some())
-        {
-            let inner = Rect::new(
-                search_rect.x + 12. * s,
-                search_rect.y + 10. * s,
-                (search_rect.width - 24. * s).max(1.),
-                (search_rect.height - 20. * s).max(1.),
-            );
+        if let Some(sr) = layout.search_rect && self.code.view.as_ref().is_some_and(|v| v.search.is_some()) {
+            let inner = Rect::new(sr.x + 12. * s, sr.y + 10. * s, (sr.width - 24. * s).max(1.), (sr.height - 20. * s).max(1.));
             let Self { controller, ui, services, code, .. } = self;
             let search = code.view.as_mut().unwrap().search.as_mut().unwrap();
-            let (handled, edited) = route_editor(search, Field::CodeSearch, search_rect, inner, true, event, controller, ui, services);
+            let (handled, edited) = route_editor(search, Field::CodeSearch, sr, inner, true, event, controller, ui, services);
             if edited { self.code_query(); }
             if handled { return true; }
         }
-
-        if let Some(code) = &mut self.code.view {
-            if code.search.is_some()
-                && code.preview_scroll.bar_event(
-                    layout.preview_viewport,
-                    s,
-                    key_of(&"code_preview_v"),
-                    event,
-                    &mut self.ui.interact,
-                )
-            {
-                return true;
-            }
-            if code.scroll.bar_event(layout.viewport, s, key_of(&"code_v"), event, &mut self.ui.interact) {
-                return true;
-            }
+        if let Some(c) = &mut self.code.view {
+            if c.search.is_some() && c.preview_scroll.bar_event(layout.preview_viewport, s, key_of(&"code_preview_v"), event, &mut self.ui.interact) { return true; }
+            if c.scroll.bar_event(layout.viewport, s, key_of(&"code_v"), event, &mut self.ui.interact) { return true; }
         }
-
         let mut all_hits: Vec<ButtonHit<Choice>> = layout.buttons.into_iter().map(|(h, ..)| h).collect();
         all_hits.extend(layout.row_hits.into_iter().map(|(_, h, _)| h));
         let (child, clicked, _) = route_buttons(&all_hits, event, s, &mut self.ui.interact);
-        if let Some(choice) = clicked {
-            let result = self.code_action(choice);
-            self.report(result);
-            return true;
-        }
+        if let Some(choice) = clicked { let r = self.code_action(choice); self.report(r); return true; }
 
         match *event {
             InputEvent::Down { pointer, point, touch } => {
-                if !child && self.code_press(pointer, point, touch) {
-                    return true;
-                }
+                if !child && self.code_press(pointer, point, touch) { return true; }
                 if contains(layout.viewport, point) {
-                    let now = Instant::now();
-                    self.code.pointer = Some(Pointer {
-                        id: pointer,
-                        start: point,
-                        last: point,
-                        at: now,
-                        started: now,
-                        dragged: false,
-                        touch,
-                    });
+                    self.code.pointer = Some(PointerPress::new(key_of(&"code_surface"), pointer, point, touch, false, Instant::now()));
                 }
             }
             InputEvent::Move { pointer, point } => {
-                if self.code.view.as_ref().is_some_and(|v| v.drag_anchor.is_some())
-                    && self.code_motion(pointer, point)
-                {
-                    return true;
-                }
-                if let Some(p) = &mut self.code.pointer
-                    && p.id == pointer
-                {
-                    p.dragged |= (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * s;
-                    p.last = point;
+                if self.code.view.as_ref().is_some_and(|v| v.drag_anchor.is_some()) && self.code_motion(pointer, point) { return true; }
+                if let Some(p) = &mut self.code.pointer && p.pointer == pointer {
+                    p.dragged |= p.past_drag(point, s);
+                    p.point = point;
                 }
             }
             InputEvent::Up { pointer, point } => {
-                if self.code_release(pointer, point) {
-                    return true;
-                }
-                if self.code.pointer.as_ref().is_some_and(|p| p.id == pointer) {
-                    self.code.pointer = None;
-                }
+                if self.code_release(pointer, point) { return true; }
+                if self.code.pointer.is_some_and(|p| p.pointer == pointer) { self.code.pointer = None; }
             }
             InputEvent::Wheel { horizontal, point, .. } => {
-                let Some(code) = &mut self.code.view else {
-                    return false;
-                };
-                return if code.search.is_some() && contains(layout.preview_viewport, point) {
-                    if horizontal {
-                        code.preview_horizontal.event(
-                            layout.preview_viewport,
-                            s,
-                            key_of(&"code_preview_h"),
-                            event,
-                            false,
-                            &mut self.ui.interact,
-                        )
-                    } else {
-                        code.preview_scroll.event(
-                            layout.preview_viewport,
-                            s,
-                            key_of(&"code_preview_v"),
-                            event,
-                            false,
-                            &mut self.ui.interact,
-                        )
-                    }
+                let Some(c) = &mut self.code.view else { return false; };
+                return if c.search.is_some() && contains(layout.preview_viewport, point) {
+                    let (sc, key) = if horizontal { (&mut c.preview_horizontal, "code_preview_h") } else { (&mut c.preview_scroll, "code_preview_v") };
+                    sc.event(layout.preview_viewport, s, key_of(&key), event, false, &mut self.ui.interact)
                 } else if contains(layout.viewport, point) {
-                    if horizontal {
-                        code.horizontal.event(
-                            layout.viewport,
-                            s,
-                            key_of(&"code_h"),
-                            event,
-                            false,
-                            &mut self.ui.interact,
-                        )
-                    } else {
-                        code.scroll.event(
-                            layout.viewport,
-                            s,
-                            key_of(&"code_v"),
-                            event,
-                            false,
-                            &mut self.ui.interact,
-                        )
-                    }
-                } else {
-                    false
-                };
+                    let (sc, key) = if horizontal { (&mut c.horizontal, "code_h") } else { (&mut c.scroll, "code_v") };
+                    sc.event(layout.viewport, s, key_of(&key), event, false, &mut self.ui.interact)
+                } else { false };
             }
             _ => {}
         }
-
-        let Some(code) = &mut self.code.view else {
-            return child;
-        };
-        if code.search.is_some() {
-            let handled = Scroll::axes_event(
-                &mut code.preview_scroll,
-                &mut code.preview_horizontal,
-                layout.preview_viewport,
-                s,
-                key_of(&"code_preview_v"),
-                key_of(&"code_preview_h"),
-                event,
-                child,
-                &mut self.ui.interact,
-            );
-            if handled {
-                return true;
-            }
+        let Some(c) = &mut self.code.view else { return child; };
+        if c.search.is_some() && Scroll::axes_event(&mut c.preview_scroll, &mut c.preview_horizontal, layout.preview_viewport, s, key_of(&"code_preview_v"), key_of(&"code_preview_h"), event, child, &mut self.ui.interact) {
+            return true;
         }
-        Scroll::axes_event(
-            &mut code.scroll,
-            &mut code.horizontal,
-            layout.viewport,
-            s,
-            key_of(&"code_v"),
-            key_of(&"code_h"),
-            event,
-            child,
-            &mut self.ui.interact,
-        )
+        Scroll::axes_event(&mut c.scroll, &mut c.horizontal, layout.viewport, s, key_of(&"code_v"), key_of(&"code_h"), event, child, &mut self.ui.interact)
     }
 }

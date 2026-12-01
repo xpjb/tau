@@ -28,31 +28,22 @@ pub(in crate::app) enum Field {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) enum Cursor {
-    Default,
-    Pointer,
-    Text,
-}
+pub(in crate::app) enum Cursor { Default, Pointer, Text }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app) enum ButtonStyle {
-    Primary,
-    Tonal,
-    Quiet,
-    Destructive,
-}
+pub(in crate::app) enum ButtonStyle { Primary, Tonal, Quiet, Destructive }
 
 pub(in crate::app) fn key_of<T: Hash>(value: &T) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
 }
 
 pub(in crate::app) fn key_pair<A: Hash, B: Hash>(a: &A, b: &B) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    a.hash(&mut hasher);
-    b.hash(&mut hasher);
-    hasher.finish()
+    let mut h = DefaultHasher::new();
+    a.hash(&mut h);
+    b.hash(&mut h);
+    h.finish()
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +56,17 @@ pub(in crate::app) struct PointerPress {
     pub dragged: bool,
     pub claimed: bool,
     pub started: Instant,
+}
+impl PointerPress {
+    pub fn new(key: u64, pointer: u64, point: Vec2, touch: bool, claimed: bool, started: Instant) -> Self {
+        Self { key, pointer, start: point, point, touch, dragged: false, claimed, started }
+    }
+    pub fn past_drag(&self, point: Vec2, scale: f32) -> bool {
+        (point.x - self.start.x).abs() + (point.y - self.start.y).abs() > 7. * scale
+    }
+    pub fn held(&self) -> bool {
+        self.touch && !self.dragged && self.started.elapsed().as_millis() >= 450
+    }
 }
 
 pub(in crate::app) struct ActiveRipple {
@@ -79,14 +81,10 @@ pub(in crate::app) struct MouseClicks {
 impl MouseClicks {
     pub fn press(&mut self, owner: u64, serial: u64, point: Vec2, scale: f32, now: Instant) -> u8 {
         let count = match self.last {
-            Some((id, previous, at, pos, count))
-                if id == owner
-                    && previous.wrapping_add(1) == serial
+            Some((id, prev, at, pos, n))
+                if id == owner && prev.wrapping_add(1) == serial
                     && now.saturating_duration_since(at).as_millis() < 400
-                    && (point.x - pos.x).abs() + (point.y - pos.y).abs() < 6. * scale =>
-            {
-                count + 1
-            }
+                    && (point.x - pos.x).abs() + (point.y - pos.y).abs() < 6. * scale => n + 1,
             _ => 1,
         };
         self.last = (count < 3).then_some((owner, serial, now, point, count));
@@ -120,9 +118,7 @@ impl UiInteract {
         self.dirty = true;
     }
     pub fn release_ripple(&mut self, key: u64) {
-        if let Some(active) = self.ripples.iter_mut().find(|r| r.key == key) {
-            active.ripple.release();
-        }
+        if let Some(a) = self.ripples.iter_mut().find(|r| r.key == key) { a.ripple.release(); }
         self.dirty = true;
     }
     pub fn cancel_ripple(&mut self, key: u64) {
@@ -130,16 +126,8 @@ impl UiInteract {
         self.ripples.retain(|r| r.key != key);
         self.dirty |= self.ripples.len() != before;
     }
-    pub fn highlight(
-        &mut self,
-        layer: &mut Layer,
-        key: u64,
-        rect: Rect,
-        corners: [f32; 4],
-        clip: Rect,
-        enabled: bool,
-        pinned: bool,
-    ) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn highlight(&mut self, layer: &mut Layer, key: u64, rect: Rect, corners: [f32; 4], clip: Rect, enabled: bool, pinned: bool) {
         let now = Instant::now();
         let held = enabled && self.pressed.is_some_and(|p| p.key == key && !p.dragged);
         let ripple = if !enabled {
@@ -156,9 +144,7 @@ impl UiInteract {
                     break;
                 }
             }
-            if !keep {
-                self.ripples.retain(|r| r.key != key);
-            }
+            if !keep { self.ripples.retain(|r| r.key != key); }
             result
         };
         let hovering = enabled
@@ -171,9 +157,7 @@ impl UiInteract {
         let now = Instant::now();
         let pressed_key = self.pressed.filter(|p| !p.dragged).map(|p| p.key);
         self.ripples.retain(|r| !r.ripple.finished(now) && (r.ripple.animating(now) || pressed_key == Some(r.key)));
-        if self.ripples.iter().any(|r| r.ripple.animating(now)) {
-            self.dirty = true;
-        }
+        if self.ripples.iter().any(|r| r.ripple.animating(now)) { self.dirty = true; }
     }
 }
 
@@ -187,14 +171,7 @@ pub(in crate::app) struct Scroll {
 }
 impl Scroll {
     pub fn new(horizontal: bool) -> Self {
-        Self {
-            value: 0.,
-            max: 0.,
-            motion: ScrollMotion::default(),
-            horizontal,
-            candidate: None,
-            drag: None,
-        }
+        Self { value: 0., max: 0., motion: ScrollMotion::default(), horizontal, candidate: None, drag: None }
     }
     pub fn update(&mut self, dt: f32, scale: f32) -> bool {
         let old = self.value;
@@ -204,137 +181,70 @@ impl Scroll {
         }
         active || self.value != old
     }
-    pub fn stop(&mut self) {
-        self.motion.stop();
-        self.candidate = None;
-        self.drag = None;
-    }
-    pub fn set(&mut self, value: f32) {
-        self.value = value.clamp(0., self.max);
-    }
-    pub fn clamp_max(&mut self, max: f32) {
-        self.max = max.max(0.);
-        self.value = self.value.clamp(0., self.max);
-    }
+    pub fn stop(&mut self) { self.motion.stop(); self.candidate = None; self.drag = None; }
+    pub fn set(&mut self, value: f32) { self.value = value.clamp(0., self.max); }
+    pub fn clamp_max(&mut self, max: f32) { self.max = max.max(0.); self.value = self.value.clamp(0., self.max); }
     pub fn shift_wheel(&mut self, delta: f32) {
-        if let Some((target, _)) = &mut self.motion.wheel {
-            *target = (*target + delta).clamp(0., self.max);
-        }
+        if let Some((target, _)) = &mut self.motion.wheel { *target = (*target + delta).clamp(0., self.max); }
     }
     pub fn moving(&self) -> bool {
         self.motion.active() || self.candidate.is_some_and(|c| c.dragged) || self.drag.is_some()
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn axes_event(
-        vertical: &mut Self,
-        horizontal: &mut Self,
-        rect: Rect,
-        scale: f32,
-        v_key: u64,
-        h_key: u64,
-        event: &super::Event<'_>,
-        child: bool,
-        interact: &mut UiInteract,
-    ) -> bool {
+    pub fn axes_event(vertical: &mut Self, horizontal: &mut Self, rect: Rect, scale: f32, v_key: u64, h_key: u64, event: &super::Event<'_>, child: bool, interact: &mut UiInteract) -> bool {
         let sideways = match *event {
             super::Event::Wheel { horizontal, .. } => horizontal,
             super::Event::Move { point, .. } => interact.pressed.is_some_and(|p| {
-                if p.claimed {
-                    p.key == h_key
-                } else {
-                    (point.x - p.start.x).abs() > 1.5 * (point.y - p.start.y).abs()
-                }
+                if p.claimed { p.key == h_key } else { (point.x - p.start.x).abs() > 1.5 * (point.y - p.start.y).abs() }
             }),
             _ => false,
         };
         if sideways {
-            let handled = horizontal.event(rect, scale, h_key, event, child, interact);
-            vertical.event(rect, scale, v_key, event, handled, interact)
+            let h = horizontal.event(rect, scale, h_key, event, child, interact);
+            vertical.event(rect, scale, v_key, event, h, interact)
         } else {
-            let handled = vertical.event(rect, scale, v_key, event, child, interact);
-            if matches!(event, super::Event::Move { .. } | super::Event::Wheel { .. }) {
-                handled
-            } else {
-                horizontal.event(rect, scale, h_key, event, handled, interact)
-            }
+            let v = vertical.event(rect, scale, v_key, event, child, interact);
+            if matches!(event, super::Event::Move { .. } | super::Event::Wheel { .. }) { v }
+            else { horizontal.event(rect, scale, h_key, event, v, interact) }
         }
     }
-    fn coord(&self, p: Vec2) -> f32 {
-        if self.horizontal { p.x } else { p.y }
-    }
+    fn coord(&self, p: Vec2) -> f32 { if self.horizontal { p.x } else { p.y } }
     pub fn thumb(&self, rect: Rect, scale: f32) -> Option<(Rect, Rect)> {
-        if self.horizontal || self.max <= 0. || rect.height <= 0. {
-            return None;
-        }
+        if self.horizontal || self.max <= 0. || rect.height <= 0. { return None; }
         let track = Rect::new(rect.x + rect.width - 12. * scale, rect.y, 12. * scale, rect.height);
         let h = (rect.height * rect.height / (rect.height + self.max)).max(28. * scale).min(rect.height);
-        Some((
-            track,
-            Rect::new(track.x, track.y + (track.height - h) * (self.value / self.max).clamp(0., 1.), track.width, h),
-        ))
+        Some((track, Rect::new(track.x, track.y + (track.height - h) * (self.value / self.max).clamp(0., 1.), track.width, h)))
     }
     pub fn paint(&self, layer: &mut Layer, rect: Rect, scale: f32, interact: &UiInteract, key: u64) {
         if let Some((track, thumb)) = self.thumb(rect, scale) {
             layer.above();
-            let active = interact.pressed.is_some_and(|p| p.key == key)
-                || interact.hovered.is_some_and(|(k, _)| k == key);
+            let active = interact.pressed.is_some_and(|p| p.key == key) || interact.hovered.is_some_and(|(k, _)| k == key);
             let w = if active { 8. } else { 6. } * scale;
-            layer.rounded_rect(
-                Rect::new(track.x + (track.width - w) / 2., thumb.y, w, thumb.height),
-                w / 2.,
-                color(if active { 0xa0aaba } else { 0x596575 }),
-            );
+            layer.rounded_rect(Rect::new(track.x + (track.width - w) / 2., thumb.y, w, thumb.height), w / 2., color(if active { 0xa0aaba } else { 0x596575 }));
         }
     }
-    pub fn bar_event(
-        &mut self,
-        rect: Rect,
-        scale: f32,
-        key: u64,
-        event: &super::Event<'_>,
-        interact: &mut UiInteract,
-    ) -> bool {
-        if let super::Event::Hover(point) = *event {
-            if point.is_some_and(|p| self.thumb(rect, scale).is_some_and(|(track, _)| contains(track, p))) {
-                interact.hovered = Some((key, Cursor::Default));
-                return true;
-            }
+    pub fn bar_event(&mut self, rect: Rect, scale: f32, key: u64, event: &super::Event<'_>, interact: &mut UiInteract) -> bool {
+        if let super::Event::Hover(point) = *event
+            && point.is_some_and(|p| self.thumb(rect, scale).is_some_and(|(track, _)| contains(track, p)))
+        {
+            interact.hovered = Some((key, Cursor::Default));
+            return true;
         }
         if let super::Event::Down { pointer, point, touch } = *event
-            && !touch
-            && let Some((track, thumb)) = self.thumb(rect, scale)
-            && contains(track, point)
+            && !touch && let Some((track, thumb)) = self.thumb(rect, scale) && contains(track, point)
         {
             self.stop();
-            if contains(thumb, point) {
-                self.drag = Some((point.y - thumb.y) / thumb.height);
-            } else {
-                self.set(self.value + if point.y < thumb.y { -track.height * 0.9 } else { track.height * 0.9 });
-            }
-            interact.pressed = Some(PointerPress {
-                key,
-                pointer,
-                start: point,
-                point,
-                touch,
-                dragged: true,
-                claimed: true,
-                started: Instant::now(),
-            });
+            if contains(thumb, point) { self.drag = Some((point.y - thumb.y) / thumb.height); }
+            else { self.set(self.value + if point.y < thumb.y { -track.height * 0.9 } else { track.height * 0.9 }); }
+            let mut p = PointerPress::new(key, pointer, point, touch, true, Instant::now());
+            p.dragged = true;
+            interact.pressed = Some(p);
             interact.dirty = true;
             return true;
         }
         false
     }
-    pub fn event(
-        &mut self,
-        rect: Rect,
-        scale: f32,
-        key: u64,
-        event: &super::Event<'_>,
-        child_handled: bool,
-        interact: &mut UiInteract,
-    ) -> bool {
+    pub fn event(&mut self, rect: Rect, scale: f32, key: u64, event: &super::Event<'_>, child_handled: bool, interact: &mut UiInteract) -> bool {
         let now = Instant::now();
         let old = self.value;
         let mut handled = child_handled;
@@ -344,20 +254,9 @@ impl Scroll {
             {
                 let catching = touch && self.motion.active() && interact.pressed.is_none_or(|p| !p.claimed);
                 self.motion.begin_drag(-self.coord(point), now);
-                self.candidate = Some(PointerPress {
-                    key,
-                    pointer,
-                    start: point,
-                    point,
-                    touch,
-                    dragged: false,
-                    claimed: catching,
-                    started: now,
-                });
+                self.candidate = Some(PointerPress::new(key, pointer, point, touch, catching, now));
                 if catching || interact.pressed.is_none() {
-                    if let Some(prev) = interact.pressed {
-                        interact.cancel_ripple(prev.key);
-                    }
+                    if let Some(prev) = interact.pressed { interact.cancel_ripple(prev.key); }
                     interact.pressed = self.candidate;
                 }
                 handled = true;
@@ -368,37 +267,25 @@ impl Scroll {
             {
                 if let Some(grab) = self.drag {
                     if let Some((track, thumb)) = self.thumb(rect, scale) {
-                        self.set(
-                            (point.y - track.y - grab * thumb.height)
-                                / (track.height - thumb.height).max(1.)
-                                * self.max,
-                        );
+                        self.set((point.y - track.y - grab * thumb.height) / (track.height - thumb.height).max(1.) * self.max);
                     }
                     handled = true;
-                } else if let Some(mut gesture) = self.candidate {
-                    let delta = self.coord(gesture.point) - self.coord(point);
-                    let distance = (self.coord(gesture.start) - self.coord(point)).abs();
+                } else if let Some(mut g) = self.candidate {
+                    let delta = self.coord(g.point) - self.coord(point);
+                    let dist = (self.coord(g.start) - self.coord(point)).abs();
                     let owned = interact.pressed.is_some_and(|p| p.key == key);
                     let available = interact.pressed.is_none_or(|p| p.pointer == pointer && !p.claimed);
-                    if gesture.touch {
-                        self.motion.sample(-self.coord(point), scale, now);
-                    }
-                    if self.max > 0. && (gesture.dragged || distance > 7. * scale) && (owned || available) {
+                    if g.touch { self.motion.sample(-self.coord(point), scale, now); }
+                    if self.max > 0. && (g.dragged || dist > 7. * scale) && (owned || available) {
                         self.set(self.value + delta);
-                        gesture.dragged = true;
-                        gesture.claimed = true;
+                        g.dragged = true;
+                        g.claimed = true;
                         handled = true;
-                        if let Some(prev) = interact.pressed
-                            && prev.key != key
-                        {
-                            interact.cancel_ripple(prev.key);
-                        }
+                        if let Some(prev) = interact.pressed && prev.key != key { interact.cancel_ripple(prev.key); }
                     }
-                    gesture.point = point;
-                    if gesture.claimed {
-                        interact.pressed = Some(gesture);
-                    }
-                    self.candidate = Some(gesture);
+                    g.point = point;
+                    if g.claimed { interact.pressed = Some(g); }
+                    self.candidate = Some(g);
                 }
             }
             super::Event::Up { pointer, .. } => {
@@ -406,22 +293,21 @@ impl Scroll {
                     interact.pressed = None;
                     handled = true;
                 }
-                if let Some(gesture) = self.candidate.filter(|c| c.pointer == pointer) {
-                    if gesture.touch && gesture.claimed && gesture.dragged {
+                if let Some(g) = self.candidate.take().filter(|c| c.pointer == pointer) {
+                    if g.touch && g.claimed && g.dragged {
                         self.motion.end_drag(now, scale);
                         interact.dirty |= self.motion.active();
                     } else {
                         self.motion.stop();
                     }
-                    self.candidate = None;
                 }
                 self.drag = None;
             }
             super::Event::Wheel { amount, horizontal, point, precise }
                 if !child_handled && horizontal == self.horizontal && contains(rect, point) =>
             {
-                if let Some(candidate) = self.candidate.take()
-                    && interact.pressed.is_some_and(|p| p.pointer == candidate.pointer && (!p.claimed || p.key == key))
+                if let Some(c) = self.candidate.take()
+                    && interact.pressed.is_some_and(|p| p.pointer == c.pointer && (!p.claimed || p.key == key))
                 {
                     interact.pressed = None;
                 }
@@ -460,159 +346,92 @@ impl<A> ButtonHit<A> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn paint_button<A>(
-    layer: &mut Layer,
-    renderer: &mut Renderer,
-    interact: &mut UiInteract,
-    hit: &ButtonHit<A>,
-    label: &str,
-    icon: Option<(Icon, f32)>,
-    style: ButtonStyle,
-    scale: f32,
-) {
+pub(in crate::app) fn paint_button<A>(layer: &mut Layer, renderer: &mut Renderer, interact: &mut UiInteract, hit: &ButtonHit<A>, label: &str, icon: Option<(Icon, f32)>, style: ButtonStyle, scale: f32) {
     let rect = hit.rect;
     let clip = intersect(hit.clip, rect);
-    if clip.width <= 0. || clip.height <= 0. {
-        return;
-    }
-    let (background, ink) = match style {
+    if clip.width <= 0. || clip.height <= 0. { return; }
+    let (bg, ink) = match style {
         ButtonStyle::Primary => (Some(0x67d4ff), 0x003546),
         ButtonStyle::Tonal => (Some(0x18212b), 0x67d4ff),
         ButtonStyle::Quiet => (None, 0x67d4ff),
         ButtonStyle::Destructive => (Some(0x402b30), 0xffb4ab),
     };
-    let enabled = hit.enabled;
+    let ink = if hit.enabled { ink } else { 0x68727e };
     layer.with_clip(hit.clip, |layer| {
-        if let Some(bg) = background {
-            layer.clipped_rounded_rect(rect, hit.corners[0], color(if enabled { bg } else { 0x303942 }), hit.clip);
+        if let Some(bg) = bg {
+            layer.clipped_rounded_rect(rect, hit.corners[0], color(if hit.enabled { bg } else { 0x303942 }), hit.clip);
         }
-        interact.highlight(layer, hit.key, rect, hit.corners, hit.clip, enabled, false);
+        interact.highlight(layer, hit.key, rect, hit.corners, hit.clip, hit.enabled, false);
         if let Some((icon, size)) = icon {
-            let size = size * scale;
-            renderer.clipped_icon(
-                layer,
-                icon,
-                Rect::new(rect.x + (rect.width - size) / 2., rect.y + (rect.height - size) / 2., size, size),
-                if enabled { ink } else { 0x68727e },
-                hit.clip,
-            );
+            let sz = size * scale;
+            renderer.clipped_icon(layer, icon, Rect::new(rect.x + (rect.width - sz) / 2., rect.y + (rect.height - sz) / 2., sz, sz), ink, hit.clip);
         } else {
-            let style = sanscale::Style {
-                chain: renderer.faces.prose[0],
-                wrap_em: None,
-                align: sanscale::Align::Left,
-                line_spacing: 1.,
-            };
-            if let Some(block) = renderer.text.shape_transient(label, &style) {
-                let layout = renderer.text.measure(block);
-                let size = (if label.chars().count() == 1 { 20. } else { 14. } * scale)
-                    .min((rect.width - 12. * scale).max(1.) / layout.width_em().max(1.));
+            let st = sanscale::Style { chain: renderer.faces.prose[0], wrap_em: None, align: sanscale::Align::Left, line_spacing: 1. };
+            if let Some(block) = renderer.text.shape_transient(label, &st) {
+                let m = renderer.text.measure(block);
+                let sz = (if label.chars().count() == 1 { 20. } else { 14. } * scale).min((rect.width - 12. * scale).max(1.) / m.width_em().max(1.));
                 layer.draws.push(sanscale::Draw {
                     block,
-                    at: Vec2::new(
-                        rect.x + (rect.width - layout.width_em() * size) / 2.,
-                        rect.y + (rect.height - layout.height_em() * size) / 2.,
-                    ),
-                    size,
-                    color: color(if enabled { ink } else { 0x68727e }),
-                    clip: Some(clip),
-                    ..Default::default()
+                    at: Vec2::new(rect.x + (rect.width - m.width_em() * sz) / 2., rect.y + (rect.height - m.height_em() * sz) / 2.),
+                    size: sz, color: color(ink), clip: Some(clip), ..Default::default()
                 });
             }
         }
     });
 }
 
-pub(in crate::app) fn route_buttons<A: Clone>(
-    items: &[ButtonHit<A>],
-    event: &super::Event<'_>,
-    scale: f32,
-    interact: &mut UiInteract,
-) -> (bool, Option<A>, Option<(Info, Rect)>) {
+pub(in crate::app) fn route_buttons<A: Clone>(items: &[ButtonHit<A>], event: &super::Event<'_>, scale: f32, interact: &mut UiInteract) -> (bool, Option<A>, Option<(Info, Rect)>) {
     match *event {
         super::Event::Hover(Some(point)) => {
             if let Some(item) = items.iter().rev().find(|b| b.contains(point)) {
-                if item.enabled {
-                    interact.hovered = Some((item.key, Cursor::Pointer));
-                }
+                if item.enabled { interact.hovered = Some((item.key, Cursor::Pointer)); }
                 return (true, None, item.info.clone().map(|info| (info, item.rect)));
             }
-            (false, None, None)
         }
         super::Event::Down { pointer, point, touch } => {
             if let Some(item) = items.iter().rev().find(|b| b.contains(point)) {
                 if item.enabled && interact.pressed.is_none() {
                     interact.start_ripple(item.key, item.rect, point);
-                    interact.pressed = Some(PointerPress {
-                        key: item.key,
-                        pointer,
-                        start: point,
-                        point,
-                        touch,
-                        dragged: false,
-                        claimed: false,
-                        started: Instant::now(),
-                    });
+                    interact.pressed = Some(PointerPress::new(item.key, pointer, point, touch, false, Instant::now()));
                 }
                 interact.dirty = true;
                 return (true, None, None);
             }
-            (false, None, None)
         }
         super::Event::Move { pointer, point } => {
-            if let Some(press) = interact.pressed.as_mut()
-                && press.pointer == pointer
-                && items.iter().any(|b| b.key == press.key)
-            {
-                press.dragged |= (point.x - press.start.x).abs() + (point.y - press.start.y).abs() > 7. * scale;
-                press.point = point;
-                if press.dragged {
-                    let k = press.key;
-                    interact.cancel_ripple(k);
-                }
+            if let Some(p) = interact.pressed.as_mut() && p.pointer == pointer && items.iter().any(|b| b.key == p.key) {
+                p.dragged |= p.past_drag(point, scale);
+                p.point = point;
+                if p.dragged { let k = p.key; interact.cancel_ripple(k); }
                 interact.dirty = true;
                 return (true, None, None);
             }
-            (false, None, None)
         }
         super::Event::Up { pointer, point } => {
-            if let Some(press) = interact.pressed
-                && press.pointer == pointer
-                && let Some(item) = items.iter().rev().find(|b| b.key == press.key)
+            if let Some(p) = interact.pressed && p.pointer == pointer
+                && let Some(item) = items.iter().rev().find(|b| b.key == p.key)
             {
                 interact.pressed = None;
-                let clicked = item.enabled && !press.dragged && item.contains(point);
-                if clicked {
-                    interact.release_ripple(item.key);
-                } else {
-                    interact.cancel_ripple(item.key);
-                }
+                let clicked = item.enabled && !p.dragged && item.contains(point);
+                if clicked { interact.release_ripple(item.key); } else { interact.cancel_ripple(item.key); }
                 interact.dirty = true;
-                if clicked
-                    && press.touch
-                    && press.started.elapsed().as_millis() >= 450
-                    && let Some(info) = &item.info
-                {
+                if clicked && p.held() && let Some(info) = &item.info {
                     return (true, None, Some((info.clone(), item.rect)));
                 }
                 return (true, clicked.then(|| item.action.clone()), None);
             }
-            (false, None, None)
         }
-        _ => (false, None, None),
+        _ => {}
     }
+    (false, None, None)
 }
 
 pub(in crate::app) fn held_hit<A: Clone>(items: &[ButtonHit<A>], interact: &UiInteract) -> Option<(A, Vec2)> {
-    let press = interact.pressed.filter(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() >= 450)?;
-    items.iter().rev().find(|b| b.key == press.key && b.contains(press.point)).map(|b| (b.action.clone(), press.point))
+    let p = interact.pressed.filter(PointerPress::held)?;
+    items.iter().rev().find(|b| b.key == p.key && b.contains(p.point)).map(|b| (b.action.clone(), p.point))
 }
 
-pub(in crate::app) fn context_hit<A: Clone>(
-    items: &[ButtonHit<A>],
-    event: &super::Event<'_>,
-    interact: &UiInteract,
-) -> Option<(A, Vec2)> {
+pub(in crate::app) fn context_hit<A: Clone>(items: &[ButtonHit<A>], event: &super::Event<'_>, interact: &UiInteract) -> Option<(A, Vec2)> {
     let point = match *event {
         super::Event::Context(point) => point,
         super::Event::Up { .. } => return held_hit(items, interact),
@@ -624,66 +443,33 @@ pub(in crate::app) fn context_hit<A: Clone>(
 pub(in crate::app) fn paint_field_box(layer: &mut Layer, rect: Rect, focused: bool, scale: f32) {
     let edge = if focused { 2. * scale } else { scale };
     layer.rounded_rect(rect, 4. * scale, color(if focused { 0x67d4ff } else { 0x526170 }));
-    layer.rounded_rect(
-        Rect::new(rect.x + edge, rect.y + edge, rect.width - 2. * edge, rect.height - 2. * edge),
-        3. * scale,
-        color(0x0e141b),
-    );
+    layer.rounded_rect(Rect::new(rect.x + edge, rect.y + edge, rect.width - 2. * edge, rect.height - 2. * edge), 3. * scale, color(0x0e141b));
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn paint_editor(
-    layer: &mut Layer,
-    renderer: &mut Renderer,
-    editor: &mut Editor,
-    rect: Rect,
-    clip: Rect,
-    size: f32,
-    focused: bool,
-    secret: bool,
-    placeholder: &str,
-    decorated: bool,
-    mobile: bool,
-) {
+pub(in crate::app) fn paint_editor(layer: &mut Layer, renderer: &mut Renderer, editor: &mut Editor, rect: Rect, clip: Rect, size: f32, focused: bool, secret: bool, placeholder: &str, decorated: bool, mobile: bool) {
     let visible = intersect(rect, clip);
-    if visible.width <= 0. || visible.height <= 0. {
-        editor.hide();
-        return;
-    }
+    if visible.width <= 0. || visible.height <= 0. { editor.hide(); return; }
     layer.with_clip(clip, |layer| {
         editor.draw(renderer, layer, rect, size, focused, secret, placeholder, decorated);
-        if mobile && focused {
-            editor.draw_selection_handles(&renderer.text, layer);
-        }
+        if mobile && focused { editor.draw_selection_handles(&renderer.text, layer); }
     });
 }
 
-pub(in crate::app) fn update_editor(
-    editor: &mut Editor,
-    field: Field,
-    enabled: bool,
-    dt: f32,
-    model: &Controller,
-    ui: &mut Ui,
-    services: &mut Services,
-) {
-    let interact = &mut ui.interact;
-    let renderer = &mut services.renderer;
+pub(in crate::app) fn update_editor(editor: &mut Editor, field: Field, enabled: bool, dt: f32, model: &Controller, ui: &mut Ui, services: &mut Services) {
+    let (interact, renderer) = (&mut ui.interact, &mut services.renderer);
     let key = key_of(&field);
     let press = interact.pressed.filter(|p| p.key == key);
     if press.is_none() || interact.selection_drag.is_some_and(|(id, _)| id != editor.native_id()) {
         interact.selection_drag = None;
     }
-    if let Some(p) = press.filter(|p| ui.mobile && p.touch && !p.dragged && !p.claimed && p.started.elapsed().as_millis() >= 450 && enabled) {
+    if let Some(p) = press.filter(|p| ui.mobile && !p.claimed && p.held() && enabled) {
         editor.hit(&mut renderer.text, renderer.faces.prose[0], p.point, false);
         editor.select_word();
         if let Some(caret) = editor.ime_rect(&renderer.text) {
             interact.selection_drag = Some((editor.native_id(), Vec2::new(p.point.x - caret.x, p.point.y - caret.y - caret.height / 2.)));
             interact.focus = Some(field);
-            if let Some(pr) = interact.pressed.as_mut() {
-                pr.claimed = true;
-                pr.dragged = true;
-            }
+            if let Some(pr) = interact.pressed.as_mut() { pr.claimed = true; pr.dragged = true; }
             services.platform.push(PlatformAction::Haptic);
             interact.dirty = true;
             ui.focus_native(model, field, editor.native_id());
@@ -691,35 +477,18 @@ pub(in crate::app) fn update_editor(
         }
     }
     if let Some(p) = press.filter(|p| p.dragged && (!p.touch || interact.selection_drag.is_some())) {
-        let point = interact.selection_drag.map_or(p.point, |(_, offset)| Vec2::new(p.point.x - offset.x, p.point.y - offset.y));
+        let point = interact.selection_drag.map_or(p.point, |(_, o)| Vec2::new(p.point.x - o.x, p.point.y - o.y));
         interact.dirty |= editor.drag_scroll(&mut renderer.text, renderer.faces.prose[0], point, dt);
     }
-    if enabled {
-        interact.dirty |= editor.update_scroll(&mut renderer.text, renderer.faces.prose[0], dt, ui.scale);
-    } else {
-        editor.stop_scrolling();
-    }
+    if enabled { interact.dirty |= editor.update_scroll(&mut renderer.text, renderer.faces.prose[0], dt, ui.scale); }
+    else { editor.stop_scrolling(); }
 }
 
 /// Returns `(handled, edited)`.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn route_editor(
-    editor: &mut Editor,
-    field: Field,
-    rect: Rect,
-    clip: Rect,
-    enabled: bool,
-    event: &super::Event<'_>,
-    model: &Controller,
-    ui: &mut Ui,
-    services: &mut Services,
-) -> (bool, bool) {
-    let scale = ui.scale;
-    let mobile = ui.mobile;
-    let pointer_shift = ui.pointer_shift;
-    let input_serial = ui.input_serial;
-    let interact = &mut ui.interact;
-    let renderer = &mut services.renderer;
+pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect, clip: Rect, enabled: bool, event: &super::Event<'_>, model: &Controller, ui: &mut Ui, services: &mut Services) -> (bool, bool) {
+    let (scale, mobile, pointer_shift, input_serial) = (ui.scale, ui.mobile, ui.pointer_shift, ui.input_serial);
+    let (interact, renderer) = (&mut ui.interact, &mut services.renderer);
     let key = key_of(&field);
     let inside = |p: Vec2| contains(clip, p) && contains(rect, p);
     let press = interact.pressed.filter(|p| p.key == key);
@@ -728,12 +497,8 @@ pub(in crate::app) fn route_editor(
         interact.selection_drag = None;
     }
     let now = Instant::now();
-    if let super::Event::Down { point, .. } = *event && enabled && inside(point) {
-        editor.begin_scroll(point, now);
-    }
-    if matches!(*event, super::Event::Up { pointer, .. } if press.is_some_and(|p| p.pointer == pointer && p.touch && p.dragged))
-        && interact.selection_drag.is_none()
-    {
+    if let super::Event::Down { point, .. } = *event && enabled && inside(point) { editor.begin_scroll(point, now); }
+    if matches!(*event, super::Event::Up { pointer, .. } if press.is_some_and(|p| p.pointer == pointer && p.touch && p.dragged)) && interact.selection_drag.is_none() {
         editor.end_scroll(now, scale);
         interact.dirty = true;
     }
@@ -743,14 +508,12 @@ pub(in crate::app) fn route_editor(
             if enabled { interact.hovered = Some((key, Cursor::Text)); }
             return (true, false);
         }
-        super::Event::Down { pointer, point, touch: true }
-            if mobile && focused && enabled && inside(point) && interact.pressed.is_none() =>
-        {
+        super::Event::Down { pointer, point, touch: true } if mobile && focused && enabled && inside(point) && interact.pressed.is_none() => {
             if let Some(offset) = editor.grab_selection_handle(&renderer.text, point) {
                 interact.selection_drag = Some((editor.native_id(), offset));
-                interact.pressed = Some(PointerPress {
-                    key, pointer, start: point, point, touch: true, dragged: true, claimed: true, started: now,
-                });
+                let mut p = PointerPress::new(key, pointer, point, true, true, now);
+                p.dragged = true;
+                interact.pressed = Some(p);
                 interact.dirty = true;
                 return (true, false);
             }
@@ -765,39 +528,29 @@ pub(in crate::app) fn route_editor(
         super::Event::Down { pointer, point, touch } if inside(point) => {
             if enabled && interact.pressed.is_none() {
                 if !touch {
-                    let clicks = if pointer_shift {
-                        interact.clicks.last = None;
-                        1
-                    } else {
-                        interact.clicks.press(editor.native_id(), input_serial, point, scale, now)
-                    };
+                    let clicks = if pointer_shift { interact.clicks.last = None; 1 }
+                        else { interact.clicks.press(editor.native_id(), input_serial, point, scale, now) };
                     editor.mouse_down(&mut renderer.text, renderer.faces.prose[0], point, clicks, focused && pointer_shift);
                     interact.focus = Some(field);
                 }
-                interact.pressed = Some(PointerPress {
-                    key, pointer, start: point, point, touch, dragged: false, claimed: !touch, started: now,
-                });
+                interact.pressed = Some(PointerPress::new(key, pointer, point, touch, !touch, now));
             }
             interact.dirty = true;
             return (true, false);
         }
         super::Event::Move { pointer, point } if press.is_some_and(|p| p.pointer == pointer) => {
             let p = press.unwrap();
-            if p.touch && let Some((_, offset)) = interact.selection_drag {
-                editor.hit(&mut renderer.text, renderer.faces.prose[0], Vec2::new(point.x - offset.x, point.y - offset.y), true);
+            if p.touch && let Some((_, o)) = interact.selection_drag {
+                editor.hit(&mut renderer.text, renderer.faces.prose[0], Vec2::new(point.x - o.x, point.y - o.y), true);
             } else if p.touch {
                 editor.sample_scroll(point, scale, now);
-                if p.dragged || (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale {
-                    if let Some(pr) = interact.pressed.as_mut() {
-                        pr.dragged = true;
-                        pr.claimed = true;
-                        pr.point = point;
-                    }
+                if p.dragged || p.past_drag(point, scale) {
+                    if let Some(pr) = interact.pressed.as_mut() { pr.dragged = true; pr.claimed = true; pr.point = point; }
                     let amount = if editor.single_line { p.point.x - point.x } else { p.point.y - point.y };
                     editor.wheel(&mut renderer.text, renderer.faces.prose[0], amount, false);
                 }
             } else {
-                if p.dragged || (point.x - p.start.x).abs() + (point.y - p.start.y).abs() > 7. * scale {
+                if p.dragged || p.past_drag(point, scale) {
                     interact.clicks.last = None;
                     if let Some(pr) = interact.pressed.as_mut() { pr.dragged = true; }
                 }
@@ -813,16 +566,11 @@ pub(in crate::app) fn route_editor(
             if enabled && !p.dragged && inside(point) && mobile {
                 interact.focus = Some(field);
                 editor.hit(&mut renderer.text, renderer.faces.prose[0], point, false);
-                if p.started.elapsed().as_millis() >= 450 {
-                    editor.select_word();
-                    services.platform.push(PlatformAction::InputMenu);
-                }
+                if p.held() { editor.select_word(); services.platform.push(PlatformAction::InputMenu); }
                 focus_native = true;
             }
             interact.dirty = true;
-            if focus_native {
-                ui.focus_native(model, field, editor.native_id());
-            }
+            if focus_native { ui.focus_native(model, field, editor.native_id()); }
             return (true, false);
         }
         super::Event::Wheel { amount, horizontal, point, precise } if inside(point) => {
@@ -831,23 +579,10 @@ pub(in crate::app) fn route_editor(
                 interact.dirty |= scrolled;
                 return (scrolled, false);
             }
-            return (false, false);
         }
-        super::Event::Preedit(text, cursor) if focused => {
-            editor.preedit(text.into(), cursor);
-            interact.dirty = true;
-            return (true, false);
-        }
-        super::Event::Text(text) if focused && enabled => {
-            editor.replace(text);
-            interact.dirty = true;
-            return (true, editor.value != before);
-        }
-        super::Event::PasteField { field: owner, text } if owner == field && enabled => {
-            editor.replace(text);
-            interact.dirty = true;
-            return (true, editor.value != before);
-        }
+        super::Event::Preedit(text, cursor) if focused => { editor.preedit(text.into(), cursor); interact.dirty = true; return (true, false); }
+        super::Event::Text(text) if focused && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.value != before); }
+        super::Event::PasteField { field: owner, text } if owner == field && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.value != before); }
         super::Event::Key { key: k, ctrl, shift } if focused && enabled => {
             let mut want_paste = false;
             if editor.composing() {
@@ -861,9 +596,7 @@ pub(in crate::app) fn route_editor(
                 editor.key(&mut renderer.text, renderer.faces.prose[0], k, ctrl, shift);
             }
             interact.dirty = true;
-            if want_paste {
-                ui.request_paste(model, field, &mut services.platform);
-            }
+            if want_paste { ui.request_paste(model, field, &mut services.platform); }
             return (true, editor.value != before);
         }
         _ => {}
@@ -872,16 +605,10 @@ pub(in crate::app) fn route_editor(
 }
 
 pub(in crate::app) fn route_tab(fields: &[Field], shift: bool, composing: bool, interact: &mut UiInteract) -> bool {
-    if composing {
-        return true;
-    }
-    if !fields.is_empty() {
-        let current = fields.iter().position(|f| Some(*f) == interact.focus);
-        let next = if shift {
-            current.map_or(fields.len() - 1, |i| (i + fields.len() - 1) % fields.len())
-        } else {
-            current.map_or(0, |i| (i + 1) % fields.len())
-        };
+    if !composing && !fields.is_empty() {
+        let cur = fields.iter().position(|f| Some(*f) == interact.focus);
+        let next = if shift { cur.map_or(fields.len() - 1, |i| (i + fields.len() - 1) % fields.len()) }
+            else { cur.map_or(0, |i| (i + 1) % fields.len()) };
         interact.focus = Some(fields[next]);
         interact.dirty = true;
     }
