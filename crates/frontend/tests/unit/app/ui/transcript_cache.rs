@@ -5,7 +5,7 @@ use crate::feed::MessageId;
 fn layout(rows: usize) -> Layout {
     Layout { measured: (1, 1, 1), placed: (0..rows).map(|i| Placed {
         key: i.to_string(), item: ItemId::Message(MessageId::Event(i.to_string())), stamp: 0, exact: true,
-        top: 0., height: 20., sender: tau_net::EventRole::Assistant, text_keys: vec![], overflow: 0.,
+        top: 0., height: 20., sender: tau_net::EventRole::Assistant, error: false, text_keys: vec![], overflow: 0.,
     }).collect() }
 }
 

@@ -14,6 +14,16 @@ use std::{
     time::Instant,
 };
 mod cache;
+mod minimap;
+
+fn transcript_columns(viewport: Rect, s: f32, mobile: bool) -> (f32, f32) {
+    let map_w = minimap::strip_width(viewport.width, s, mobile);
+    let avail = (viewport.width - map_w).max(160. * s);
+    let pad = if mobile { 12. } else { 28. } * s;
+    let width = (avail - pad).min(900. * s).max(160. * s);
+    let x = viewport.x + (avail - width) / 2.;
+    (x, width)
+}
 
 pub(in crate::app) struct Placed {
     pub key: String,
@@ -23,6 +33,7 @@ pub(in crate::app) struct Placed {
     pub top: f32,
     pub height: f32,
     sender: tau_net::EventRole,
+    error: bool,
     text_keys: Vec<String>,
     overflow: f32,
 }
@@ -45,6 +56,7 @@ pub(in crate::app) struct Transcript {
     pub autoscroll: Option<Autoscroll>,
     pub hints: Vec<(Rect, Info)>,
     pub selecting: bool,
+    minimap_drag: Option<f32>,
     binding: Option<(String, Option<String>, Option<String>)>,
 }
 impl Transcript {
@@ -63,6 +75,7 @@ impl Transcript {
             autoscroll: None,
             hints: vec![],
             selecting: false,
+            minimap_drag: None,
             binding: None,
         }
     }
@@ -76,6 +89,7 @@ impl Transcript {
         self.scroll.stop();
         self.horizontal.stop();
         self.selecting = false;
+        self.minimap_drag = None;
         self.autoscroll = None;
     }
     fn anchor<'a>(&self, key: &str, rows: impl IntoIterator<Item = &'a MessageRow>) -> Option<f32> {
@@ -102,6 +116,9 @@ impl Transcript {
     }
     fn hscroll_key() -> u64 {
         key_pair(&"tr-scroll-h", &0u8)
+    }
+    fn minimap_key() -> u64 {
+        key_pair(&"tr-minimap", &0u8)
     }
 }
 
@@ -336,8 +353,7 @@ impl App {
         self.bind_transcript();
         self.transcript.hints.clear();
         let s = self.ui.scale;
-        let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
-        let x = viewport.x + (viewport.width - width) / 2.;
+        let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
         let bubble_width = width * 0.9;
         let quick_models = self.controller.quick_start(&session);
         let quick_h = if quick_models { quick_models_height(&self.controller, s, width) } else { 0. };
@@ -384,15 +400,17 @@ impl App {
                 let chat = &self.controller.chats[&session];
                 let stamp = item.stamp(chat);
                 let sender = item.sender(chat);
+                let error = item.root(chat).and_then(|id| chat.feed.event(id)).is_some_and(|e| e.is_error || e.error_message.is_some());
                 if let Some(mut old) = previous.remove(&key).filter(|p| p.stamp == stamp && self.transcript.measured.is_some_and(|(_, w, sc)| (w, sc) == (signature.1, signature.2))) {
                     old.item = item;
                     old.sender = sender;
+                    old.error = error;
                     self.transcript.placed.push(old);
                     continue;
                 }
                 let height = match item { ItemId::Details { .. } => 62., ItemId::Tool(_) => 36., _ => 80. } * s;
                 let text_keys = if matches!(item, ItemId::Message(_)) { vec![key.clone()] } else { vec![] };
-                self.transcript.placed.push(Placed { key, item, stamp, exact: false, top: 0., height, sender, text_keys, overflow: 0. });
+                self.transcript.placed.push(Placed { key, item, stamp, exact: false, top: 0., height, sender, error, text_keys, overflow: 0. });
             }
             self.transcript.measured = Some(signature);
             self.transcript.generation = self.controller.chats[&session].feed.generation.clone();
@@ -487,7 +505,7 @@ impl App {
         {
             self.ui.dirty |= self.services.renderer.extend_selection(caret);
         }
-        self.transcript.scroll.paint(layer, viewport, s, &self.ui.interact, Transcript::vscroll_key());
+        minimap::paint(&self.transcript, layer, viewport, s, self.ui.mobile, &self.ui.interact);
         if let Some(auto) = &self.transcript.autoscroll {
             let a = auto.anchor;
             layer.above();
@@ -566,15 +584,28 @@ impl App {
             }
             self.transcript.history_attempt = None;
         }
-        if self.transcript.scroll.bar_event(viewport, s, Transcript::vscroll_key(), event, &mut self.ui.interact) {
-            if matches!(event, Event::Down { .. }) { self.remember_scroll(); }
+        let (handled_map, scrolled_map) = minimap::route(
+            &mut self.transcript,
+            viewport,
+            s,
+            self.ui.mobile,
+            event,
+            &mut self.ui.interact,
+        );
+        if handled_map {
+            if scrolled_map {
+                self.remember_scroll();
+                if matches!(event, Event::Up { .. }) {
+                    let result = self.save_transcript();
+                    self.report(result);
+                }
+            }
             return true;
         }
 
         let mut child = false;
         if self.controller.quick_start(&session) {
-            let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
-            let x = viewport.x + (viewport.width - width) / 2.;
+            let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
             let quick_h = quick_models_height(&self.controller, s, width);
             let quick_top = if self.controller.chats[&session].feed.order.is_empty() {
                 ((viewport.height - quick_h) / 2.).max(12. * s)
