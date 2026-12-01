@@ -201,7 +201,7 @@ impl Controller {
     fn apply_snapshot(&mut self, id: &str, view: crate::replica::View, clear_opening: bool) -> Result<()> {
         let chat = self.chats.get_mut(id).context("Unknown cached chat")?;
         let delivered = chat.feed.native_view(view)?;
-        chat.feed.synchronized = chat.feed.queue.available;
+        chat.feed.synchronized = chat.feed.queue.available && self.remote.is_synced(id);
         if clear_opening { chat.feed.opening = false; }
         let before = chat.local.pending.len();
         chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
@@ -289,7 +289,7 @@ impl Controller {
             if let Some(view) = self.remote.snapshot(id)? {
                 let feed = &mut self.chats.get_mut(id).unwrap().feed;
                 feed.native_view(view)?;
-                feed.synchronized = false;
+                feed.synchronized = feed.queue.available && self.remote.is_synced(id);
                 self.chats.get_mut(id).unwrap().reconcile();
             }
         }
@@ -1203,7 +1203,6 @@ impl Controller {
                 self.file_index=Some(update); changed=true;
             }
         }
-        let mut scopes = std::collections::HashSet::new();
         for _ in 0..256 {
             let Some(notice) = self.network.as_mut().and_then(|n|n.replicas.try_recv().ok()) else { break; };
             match notice {
@@ -1212,19 +1211,15 @@ impl Controller {
                     if let Some(chat)=self.chats.get_mut(&scope) {chat.feed.loading=false;}
                     self.report_sync_error(error,Some(scope));
                 }
-                net::ReplicaNotice::Changed(scope) => {
-                    if self.sync_error_scope.as_deref()==Some(scope.as_str()) {self.sync_error=None;self.sync_error_scope=None;}
-                    // Background chunks advance interests without redrawing the
-                    // foreground conversation for every unselected token.
-                    changed |= self.transport_error.take().is_some() || self.account.selected.as_ref()==Some(&scope);
-                    scopes.insert(scope);
-                }
             }
         }
+        let scopes = self.remote.take_dirty();
         {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("controller_poll", "refresh_replicas");
             for scope in scopes {
+                if self.sync_error_scope.as_deref()==Some(scope.as_str()) {self.sync_error=None;self.sync_error_scope=None;}
+                changed |= self.transport_error.take().is_some() || self.account.selected.as_ref()==Some(&scope);
                 self.plan_dirty.set(true);
                 if self.chats.get(&scope).is_some_and(|chat| !chat.feed.generation.is_empty() || !chat.local.pending.is_empty())
                     || self.account.selected.as_ref() == Some(&scope)
@@ -1254,8 +1249,7 @@ impl Controller {
     }
     fn refresh_blocks(&mut self, scope: &str) -> Result<()> {
         self.plan_dirty.set(true);
-        let force = self.chats.get(scope).is_none_or(|chat| chat.feed.generation.is_empty());
-        if let Some(view) = self.remote.changes(scope, force)? {
+        if self.chats.contains_key(scope) && let Some(view) = self.remote.snapshot(scope)? {
             self.apply_snapshot(scope, view, true)?;
         }
         Ok(())
@@ -1591,7 +1585,7 @@ impl Controller {
     }
     pub fn message(&mut self, message: ServerMessage) -> Result<()> {
         match message {
-            ServerMessage::LiveUpdate { .. } | ServerMessage::SessionSynced { .. } => {},
+            ServerMessage::LiveUpdate { .. } | ServerMessage::ChatDelta { .. } => {},
             ServerMessage::Operation {operation_id,registered,response} => {
                 if let Some(saved)=self.account.pending_controls.get(&operation_id).cloned() {
                     if registered && !saved.accepted {
@@ -1623,6 +1617,7 @@ impl Controller {
                 if self.receipt_inflight.as_ref().is_some_and(|(_,session,ids,_)|session==&session_id && ids.iter().all(|id|reports.iter().any(|r|&r.id==id))) {self.receipt_inflight=None;}
                 self.ensure_chat(&session_id)?;
                 let chat = self.chats.get_mut(&session_id).unwrap();
+                let mut needs_sync = false;
                 for report in reports {
                     if let Some(notice)=&report.notice {self.notice=Some(notice.clone().into());}
                     if let Some(pending) = chat.local.pending.iter_mut().find(|p|p.request.id == report.id) {
@@ -1635,14 +1630,20 @@ impl Controller {
                         else if report.accepted {
                             if matches!(&pending.request.command, ClientCommand::Prompt { text, .. } if !text.starts_with('/')) {
                                 pending.status=Delivery::Accepted;pending.detail=Some("Accepted; synchronizing message".into());
+                                needs_sync = true;
                             } else if matches!(pending.request.command,ClientCommand::QueueControl {operation:QueueOperation::Edit {..}|QueueOperation::Delete {..},..}) {
                                 pending.status=Delivery::Accepted;pending.detail=Some("Accepted; synchronizing queue".into());
+                                needs_sync = true;
                             } else {chat.local.pending.retain(|p|p.request.id!=report.id);}
                         }
                     }
                 }
                 chat.local.reconcile_complete(&chat.feed.queue,&[],&chat.feed.incomplete);chat.reconcile();
+                let still_waiting = needs_sync && chat.local.pending.iter().any(|p| p.status == Delivery::Accepted);
                 self.store.save_chat(&self.identity,&session_id,&chat.local)?;
+                if still_waiting && let Some(network) = &self.network {
+                    let _ = network.refresh_chat(session_id);
+                }
             }
             ServerMessage::SessionPage {catalog_id,revision,after,next,mut sessions,states}=>{
                 let Some(catalog)=&mut self.catalog else {return Ok(());};
@@ -1728,12 +1729,22 @@ impl Controller {
             ServerMessage::ResyncRequired { session_id } => {
                 if self.epoch.is_some() {
                     if let Some(id) = session_id {
+                        self.remote.mark_unsynced(&id);
                         self.requests.retain(|_,command|!matches!(command,ClientCommand::GetSession {session_id} if session_id==&id));
-                        if let Some(chat)=self.chats.get_mut(&id) {chat.feed.opening=false;}
+                        if let Some(chat)=self.chats.get_mut(&id) {chat.feed.synchronized=false; chat.feed.opening=false;}
+                        self.plan_dirty.set(true);
+                        if let Some(network) = &self.network { let _ = network.refresh_chat(id.clone()); }
                         self.open(&id)?;
                     } else {
                         self.request(ClientCommand::ListSessions)?;
-                        for id in self.chats.keys().cloned().collect::<Vec<_>>() {self.open(&id)?;}
+                        for id in self.chats.keys().cloned().collect::<Vec<_>>() {
+                            if self.chats[&id].local.pending.iter().any(|p| p.status == Delivery::Accepted)
+                                && let Some(network) = &self.network
+                            {
+                                let _ = network.refresh_chat(id.clone());
+                            }
+                            self.open(&id)?;
+                        }
                     }
                 }
             }
@@ -1759,6 +1770,7 @@ impl Controller {
                     self.notice = Some(notice.into());
                 }
                 let mut matched = false;
+                let mut refresh_ids = Vec::new();
                 for (id, chat) in &mut self.chats {
                     if let Some(p) = chat
                         .local
@@ -1783,8 +1795,14 @@ impl Controller {
                             chat.local.pending.retain(|p| p.request.id != request_id);
                         }
                         chat.local.reconcile_complete(&chat.feed.queue,&[],&chat.feed.incomplete);chat.reconcile();
+                        if ok && !uncertain && chat.local.pending.iter().any(|p| p.request.id == request_id && p.status == Delivery::Accepted) {
+                            refresh_ids.push(id.clone());
+                        }
                         self.store.save_chat(&self.identity, id, &chat.local)?;
                     }
+                }
+                if let Some(network) = &self.network {
+                    for id in refresh_ids { let _ = network.refresh_chat(id); }
                 }
                 let draft_create = self.is_draft(&request_id);
                 let command = self.requests.remove(&request_id).or_else(||self.account.pending_controls.get(&request_id).map(|saved|saved.request.command.clone()));

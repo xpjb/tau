@@ -25,6 +25,7 @@ pub struct AgentSession {
     pub store: StateStore,
     pub events: tokio::sync::broadcast::Sender<tau_net::ServerMessage>,
     pub revision: u64,
+    pub head_seq: u64,
     pub model: SessionModel,
     pub thinking: String,
     pub running: bool,
@@ -71,11 +72,22 @@ impl SessionContent {
             change.head = next.head; entries.push(entry);
         }
         change.queue = queue.clone();
-        let (saved, head_seq) = agent.store.commit(id,agent.revision,entries,change.events.clone(),queue,receipt,bump).await?;
-        agent.revision = saved.revision; agent.model = saved.model; agent.thinking = saved.thinking;
+        let (saved, prev_seq, head_seq) = agent.store.commit(id,agent.revision,entries,change.events.clone(),queue,receipt,bump).await?;
+        agent.revision = saved.revision; agent.head_seq = head_seq; agent.model = saved.model; agent.thinking = saved.thinking;
         agent.tokens = saved.tokens; agent.context_window = saved.context_window; agent.needs_turn = saved.needs_turn;
-        let _ = agent.events.send(tau_net::ServerMessage::SessionSynced { session_id: id.into(), head_seq });
-        self.transcript.as_mut().unwrap().apply(&change)
+        let pushed_events: Vec<tau_net::Event> = change.events.iter().cloned().map(tau_net::Event::truncated_for_wire).collect();
+        let pushed_removed = change.removed.clone();
+        self.transcript.as_mut().unwrap().apply(&change)?;
+        let queue = self.transcript.as_ref().unwrap().queue.clone();
+        let _ = self.agent.as_ref().unwrap().events.send(tau_net::ServerMessage::ChatDelta {
+            session_id: id.into(),
+            prev_seq,
+            head_seq,
+            events: pushed_events,
+            removed: pushed_removed,
+            queue,
+        });
+        Ok(())
     }
     pub async fn save_queue(&mut self, id: &str, queue: QueueState, receipt: Option<Receipt>) -> Result<()> {
         self.commit(id,Vec::new(),Some(queue),receipt).await
@@ -98,6 +110,7 @@ impl SessionContent {
         if let Some(agent) = &self.agent && (!pushed_events.is_empty() || !pushed_removed.is_empty()) {
             let _ = agent.events.send(tau_net::ServerMessage::LiveUpdate {
                 session_id: id.into(),
+                head_seq: agent.head_seq,
                 events: pushed_events,
                 removed: pushed_removed,
             });
@@ -182,7 +195,7 @@ impl AgentManager {
                 let pushed: Vec<tau_net::Event> = interrupted.events.iter().cloned().map(tau_net::Event::truncated_for_wire).collect();
                 let _ = content.transcript.as_mut().unwrap().apply(&interrupted);
                 if let Some(agent) = &content.agent {
-                    let _ = agent.events.send(tau_net::ServerMessage::LiveUpdate { session_id: id.clone(), events: pushed, removed: vec![] });
+                    let _ = agent.events.send(tau_net::ServerMessage::LiveUpdate { session_id: id.clone(), head_seq: agent.head_seq, events: pushed, removed: vec![] });
                 }
             }
             if let Err(error) = &result && !cancelled {
@@ -280,13 +293,20 @@ impl AgentManager {
             tokio::pin!(generation);
             let mut partial = json!({"role":"assistant","content":""});
             let mut started = HashMap::new();
+            let mut dirty = false;
+            let mut paint = tokio::time::Instant::now();
             let completion = loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break Err(anyhow::anyhow!("Aborted")),
+                    _ = tokio::time::sleep_until(paint), if dirty => {
+                        runtime.content.lock().await.live(id, &stream, assistant_message(&partial, &selected, "", &mut started)).await?;
+                        dirty = false;
+                        paint = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+                    }
                     Some(message) = receiver.recv() => {
                         partial = message;
-                        runtime.content.lock().await.live(id, &stream, assistant_message(&partial, &selected, "", &mut started)).await?;
+                        dirty = true;
                     }
                     result = &mut generation => break result,
                 }

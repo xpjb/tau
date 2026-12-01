@@ -171,7 +171,16 @@ async fn handle_control(stream: Stream, state: ServerState) -> Result<()> {
         loop {
             match broadcast.recv().await {
                 Ok(message) => {
-                    if broadcast_tx.send(ControlServer::Message(Box::new(message))).await.is_err() {
+                    let ephemeral_live = matches!(
+                        &message,
+                        ServerMessage::LiveUpdate { events, .. }
+                            if events.iter().all(|e| e.phase == tau_net::EventPhase::Live)
+                    );
+                    if ephemeral_live {
+                        if broadcast_tx.capacity() > 16 {
+                            let _ = broadcast_tx.try_send(ControlServer::Message(Box::new(message)));
+                        }
+                    } else if broadcast_tx.send(ControlServer::Message(Box::new(message))).await.is_err() {
                         break;
                     }
                 }

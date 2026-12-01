@@ -332,11 +332,11 @@ impl StateStore {
     }
     // Commit before publishing any saved transcript/queue change. The revision is
     // a database CAS, not another transcript event sequence.
-    pub async fn commit(&self, id: &str, revision: u64, entries: Vec<Value>, events: Vec<Event>, queue: Option<QueueState>, receipt: Option<Receipt>, bump: bool) -> Result<(StoredSession, u64)> {
+    pub async fn commit(&self, id: &str, revision: u64, entries: Vec<Value>, events: Vec<Event>, queue: Option<QueueState>, receipt: Option<Receipt>, bump: bool) -> Result<(StoredSession, u64, u64)> {
         let id = id.to_owned();
         self.access(move |db| {
             let tx = db.transaction()?;
-            let raw: String = tx.query_row("SELECT data FROM sessions WHERE id=?1", [&id], |row| row.get(0)).context("Unknown session")?;
+            let (raw, prev_seq): (String, u64) = tx.query_row("SELECT data, head_seq FROM sessions WHERE id=?1", [&id], |row| Ok((row.get(0)?, row.get(1)?))).context("Unknown session")?;
             let mut session: StoredSession = serde_json::from_str(&raw)?;
             if session.revision != revision { bail!("Session changed in another writer; close and reopen it"); }
             let previous_thinking = session.thinking.clone();
@@ -376,7 +376,7 @@ impl StateStore {
             session.revision += 1;
             if bump { session.updated_at_ms = activity(&tx)?; }
             tx.execute("UPDATE sessions SET starter=0,activity=?2,data=?3,head_seq=?4 WHERE id=?1",params![id,session.updated_at_ms,serde_json::to_string(&session)?,head_seq])?;
-            tx.commit()?; Ok((session, head_seq))
+            tx.commit()?; Ok((session, prev_seq, head_seq))
         }).await
     }
     pub async fn finish_command(&self, id: &str, mut receipt: Receipt, result: &Result<crate::manager::PromptOutcome>) -> Result<()> {

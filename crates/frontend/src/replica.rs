@@ -54,12 +54,24 @@ pub struct SyncPlan {
     pub bodies: Vec<(String, String)>,             // (session_id, event_id) for copy/expand
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaOutcome {
+    Applied,
+    Gap,
+}
+
+#[derive(Default)]
+struct LiveState {
+    synced_seq: HashMap<String, u64>,
+    events: HashMap<String, Vec<Event>>,
+    dirty: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct Cache {
     db: Arc<Mutex<Connection>>,
     reader: Arc<Mutex<Connection>>,
-    live: Arc<Mutex<HashMap<String, Vec<Event>>>>,
-    dirty: Arc<Mutex<HashSet<String>>>,
+    live: Arc<Mutex<LiveState>>,
     bound: Arc<AtomicBool>,
     _lease: Arc<std::fs::File>,
 }
@@ -116,8 +128,7 @@ impl Cache {
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             reader: Arc::new(Mutex::new(reader)),
-            live: Arc::new(Mutex::new(HashMap::new())),
-            dirty: Arc::new(Mutex::new(HashSet::new())),
+            live: Arc::new(Mutex::new(LiveState::default())),
             bound: Arc::new(AtomicBool::new(false)),
             _lease: Arc::new(lease),
         })
@@ -169,8 +180,10 @@ impl Cache {
                 [lineage],
             )?;
             tx.commit()?;
-            self.live.lock().unwrap().clear();
-            self.dirty.lock().unwrap().clear();
+            let mut live = self.live.lock().unwrap();
+            live.synced_seq.clear();
+            live.events.clear();
+            live.dirty.clear();
         }
         self.bound.store(true, Ordering::Release);
         Ok(())
@@ -182,9 +195,31 @@ impl Cache {
         tx.execute("DELETE FROM cached_events", [])?;
         tx.execute("DELETE FROM cached_sessions", [])?;
         tx.commit()?;
-        self.live.lock().unwrap().clear();
-        self.dirty.lock().unwrap().clear();
+        let mut live = self.live.lock().unwrap();
+        live.synced_seq.clear();
+        live.events.clear();
+        live.dirty.clear();
         Ok(())
+    }
+
+    pub fn reset_connection(&self) {
+        let mut live = self.live.lock().unwrap();
+        live.synced_seq.clear();
+        live.events.clear();
+    }
+
+    pub fn is_synced(&self, scope: &str) -> bool {
+        self.live.lock().unwrap().synced_seq.contains_key(scope)
+    }
+
+    pub fn mark_unsynced(&self, scope: &str) {
+        let mut live = self.live.lock().unwrap();
+        live.synced_seq.remove(scope);
+        live.events.remove(scope);
+    }
+
+    pub fn take_dirty(&self) -> Vec<String> {
+        self.live.lock().unwrap().dirty.drain().collect()
     }
 
     pub fn head_seq(&self, scope: &str) -> u64 {
@@ -208,56 +243,55 @@ impl Cache {
         let scope = sync.session_id.clone();
         let mut db = self.writer();
         let tx = db.transaction()?;
-        let existing_seq: u64 = tx
+        let existing_seq: Option<u64> = tx
             .query_row("SELECT head_seq FROM cached_sessions WHERE session_id=?1", [&scope], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0);
+            .optional()?;
+        if let Some(existing) = existing_seq && sync.head_seq < existing {
+            drop(tx);
+            drop(db);
+            let mut live = self.live.lock().unwrap();
+            live.synced_seq.entry(scope).and_modify(|s| *s = (*s).max(existing)).or_insert(existing);
+            return Ok(());
+        }
         let mut live_events = Vec::new();
         let mut saved_ids = HashSet::new();
         let mut max_saved_order: Option<u64> = None;
-        if sync.head_seq >= existing_seq {
-            if sync.full {
-                tx.execute("DELETE FROM cached_events WHERE session_id=?1", [&scope])?;
-                tx.execute(
-                    "INSERT INTO cached_sessions(session_id,head_seq,queue,before_order) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(session_id) DO UPDATE SET head_seq=excluded.head_seq,queue=excluded.queue,before_order=excluded.before_order",
-                    params![scope, sync.head_seq, serde_json::to_string(&sync.queue)?, sync.before_order],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO cached_sessions(session_id,head_seq,queue,before_order) VALUES(?1,?2,?3,NULL)
-                     ON CONFLICT(session_id) DO UPDATE SET head_seq=max(head_seq,excluded.head_seq),queue=excluded.queue",
-                    params![scope, sync.head_seq, serde_json::to_string(&sync.queue)?],
-                )?;
-            }
-            for event in sync.events {
-                if event.phase != EventPhase::Saved {
-                    live_events.push(event);
-                    continue;
-                }
-                saved_ids.insert(event.id.clone());
-                max_saved_order = Some(max_saved_order.map_or(event.order, |m| m.max(event.order)));
-                tx.execute(
-                    "INSERT INTO cached_events(session_id,position,id,data) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(session_id,position) DO UPDATE SET id=excluded.id,data=excluded.data",
-                    params![scope, event.order, event.id, serde_json::to_string(&event)?],
-                )?;
-            }
+        if sync.full {
+            tx.execute("DELETE FROM cached_events WHERE session_id=?1", [&scope])?;
+            tx.execute(
+                "INSERT INTO cached_sessions(session_id,head_seq,queue,before_order) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session_id) DO UPDATE SET head_seq=excluded.head_seq,queue=excluded.queue,before_order=excluded.before_order",
+                params![scope, sync.head_seq, serde_json::to_string(&sync.queue)?, sync.before_order],
+            )?;
         } else {
-            for event in sync.events {
-                if event.phase != EventPhase::Saved {
-                    live_events.push(event);
-                }
+            tx.execute(
+                "INSERT INTO cached_sessions(session_id,head_seq,queue,before_order) VALUES(?1,?2,?3,NULL)
+                 ON CONFLICT(session_id) DO UPDATE SET head_seq=max(head_seq,excluded.head_seq),queue=excluded.queue",
+                params![scope, sync.head_seq, serde_json::to_string(&sync.queue)?],
+            )?;
+        }
+        for event in sync.events {
+            if event.phase != EventPhase::Saved {
+                live_events.push(event);
+                continue;
             }
+            saved_ids.insert(event.id.clone());
+            max_saved_order = Some(max_saved_order.map_or(event.order, |m| m.max(event.order)));
+            tx.execute(
+                "INSERT INTO cached_events(session_id,position,id,data) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session_id,position) DO UPDATE SET id=excluded.id,data=excluded.data",
+                params![scope, event.order, event.id, serde_json::to_string(&event)?],
+            )?;
         }
         tx.commit()?;
         drop(db);
 
         let mut live = self.live.lock().unwrap();
+        live.synced_seq.insert(scope.clone(), sync.head_seq);
         if live_events.is_empty() && sync.queue.run_id.is_none() {
-            live.remove(&scope);
+            live.events.remove(&scope);
         } else {
-            let entry = live.entry(scope.clone()).or_default();
+            let entry = live.events.entry(scope.clone()).or_default();
             if !saved_ids.is_empty() {
                 entry.retain(|e| {
                     !saved_ids.contains(&e.id)
@@ -274,11 +308,86 @@ impl Cache {
                 }
             }
             if entry.is_empty() {
-                live.remove(&scope);
+                live.events.remove(&scope);
             }
         }
-        self.dirty.lock().unwrap().insert(scope);
+        live.dirty.insert(scope);
         Ok(())
+    }
+
+    pub fn apply_delta(
+        &self,
+        scope: &str,
+        prev_seq: u64,
+        head_seq: u64,
+        events: Vec<Event>,
+        removed: Vec<String>,
+        queue: QueueState,
+    ) -> Result<DeltaOutcome> {
+        let mut db = self.writer();
+        let tx = db.transaction()?;
+        let existing_seq: Option<u64> = tx
+            .query_row("SELECT head_seq FROM cached_sessions WHERE session_id=?1", [scope], |r| r.get(0))
+            .optional()?;
+        match existing_seq {
+            None => {
+                drop(tx);
+                drop(db);
+                self.live.lock().unwrap().events.remove(scope);
+                return Ok(DeltaOutcome::Gap);
+            }
+            Some(existing) if existing < prev_seq => {
+                drop(tx);
+                drop(db);
+                self.live.lock().unwrap().events.remove(scope);
+                return Ok(DeltaOutcome::Gap);
+            }
+            Some(existing) if existing >= head_seq => {
+                drop(tx);
+                drop(db);
+                let saved_ids: HashSet<&str> = events.iter().map(|e| e.id.as_str()).collect();
+                let mut live = self.live.lock().unwrap();
+                live.synced_seq.entry(scope.to_owned()).and_modify(|s| *s = (*s).max(existing)).or_insert(existing);
+                if let Some(entry) = live.events.get_mut(scope) {
+                    entry.retain(|e| !saved_ids.contains(e.id.as_str()) && !removed.contains(&e.id));
+                    if entry.is_empty() { live.events.remove(scope); }
+                }
+                return Ok(DeltaOutcome::Applied);
+            }
+            Some(_) => {}
+        }
+
+        let mut saved_ids = HashSet::new();
+        let mut max_saved_order: Option<u64> = None;
+        tx.execute(
+            "UPDATE cached_sessions SET head_seq=?2, queue=?3 WHERE session_id=?1",
+            params![scope, head_seq, serde_json::to_string(&queue)?],
+        )?;
+        for event in events {
+            saved_ids.insert(event.id.clone());
+            max_saved_order = Some(max_saved_order.map_or(event.order, |m| m.max(event.order)));
+            tx.execute(
+                "INSERT INTO cached_events(session_id,position,id,data) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(session_id,position) DO UPDATE SET id=excluded.id,data=excluded.data",
+                params![scope, event.order, event.id, serde_json::to_string(&event)?],
+            )?;
+        }
+        tx.commit()?;
+        drop(db);
+
+        let mut live = self.live.lock().unwrap();
+        live.synced_seq.insert(scope.to_owned(), head_seq);
+        if let Some(entry) = live.events.get_mut(scope) {
+            entry.retain(|e| {
+                !saved_ids.contains(&e.id)
+                    && !removed.contains(&e.id)
+                    && max_saved_order.is_none_or(|max| e.order > max)
+                    && !(queue.run_id.is_none() && e.phase == EventPhase::Live)
+            });
+            if entry.is_empty() { live.events.remove(scope); }
+        }
+        live.dirty.insert(scope.to_owned());
+        Ok(DeltaOutcome::Applied)
     }
 
     pub fn apply_history(&self, scope: &str, events: Vec<Event>, before_order: Option<u64>) -> Result<()> {
@@ -293,13 +402,16 @@ impl Cache {
         }
         tx.execute("UPDATE cached_sessions SET before_order=?2 WHERE session_id=?1", params![scope, before_order])?;
         tx.commit()?;
-        self.dirty.lock().unwrap().insert(scope.to_owned());
+        self.live.lock().unwrap().dirty.insert(scope.to_owned());
         Ok(())
     }
 
-    pub fn apply_live(&self, scope: &str, events: Vec<Event>, removed: Vec<String>) {
+    pub fn apply_live(&self, scope: &str, head_seq: u64, events: Vec<Event>, removed: Vec<String>) -> DeltaOutcome {
         let mut live = self.live.lock().unwrap();
-        let entry = live.entry(scope.to_owned()).or_default();
+        if live.synced_seq.get(scope).copied().is_none_or(|seq| seq < head_seq) {
+            return DeltaOutcome::Gap;
+        }
+        let entry = live.events.entry(scope.to_owned()).or_default();
         if !removed.is_empty() {
             entry.retain(|e| !removed.contains(&e.id));
         }
@@ -310,7 +422,11 @@ impl Cache {
                 entry.push(incoming);
             }
         }
-        self.dirty.lock().unwrap().insert(scope.to_owned());
+        if entry.is_empty() {
+            live.events.remove(scope);
+        }
+        live.dirty.insert(scope.to_owned());
+        DeltaOutcome::Applied
     }
 
     pub fn store_full_body(&self, scope: &str, event_id: &str, text: String) -> Result<()> {
@@ -326,20 +442,8 @@ impl Cache {
             tx.execute("UPDATE cached_events SET data=?3 WHERE session_id=?1 AND position=?2", params![scope, pos, serde_json::to_string(&event)?])?;
         }
         tx.commit()?;
-        self.dirty.lock().unwrap().insert(scope.to_owned());
+        self.live.lock().unwrap().dirty.insert(scope.to_owned());
         Ok(())
-    }
-
-    pub fn mark_dirty(&self, scope: &str) {
-        self.dirty.lock().unwrap().insert(scope.to_owned());
-    }
-
-    pub fn changes(&self, scope: &str, force: bool) -> Result<Option<View>> {
-        let was_dirty = self.dirty.lock().unwrap().remove(scope);
-        if !force && !was_dirty {
-            return Ok(None);
-        }
-        self.snapshot(scope)
     }
 
     pub fn snapshot(&self, scope: &str) -> Result<Option<View>> {
@@ -364,7 +468,7 @@ impl Cache {
         let queue: QueueState = serde_json::from_str(&queue_raw)?;
 
         // Merge in-memory live overlay without duplicating already-saved events.
-        let live_events = self.live.lock().unwrap().get(scope).cloned().unwrap_or_default();
+        let live_events = self.live.lock().unwrap().events.get(scope).cloned().unwrap_or_default();
         if !live_events.is_empty() {
             let mut by_order: BTreeMap<u64, Event> = saved_events.into_iter().map(|e| (e.order, e)).collect();
             let saved_ids: HashSet<String> = by_order.values().map(|e| e.id.clone()).collect();

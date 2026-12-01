@@ -1,7 +1,7 @@
 //! Single-connection `quinn` QUIC network worker: Stream 0 control/live push,
 //! independent 1-RTT chat sync, blob reads, uploads, and remote code-viewer files.
 use crate::{
-    replica::{Cache, SyncPlan},
+    replica::{Cache, DeltaOutcome, SyncPlan},
     store::{LocalFile, Settings},
 };
 use anyhow::{Context, Result, bail};
@@ -41,7 +41,6 @@ impl std::error::Error for ConnectionUnavailable {}
 
 #[derive(Debug)]
 pub enum ReplicaNotice {
-    Changed(String),
     Failed { scope: String, error: anyhow::Error },
 }
 
@@ -72,9 +71,9 @@ pub enum Event {
 
 enum SyncCmd {
     Reset,
+    RefreshChat { scope: String },
     History { scope: String, before_order: u64 },
     FetchBody { scope: String, event_id: String },
-    RefreshChat { scope: String, head_seq: u64 },
 }
 
 pub struct Network {
@@ -149,6 +148,10 @@ impl Network {
 
     pub fn reset_replica(&self) -> Result<()> {
         self.sync_tx.try_send(SyncCmd::Reset).map_err(|_| ConnectionUnavailable.into())
+    }
+
+    pub fn refresh_chat(&self, scope: String) -> Result<()> {
+        self.sync_tx.try_send(SyncCmd::RefreshChat { scope }).map_err(|_| ConnectionUnavailable.into())
     }
 
     pub fn history(&self, scope: String, before_order: u64) -> Result<()> {
@@ -238,16 +241,13 @@ async fn run(
     };
 
     let (ready_tx, ready_rx) = watch::channel::<Option<files::ActivePeer>>(None);
-    let (push_sync_tx, mut push_sync_rx) = mpsc::channel::<SyncCmd>(32);
+    let gaps = Arc::new((std::sync::Mutex::new(HashMap::<String, u64>::new()), tokio::sync::Notify::new()));
 
     let mut bg = tokio::task::JoinSet::new();
     bg.spawn(files::watch_files(ready_rx.clone(), file_updates, events.wake.clone(), files_rx));
     bg.spawn(files::watch_index(ready_rx.clone(), index_updates, events.wake.clone(), index_rx));
     if let Some(cache) = cache.clone() {
-        bg.spawn(run_sync_worker(cache, ready_rx.clone(), plan_rx, sync_rx, push_sync_rx, replica_tx.clone(), events.wake.clone()));
-    } else {
-        // Keep push_sync_rx drained when running without cache.
-        bg.spawn(async move { while push_sync_rx.recv().await.is_some() {} });
+        bg.spawn(run_sync_worker(cache, ready_rx.clone(), plan_rx, sync_rx, gaps.clone(), replica_tx.clone(), events.wake.clone()));
     }
 
     let mut epoch = 0u64;
@@ -300,7 +300,9 @@ async fn run(
             let lineage = lineage.context("Missing source lineage")?;
             if let Some(cache) = &cache {
                 cache.configure(&lineage)?;
+                cache.reset_connection();
             }
+            gaps.0.lock().unwrap().clear();
             let (out_tx, mut out_rx) = mpsc::channel::<ControlClient>(64);
             let (pri_tx, mut pri_rx) = mpsc::channel::<ControlClient>(16);
             let mut writer_task = tokio::task::JoinSet::new();
@@ -409,15 +411,37 @@ async fn run(
                         }
                         Some(ControlServer::CrashAck { .. }) => {}
                         Some(ControlServer::Message(msg)) => match *msg {
-                            ServerMessage::LiveUpdate { session_id, events: live_events, removed } => {
+                            ServerMessage::LiveUpdate { session_id, head_seq, events: live_events, removed } => {
                                 if let Some(cache) = &cache {
-                                    cache.apply_live(&session_id, live_events, removed);
-                                    let _ = replica_tx.try_send(ReplicaNotice::Changed(session_id));
-                                    (events.wake)();
+                                    match cache.apply_live(&session_id, head_seq, live_events, removed) {
+                                        DeltaOutcome::Applied => (events.wake)(),
+                                        DeltaOutcome::Gap => {
+                                            gaps.0.lock().unwrap().entry(session_id).and_modify(|s| *s = (*s).max(head_seq)).or_insert(head_seq);
+                                            gaps.1.notify_one();
+                                        }
+                                    }
                                 }
                             }
-                            ServerMessage::SessionSynced { session_id, head_seq } => {
-                                let _ = push_sync_tx.try_send(SyncCmd::RefreshChat { scope: session_id, head_seq });
+                            ServerMessage::ChatDelta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
+                                if let Some(cache) = &cache {
+                                    let c = cache.clone();
+                                    let sid = session_id.clone();
+                                    match tokio::task::spawn_blocking(move || c.apply_delta(&sid, prev_seq, head_seq, delta_events, removed, queue)).await {
+                                        Ok(Ok(DeltaOutcome::Applied)) => (events.wake)(),
+                                        Ok(Ok(DeltaOutcome::Gap)) => {
+                                            gaps.0.lock().unwrap().entry(session_id).and_modify(|s| *s = (*s).max(head_seq)).or_insert(head_seq);
+                                            gaps.1.notify_one();
+                                        }
+                                        Ok(Err(error)) => {
+                                            let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error });
+                                            (events.wake)();
+                                        }
+                                        Err(error) => {
+                                            let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error: error.into() });
+                                            (events.wake)();
+                                        }
+                                    }
+                                }
                             }
                             other => {
                                 if !events.send(Event::Message(epoch, Box::new(other))) { return Ok(()); }
@@ -480,7 +504,7 @@ async fn run_sync_worker(
     mut ready: watch::Receiver<Option<files::ActivePeer>>,
     mut plan_rx: watch::Receiver<SyncPlan>,
     mut sync_rx: mpsc::Receiver<SyncCmd>,
-    mut push_rx: mpsc::Receiver<SyncCmd>,
+    gaps: Arc<(std::sync::Mutex<HashMap<String, u64>>, tokio::sync::Notify)>,
     notices: mpsc::Sender<ReplicaNotice>,
     wake: Wake,
 ) {
@@ -513,7 +537,7 @@ async fn run_sync_worker(
             let since = cache.head_seq(&scope);
             let res = sync_one_chat(&conn, &cache, &scope, since).await;
             match res {
-                Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await; (wake)(); }
+                Ok(()) => (wake)(),
                 Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
             }
             TaskDone::Chats(vec![scope])
@@ -525,10 +549,10 @@ async fn run_sync_worker(
         let mut cmd: Option<SyncCmd> = None;
         let mut finished: Vec<String> = Vec::new();
         tokio::select! {
-            r = ready.changed() => { if r.is_err() { break; } synced_live.clear(); in_flight.clear(); bodies_in_flight.clear(); resync_needed.clear(); active_tasks.abort_all(); trigger_plan = true; }
+            r = ready.changed() => { if r.is_err() { break; } synced_live.clear(); in_flight.clear(); bodies_in_flight.clear(); resync_needed.clear(); latest_seq.clear(); active_tasks.abort_all(); trigger_plan = true; }
             r = plan_rx.changed() => { if r.is_err() { break; } plan = plan_rx.borrow_and_update().clone(); trigger_plan = true; }
             c = sync_rx.recv() => { match c { Some(c) => cmd = Some(c), None => break } }
-            c = push_rx.recv() => { match c { Some(c) => cmd = Some(c), None => break } }
+            _ = gaps.1.notified() => {}
             res = active_tasks.join_next(), if !active_tasks.is_empty() => {
                 if let Some(Ok(done)) = res {
                     match done {
@@ -544,7 +568,8 @@ async fn run_sync_worker(
             in_flight.remove(scope);
         }
 
-        if let Some(SyncCmd::RefreshChat { scope, head_seq }) = &cmd {
+        let gap_batch: Vec<(String, u64)> = gaps.0.lock().unwrap().drain().collect();
+        for (scope, head_seq) in &gap_batch {
             let entry = latest_seq.entry(scope.clone()).or_insert(0);
             *entry = (*entry).max(*head_seq);
         }
@@ -561,6 +586,14 @@ async fn run_sync_worker(
             }
         }
 
+        for (scope, head_seq) in gap_batch {
+            let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
+                || plan.background.iter().any(|(id, _, _)| id == &scope);
+            if interested && (!cache.is_synced(&scope) || cache.head_seq(&scope) < head_seq) {
+                spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
+            }
+        }
+
         if let Some(c) = cmd {
             match c {
                 SyncCmd::Reset => {
@@ -571,12 +604,8 @@ async fn run_sync_worker(
                     synced_live.clear();
                     trigger_plan = true;
                 }
-                SyncCmd::RefreshChat { scope, .. } => {
-                    let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
-                        || plan.background.iter().any(|(id, _, _)| id == &scope);
-                    if interested {
-                        spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
-                    }
+                SyncCmd::RefreshChat { scope } => {
+                    spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
                 }
                 SyncCmd::History { scope, before_order } => {
                     let conn = peer.conn.clone();
@@ -600,7 +629,7 @@ async fn run_sync_worker(
                             }
                         }.await;
                         match res {
-                            Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope)).await; (wake)(); }
+                            Ok(()) => (wake)(),
                             Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope, error }).await; (wake)(); }
                         }
                         TaskDone::None
@@ -615,7 +644,7 @@ async fn run_sync_worker(
                         active_tasks.spawn(async move {
                             let res = fetch_event_body(&conn, &cache, &scope, &event_id).await;
                             match res {
-                                Ok(()) => { let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await; (wake)(); }
+                                Ok(()) => (wake)(),
                                 Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
                             }
                             TaskDone::Body(scope, event_id)
@@ -633,7 +662,7 @@ async fn run_sync_worker(
             if let Some((active_id, server_seq, is_live, needs_sync)) = &plan.active {
                 let want_seq = (*server_seq).max(latest_seq.get(active_id).copied().unwrap_or(0));
                 let local_seq = cache.head_seq(active_id);
-                if *needs_sync || local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(active_id)) {
+                if *needs_sync || !cache.is_synced(active_id) || local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(active_id)) {
                     if *is_live { synced_live.insert(active_id.clone()); }
                     spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), active_id.clone(), notices.clone(), wake.clone());
                 }
@@ -646,11 +675,9 @@ async fn run_sync_worker(
                 let cache = cache.clone();
                 let scope = scope.clone();
                 let event_id = event_id.clone();
-                let notices = notices.clone();
                 let wake = wake.clone();
                 active_tasks.spawn(async move {
                     if fetch_event_body(&conn, &cache, &scope, &event_id).await.is_ok() {
-                        let _ = notices.send(ReplicaNotice::Changed(scope.clone())).await;
                         (wake)();
                     }
                     TaskDone::Body(scope, event_id)
@@ -691,10 +718,8 @@ async fn run_sync_worker(
                         stream.finish()?;
                         if let Some(SyncReply::Batch { chats }) = stream.recv_json().await? {
                             for chat in chats {
-                                let scope = chat.session_id.clone();
                                 let c = cache.clone();
                                 tokio::task::spawn_blocking(move || c.apply_sync(chat)).await??;
-                                let _ = notices.send(ReplicaNotice::Changed(scope)).await;
                             }
                             (wake)();
                         }

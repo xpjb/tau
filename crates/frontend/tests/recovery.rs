@@ -450,3 +450,97 @@ async fn first_prompt_and_local_selection_do_not_wait_for_any_create_or_catalog_
     assert!(c.notice.is_none());
     drop(c); server.abort();
 }
+
+#[test]
+fn cache_deltas_and_live_updates_preserve_strict_order_and_gate_gaps() {
+    use tau_frontend::replica::{Cache, DeltaOutcome};
+    use tau_net::{Event, EventKind, EventPhase, EventRole, QueueState, sync::ChatSync};
+
+    let root = tempfile::tempdir().unwrap();
+    let cache = Cache::open(&root.path().join("cache.sqlite3")).unwrap();
+    let event = |id: &str, order: u64, role: EventRole, phase: EventPhase, text: &str| Event {
+        id: id.into(),
+        entry_id: id.into(),
+        order,
+        timestamp: Some("2026-12-01T00:00:00Z".into()),
+        timestamp_ms: Some(1),
+        role,
+        kind: EventKind::Text,
+        phase,
+        text: text.into(),
+        body_bytes: None,
+        tool_name: None,
+        tool_call_id: None,
+        tool_state: None,
+        is_error: false,
+        stop_reason: None,
+        error_message: None,
+        attachment: None,
+        origin: Default::default(),
+    };
+
+    cache.apply_sync(ChatSync {
+        session_id: "chat".into(),
+        lineage: "lin".into(),
+        head_seq: 1,
+        full: true,
+        events: vec![event("u0", 0, EventRole::User, EventPhase::Saved, "first")],
+        queue: QueueState::native(),
+        before_order: None,
+    }).unwrap();
+    assert!(cache.is_synced("chat"));
+    assert_eq!(cache.take_dirty(), vec!["chat".to_owned()]);
+
+    // LiveUpdate from a newer head_seq must NOT overlay ahead of missing commits.
+    assert_eq!(
+        cache.apply_live("chat", 2, vec![event("a1", 2, EventRole::Assistant, EventPhase::Live, "reply")], vec![]),
+        DeltaOutcome::Gap
+    );
+    let snap = cache.snapshot("chat").unwrap().unwrap();
+    assert_eq!(snap.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u0"]);
+
+    // Contiguous ChatDelta commits the user message; subsequent LiveUpdate applies strictly after it.
+    let mut running_queue = QueueState::native();
+    running_queue.run_id = Some("run-1".into());
+    assert_eq!(
+        cache.apply_delta("chat", 1, 2, vec![event("u1", 1, EventRole::User, EventPhase::Saved, "second")], vec![], running_queue.clone()).unwrap(),
+        DeltaOutcome::Applied
+    );
+    assert_eq!(
+        cache.apply_live("chat", 2, vec![event("a1", 2, EventRole::Assistant, EventPhase::Live, "reply")], vec![]),
+        DeltaOutcome::Applied
+    );
+    let snap = cache.snapshot("chat").unwrap().unwrap();
+    assert_eq!(snap.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u0", "u1", "a1"]);
+
+    // A stale ChatSync reply must not clobber newer ChatDelta or live state.
+    cache.apply_sync(ChatSync {
+        session_id: "chat".into(),
+        lineage: "lin".into(),
+        head_seq: 1,
+        full: false,
+        events: vec![],
+        queue: QueueState::native(),
+        before_order: None,
+    }).unwrap();
+    let snap = cache.snapshot("chat").unwrap().unwrap();
+    assert_eq!(snap.sequence, 2);
+    assert_eq!(snap.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u0", "u1", "a1"]);
+
+    // A non-contiguous ChatDelta signals a gap and drops stale live overlay rather than creating a hole.
+    assert_eq!(
+        cache.apply_delta("chat", 3, 4, vec![event("a2", 3, EventRole::Assistant, EventPhase::Saved, "skipped")], vec![], QueueState::native()).unwrap(),
+        DeltaOutcome::Gap
+    );
+    let snap = cache.snapshot("chat").unwrap().unwrap();
+    assert_eq!(snap.sequence, 2);
+    assert_eq!(snap.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u0", "u1"]);
+
+    // Reconnect clears verified synced state so live updates wait for catch-up sync.
+    cache.reset_connection();
+    assert!(!cache.is_synced("chat"));
+    assert_eq!(
+        cache.apply_live("chat", 2, vec![event("a1", 2, EventRole::Assistant, EventPhase::Live, "reply")], vec![]),
+        DeltaOutcome::Gap
+    );
+}

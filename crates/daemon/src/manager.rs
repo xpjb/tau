@@ -17,7 +17,7 @@ use crate::state::{StateStore, Receipt, SessionModel};
 use crate::transcript::{QueuedRequest, QueueControl, Transcript};
 use crate::usage::{UsageReader, UsageResult};
 
-const EVENT_BUFFER: usize = 64;
+const EVENT_BUFFER: usize = 512;
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -556,9 +556,11 @@ impl AgentManager {
         let usage = self.context_usage(&settings, &stored.model, stored.tokens, stored.context_window);
         // The agent needs only the durable queue/head, not display history.
         // Provider context is loaded by the owned run *after* acceptance.
+        let id_owned = id.to_owned();
+        let head_seq: u64 = self.inner.state.read(move |db| Ok(db.query_row("SELECT head_seq FROM sessions WHERE id=?1", [&id_owned], |r| r.get(0))?)).await?;
         let generation = format!("{}:{id}", self.inner.state.lineage().await?);
         content.transcript = Some(Transcript::new(generation,stored.head,stored.next_order,queue));
-        content.agent = Some(AgentSession { store:self.inner.state.clone(), events:self.inner.events.clone(), revision:stored.revision, model:stored.model, thinking:stored.thinking,
+        content.agent = Some(AgentSession { store:self.inner.state.clone(), events:self.inner.events.clone(), revision:stored.revision, head_seq, model:stored.model, thinking:stored.thinking,
             running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens,
             context_window:stored.context_window, needs_turn:stored.needs_turn, antigravity:None });
         self.set_runtime_state(id,runtime,SessionStatus::Idle,detail,Some(usage)); Ok(())

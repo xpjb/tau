@@ -22,8 +22,12 @@ async fn composer_thinking_metadata_tracks_commands_model_defaults_sleep_clone_a
     let mut client = Client::connect(&url).await;
     assert_eq!(client.request(json!({"id":"thinking-off","type":"prompt","sessionId":id,"text":"/thinking off"})).await["ok"], true);
     // The existing invalidation path carries the changed field over the real native connection.
-    let wire = client.until(|m| m["type"] == "sessions" && m["sessions"].as_array().unwrap().iter()
-        .any(|s| s["id"] == id && s["thinkingLevel"] == "off")).await;
+    let matches = |m: &serde_json::Value| m["type"] == "sessions" && m["sessions"].as_array().unwrap().iter()
+        .any(|s| s["id"] == id && s["thinkingLevel"] == "off");
+    let wire = match client.seen.iter().rev().find(|m| matches(m)).cloned() {
+        Some(found) => found,
+        None => client.until(matches).await,
+    };
     assert_eq!(wire["sessions"][0]["thinkingLevel"], "off");
     let ServerMessage::SessionPage { revision, after, .. } = manager.list_page("old-walk".into(), false, Some(id.clone()), before).await.unwrap() else { panic!() };
     assert!(revision > before && after.is_none(), "thinking changes must fence an in-flight catalogue walk");

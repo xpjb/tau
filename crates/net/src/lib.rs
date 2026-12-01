@@ -11,8 +11,8 @@ pub use transcript::*;
 #[cfg(feature = "quic")]
 pub mod quic;
 
-// Protocol 29 replaces WS + iroh/block-store with single quinn QUIC + direct domain sync.
-pub const PROTOCOL_VERSION: u32 = 29;
+// Protocol 30 pushes committed ChatDelta directly on Stream 0 in order with LiveUpdate.
+pub const PROTOCOL_VERSION: u32 = 30;
 pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PROMPT_CHARS: usize = 256 * 1024;
 pub const MAX_TITLE_CHARS: usize = 120;
@@ -193,13 +193,18 @@ pub enum ServerMessage {
     /// Ephemeral live streaming update (in-memory overlay, never written to SQLite).
     LiveUpdate {
         session_id: String,
+        head_seq: u64,
         events: Vec<Event>,
         removed: Vec<String>,
     },
-    /// Authoritative commit notification so clients pull `since_seq` in 1 RTT.
-    SessionSynced {
+    /// Authoritative committed chat delta pushed in order on Stream 0.
+    ChatDelta {
         session_id: String,
+        prev_seq: u64,
         head_seq: u64,
+        events: Vec<Event>,
+        removed: Vec<String>,
+        queue: QueueState,
     },
     ResyncRequired {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,7 +228,6 @@ impl ServerMessage {
     pub fn replication_key(&self) -> Option<String> {
         match self {
             Self::SessionState { session_id, .. } => Some(format!("state:{session_id}")),
-            Self::SessionSynced { session_id, .. } => Some(format!("sync:{session_id}")),
             Self::Settings { .. } => Some("settings".into()),
             Self::ModelCatalog { .. } => Some("model-catalog".into()),
             Self::ResyncRequired { session_id } => Some(format!("resync:{session_id:?}")),
