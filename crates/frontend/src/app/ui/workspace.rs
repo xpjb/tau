@@ -6,7 +6,6 @@ use crate::{
     render::{Layer, color, intersect},
 };
 use sanscale::Rect;
-use std::collections::BTreeSet;
 
 pub(in crate::app) struct Navigation {
     pub identity: String,
@@ -169,7 +168,6 @@ impl App {
         self.attachments.show = show;
         self.show_chats = false;
         if !show {
-            self.attachments.interests.clear();
             self.attachments.hints.clear();
         }
         Ok(())
@@ -256,7 +254,6 @@ impl App {
         self.sync_navigation();
         self.composer.hide();
         self.transcript.hide();
-        self.attachments.interests.clear();
         self.attachments.hints.clear();
         let layout = self.workspace_layout(bounds);
 
@@ -298,20 +295,6 @@ impl App {
             let clip = intersect(bounds, att_b);
             layer.with_clip(clip, |layer| self.paint_attachments(layer, att_b));
         }
-
-        // Sync viewport hydration with controller
-        let mut visible = self.transcript.interests.clone();
-        visible.extend(self.attachments.interests.iter().cloned());
-        let window = if layout.chat.is_some() { self.transcript.window.clone() } else { self.attachments.interests.clone() };
-        let revision = self.controller.selected().map(|chat| chat.feed.revision);
-        if (layout.chat.is_some() || layout.attachments.is_some()) && self.code.view.is_none() {
-            if let Some(session) = self.controller.account.selected.clone() {
-                self.controller.viewport(&session, window, visible);
-            }
-        } else if let Some(session) = self.controller.account.selected.clone() {
-            self.controller.viewport(&session, BTreeSet::new(), BTreeSet::new());
-        }
-        self.ui.dirty |= revision != self.controller.selected().map(|chat| chat.feed.revision);
     }
 
     pub(in crate::app) fn route_workspace(&mut self, bounds: Rect, event: &Event<'_>) -> bool {

@@ -170,10 +170,47 @@ impl Controller {
         }
         Ok(c)
     }
-    pub fn connect(&mut self) {
+    fn save_account(&self) -> Result<()> {
+        self.store.put(&self.identity, "account", &self.account)
+    }
+    fn commit_account(&mut self, account: Account) -> Result<()> {
+        self.store.put(&self.identity, "account", &account)?;
+        self.account = account;
+        Ok(())
+    }
+    fn selected_id(&self) -> Result<String> {
+        self.account.selected.clone().ok_or_else(|| anyhow::anyhow!("Select a chat"))
+    }
+    fn reset_file_views(&mut self) {
         self.file_generation += 1;
         self.file_update = None;
-        self.index_generation += 1; self.index_plan = None; self.file_index = None;
+        self.index_generation += 1;
+        self.index_plan = None;
+        self.file_index = None;
+    }
+    fn purge_local_chat(&mut self, id: &str) -> Result<()> {
+        self.store.delete_chat(&self.identity, id)?;
+        self.chats.remove(id);
+        self.local_activity.remove(id);
+        self.account.read_at.remove(id);
+        self.account.sessions.retain(|s| s.id != id);
+        if self.account.selected.as_deref() == Some(id) { self.account.selected = None; }
+        self.account.last_chat_by_project.retain(|_, chat| chat != id);
+        Ok(())
+    }
+    fn apply_snapshot(&mut self, id: &str, view: crate::replica::View, clear_opening: bool) -> Result<()> {
+        let chat = self.chats.get_mut(id).context("Unknown cached chat")?;
+        let delivered = chat.feed.native_view(view)?;
+        chat.feed.synchronized = chat.feed.queue.available;
+        if clear_opening { chat.feed.opening = false; }
+        let before = chat.local.pending.len();
+        chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
+        chat.reconcile();
+        if chat.local.pending.len() != before { self.store.save_chat(&self.identity, id, &chat.local)?; }
+        Ok(())
+    }
+    pub fn connect(&mut self) {
+        self.reset_file_views();
         self.transport_error = None;
         self.sync_error = None;
         self.sync_error_scope = None;
@@ -193,9 +230,7 @@ impl Controller {
         settings.url()?;
         self.store.put("", "settings", &settings)?;
         self.network = None;
-        self.file_update = None;
-        self.index_generation += 1; self.index_plan = None; self.file_index = None;
-        self.file_generation += 1;
+        self.reset_file_views();
         self.settings = settings;
         self.identity = self.settings.identity();
         self.remote = self.store.block_cache(&self.identity)?;
@@ -307,7 +342,7 @@ impl Controller {
         {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("navigation", "persist_selection");
-            self.store.put(&self.identity, "account", &self.account)?;
+            self.save_account()?;
         }
         if self.epoch.is_some() && !self.is_draft(id) && !self.account.missing_chats.contains(id) {
             #[cfg(not(target_os = "android"))]
@@ -322,7 +357,7 @@ impl Controller {
         if changed && let Some(id) = &self.account.selected
             && let Some(s) = self.account.sessions.iter().find(|s| &s.id == id) {
             self.account.read_at.insert(id.clone(), s.updated_at_ms);
-            self.store.put(&self.identity, "account", &self.account)?;
+            self.save_account()?;
         }
         Ok(())
     }
@@ -390,7 +425,7 @@ impl Controller {
         // Tab selection itself is not a read receipt. The app marks the chat
         // read only when its pane is actually visible (including after restart).
         self.viewing_chat = false;
-        self.store.put(&self.identity, "account", &self.account)?;
+        self.save_account()?;
         if let Some(chat) = self.account.selected.clone() {
             self.ensure_chat(&chat)?;
             if self.epoch.is_some() && !self.is_draft(&chat) && !self.account.missing_chats.contains(&chat) {
@@ -406,11 +441,7 @@ impl Controller {
         self.account.sessions.iter().any(|s| s.project_id == id && self.unread(s))
     }
     pub fn draft(&mut self, value: String) -> Result<()> {
-        let id = self
-            .account
-            .selected
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
+        let id = self.selected_id()?;
         ensure!(value.len() <= MAX_REQUEST_BYTES, "Draft is too large");
         if self.chats[&id].local.draft == value { return Ok(()); }
         let activity = self.next_local_activity();
@@ -477,11 +508,7 @@ impl Controller {
         self.chats.get_mut(&id).unwrap().local=replacement;self.chats.get_mut(&id).unwrap().reconcile();Ok(())
     }
     pub fn remove_file(&mut self, file: &str) -> Result<()> {
-        let id = self
-            .account
-            .selected
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
+        let id = self.selected_id()?;
         let mut replacement=self.chats[&id].local.clone();
         let removed=replacement.files.iter().find(|f|f.id==file).cloned();
         replacement.files.retain(|f|f.id!=file);
@@ -491,7 +518,7 @@ impl Controller {
         self.plan_dirty.set(true);Ok(())
     }
     pub fn send_prompt(&mut self) -> Result<()> {
-        let session = self.account.selected.clone().ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
+        let session = self.selected_id()?;
         ensure!(!self.account.missing_chats.contains(&session),"This source chat is missing. Copy the draft to a new chat; old intents are not resent");
         let draft = self.is_draft(&session);
         {
@@ -521,8 +548,7 @@ impl Controller {
             if self.account.last_model.as_ref() != Some(&model) {
                 let mut account = self.account.clone();
                 account.last_model = Some(model.clone());
-                self.store.put(&self.identity, "account", &account)?;
-                self.account = account;
+                self.commit_account(account)?;
             }
             Some(ChatCreation { project_id, model })
         } else { None };
@@ -611,7 +637,7 @@ impl Controller {
             let mut account=self.account.clone();
             account.pending_controls.insert(request.id.clone(),PendingControl {request:request.clone(),deleted_chats:deleted.clone(),blocked:false,accepted:false});
             ensure!(serde_json::to_vec(&account.pending_controls)?.len()<=16*1024*1024,"Saved action inputs exceed the 16 MiB outbox limit; reconcile them before submitting more");
-            self.store.put(&self.identity,"account",&account)?;self.account=account;
+            self.commit_account(account)?;
         }
         if !deleted.is_empty() {self.project_deletions.insert(request.id.clone(),deleted);}
         if matches!(request.command, ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. }) {
@@ -722,7 +748,7 @@ impl Controller {
     }
     pub fn forget_control(&mut self,id:&str)->Result<()> {
         let mut account=self.account.clone();account.pending_controls.remove(id);
-        self.store.put(&self.identity,"account",&account)?;self.account=account;self.requests.remove(id);self.project_deletions.remove(id);Ok(())
+        self.commit_account(account)?;self.requests.remove(id);self.project_deletions.remove(id);Ok(())
     }
     fn reconcile_controls(&mut self)->Result<()> {
         if self.epoch.is_none() || self.control_check.is_some_and(|at|at.elapsed()<std::time::Duration::from_secs(2)) {return Ok(());}
@@ -795,11 +821,7 @@ impl Controller {
         self.send_waiting(&session)
     }
     pub fn restore_pending(&mut self, id: &str) -> Result<()> {
-        let session = self
-            .account
-            .selected
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
+        let session = self.selected_id()?;
         let chat = self.chats.get_mut(&session).unwrap();
         ensure!(
             chat.local.draft.is_empty() && chat.local.files.is_empty(),
@@ -819,11 +841,7 @@ impl Controller {
         self.save_chat(&session)
     }
     pub fn dismiss_pending(&mut self, id: &str) -> Result<()> {
-        let session = self
-            .account
-            .selected
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Select a chat"))?;
+        let session = self.selected_id()?;
         let mut replacement=self.chats[&session].local.clone();
         let files=replacement.pending.iter().find(|p|p.request.id==id).map(|p|p.files.clone()).unwrap_or_default();
         replacement.pending.retain(|p|p.request.id!=id);
@@ -863,9 +881,7 @@ impl Controller {
         let mut account = self.account.clone();
         account.sessions.iter_mut().find(|s| s.id == session).context("Draft chat is missing")?.model = Some(model.clone());
         account.last_model = Some(model);
-        self.store.put(&self.identity, "account", &account)?;
-        self.account = account;
-        Ok(())
+        self.commit_account(account)
     }
     pub fn cache_ttl(&self, session: &SessionSummary) -> crate::cache_ttl::Estimate {
         crate::cache_ttl::Estimate::from_session(
@@ -899,8 +915,7 @@ impl Controller {
         account.last_chat_by_project.insert(account.selected_project.clone(), id.clone());
         let local = LocalChat { activity: self.next_local_activity(), ..Default::default() };
         self.store.save_chat(&self.identity, &id, &local)?;
-        self.store.put(&self.identity, "account", &account)?;
-        self.account = account;
+        self.commit_account(account)?;
         self.bumped_locally(&id, local.activity);
         self.ensure_chat(&id)?;
         Ok(())
@@ -912,15 +927,10 @@ impl Controller {
     }
     pub fn delete_draft(&mut self, id: &str) -> Result<()> {
         ensure!(self.is_draft(id), "Chat is not a local draft");
-        self.store.delete_chat(&self.identity, id)?;
-        self.chats.remove(id);
-        self.local_activity.remove(id);
+        self.purge_local_chat(id)?;
         self.account.draft_chat = None;
-        self.account.sessions.retain(|s| s.id != id);
-        if self.account.selected.as_deref() == Some(id) { self.account.selected = None; }
-        self.account.last_chat_by_project.retain(|_, chat| chat != id);
         self.sort_projects();
-        self.store.put(&self.identity, "account", &self.account)?;
+        self.save_account()?;
         self.plan_dirty.set(true);
         Ok(())
     }
@@ -930,8 +940,7 @@ impl Controller {
             session.project_id = project_id;
         }
         self.sort_projects();
-        self.store.put(&self.identity, "account", &self.account)?;
-        Ok(())
+        self.save_account()
     }
     pub fn copy_missing_draft(&mut self,id:&str)->Result<()> {
         ensure!(self.account.missing_chats.contains(id),"Chat is not a local recovery");self.ensure_chat(id)?;
@@ -950,10 +959,12 @@ impl Controller {
     }
     pub fn forget_missing_chat(&mut self,id:&str)->Result<()> {
         ensure!(self.account.missing_chats.contains(id),"Refusing to forget a live source chat locally");
-        self.store.delete_chat(&self.identity,id)?;self.chats.remove(id);self.local_activity.remove(id);self.account.missing_chats.remove(id);self.account.sessions.retain(|s|s.id!=id);
+        self.purge_local_chat(id)?;
+        self.account.missing_chats.remove(id);
         self.sort_projects();
-        if self.account.selected.as_deref()==Some(id) {self.account.selected=None;}
-        self.store.put(&self.identity,"account",&self.account)?;self.plan_dirty.set(true);Ok(())
+        self.save_account()?;
+        self.plan_dirty.set(true);
+        Ok(())
     }
     fn send_waiting(&mut self, session: &str) -> Result<()> {
         let Some(epoch) = self.epoch else { return Ok(()); };
@@ -1046,13 +1057,7 @@ impl Controller {
     pub fn latest(&mut self) -> Result<()> {
         let Some(id) = self.account.selected.clone() else { return Ok(()); };
         let Some(view) = self.remote.snapshot(&id)? else { return Ok(()); };
-        let chat = self.chats.get_mut(&id).context("Unknown cached chat")?;
-        let delivered = chat.feed.native_view(view)?;
-        chat.feed.synchronized = chat.feed.queue.available;
-        let before = chat.local.pending.len();
-        chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
-        chat.reconcile();
-        if chat.local.pending.len() != before { self.store.save_chat(&self.identity, &id, &chat.local)?; }
+        self.apply_snapshot(&id, view, false)?;
         self.plan_dirty.set(true);
         Ok(())
     }
@@ -1251,14 +1256,7 @@ impl Controller {
         self.plan_dirty.set(true);
         let force = self.chats.get(scope).is_none_or(|chat| chat.feed.generation.is_empty());
         if let Some(view) = self.remote.changes(scope, force)? {
-            let chat = self.chats.get_mut(scope).context("Unknown cached chat")?;
-            let delivered = chat.feed.native_view(view)?;
-            chat.feed.synchronized = chat.feed.queue.available;
-            chat.feed.opening = false;
-            let before = chat.local.pending.len();
-            chat.local.reconcile_complete(&chat.feed.queue, &delivered, &chat.feed.incomplete);
-            chat.reconcile();
-            if chat.local.pending.len() != before { self.store.save_chat(&self.identity, scope, &chat.local)?; }
+            self.apply_snapshot(scope, view, true)?;
         }
         Ok(())
     }
@@ -1271,7 +1269,6 @@ impl Controller {
         self.watch_blocks()?;
         Ok(())
     }
-    pub fn viewport(&mut self, _scope: &str, _window: std::collections::BTreeSet<String>, _visible: std::collections::BTreeSet<String>) {}
     fn sync_scopes(&self) -> Vec<String> {
         let eligible = |id: &str| !self.is_draft(id) && !self.account.missing_chats.contains(id);
         let now = crate::clock::now_ms().unwrap_or(0);
@@ -1525,8 +1522,7 @@ impl Controller {
         if !self.account.projects.iter().any(|p| p.id == self.account.selected_project) {
             self.account.selected_project = general_project_id();
         }
-        self.store.put(&self.identity, "account", &self.account)?;
-        Ok(())
+        self.save_account()
     }
     pub fn install_sessions(&mut self, mut sessions: Vec<SessionSummary>) -> Result<()> {
         self.plan_dirty.set(true);
@@ -1591,8 +1587,7 @@ impl Controller {
             self.account.last_chat_by_project.insert(s.project_id.clone(), id.clone());
             if self.viewing_chat { self.account.read_at.insert(id.clone(), s.updated_at_ms); }
         }
-        self.store.put(&self.identity, "account", &self.account)?;
-        Ok(())
+        self.save_account()
     }
     pub fn message(&mut self, message: ServerMessage) -> Result<()> {
         match message {
@@ -1601,7 +1596,7 @@ impl Controller {
                 if let Some(saved)=self.account.pending_controls.get(&operation_id).cloned() {
                     if registered && !saved.accepted {
                         self.account.pending_controls.get_mut(&operation_id).unwrap().accepted=true;
-                        self.store.put(&self.identity,"account",&self.account)?;
+                        self.save_account()?;
                     }
                     if let Some(response)=response {
                         ensure!(matches!(response.as_ref(),ServerMessage::Response {request_id,..} if request_id==&operation_id),"Operation receipt has a different identity");
@@ -1610,13 +1605,13 @@ impl Controller {
                         self.message(*response)?;
                     } else if !registered {
                         self.account.pending_controls.get_mut(&operation_id).unwrap().blocked=true;
-                        self.store.put(&self.identity,"account",&self.account)?;
+                        self.save_account()?;
                         self.notice=Some("An action has no daemon receipt. Its intent is saved locally; repeat the same action explicitly to retry its original ID.".into());
                     }
                 }
             }
             ServerMessage::Accepted {request_id} => {
-                if let Some(saved)=self.account.pending_controls.get_mut(&request_id) {saved.accepted=true;self.store.put(&self.identity,"account",&self.account)?;}
+                if let Some(saved)=self.account.pending_controls.get_mut(&request_id) {saved.accepted=true;self.save_account()?;}
                 for (session,chat) in &mut self.chats {
                     if let Some(p)=chat.local.pending.iter_mut().find(|p|p.request.id==request_id) {
                         p.status=Delivery::Accepted;p.detail=Some("Accepted; awaiting outcome".into());
@@ -1795,16 +1790,9 @@ impl Controller {
                 let command = self.requests.remove(&request_id).or_else(||self.account.pending_controls.get(&request_id).map(|saved|saved.request.command.clone()));
                 if let Some(ClientCommand::GetSession {session_id}) = &command && let Some(chat) = self.chats.get_mut(session_id) { chat.feed.opening = false; }
                 if let Some(deleted) = self.project_deletions.remove(&request_id) && ok && !uncertain {
-                    for id in deleted {
-                        self.store.delete_chat(&self.identity, &id)?;
-                        self.chats.remove(&id);
-                        self.local_activity.remove(&id);
-                        self.account.read_at.remove(&id);
-                        self.account.sessions.retain(|s| s.id != id);
-                        if self.account.selected.as_ref() == Some(&id) { self.account.selected = None; }
-                    }
+                    for id in deleted { self.purge_local_chat(&id)?; }
                     self.sort_projects();
-                    self.store.put(&self.identity, "account", &self.account)?;
+                    self.save_account()?;
                 }
                 if matches!(command, Some(ClientCommand::CreateProject { .. } | ClientCommand::UpdateProject { .. } | ClientCommand::DeleteProject { .. })) {
                     self.project_result = Some((request_id.clone(), ok && !uncertain));
@@ -1812,7 +1800,7 @@ impl Controller {
                 if ok && !uncertain && let Some(id) = session_id.as_deref().filter(|id| self.is_draft(id)) {
                     self.account.draft_chat = None;
                     self.plan_dirty.set(true);
-                    self.store.put(&self.identity, "account", &self.account)?;
+                    self.save_account()?;
                     if self.epoch.is_some() {
                         self.open(id)?;
                         if draft_create { self.send_waiting(id)?; }
@@ -1852,7 +1840,7 @@ impl Controller {
                                 session.project_id = project_id;
                             }
                             self.sort_projects();
-                            self.store.put(&self.identity, "account", &self.account)?;
+                            self.save_account()?;
                         }
                         Some(ClientCommand::DeleteProject { project_id, mode, .. }) => {
                             if self.account.selected_project == project_id {
@@ -1864,7 +1852,7 @@ impl Controller {
                                 }
                             }
                             self.sort_projects();
-                            self.store.put(&self.identity, "account", &self.account)?;
+                            self.save_account()?;
                         }
                         Some(ClientCommand::ForkSession { .. } | ClientCommand::CloneSession { .. }) => {
                             if let Some(id) = session_id {
@@ -1885,22 +1873,16 @@ impl Controller {
                             self.request(ClientCommand::GetModelCatalog)?;
                         }
                         Some(ClientCommand::DeleteSession { session_id }) => {
-                            self.store.delete_chat(&self.identity, &session_id)?;
-                            self.chats.remove(&session_id);
-                            self.local_activity.remove(&session_id);
-                            if self.account.selected.as_ref() == Some(&session_id) {
-                                self.account.selected = None;
-                            }
-                            self.account.last_chat_by_project.retain(|_, chat| chat != &session_id);
-                            self.store.put(&self.identity, "account", &self.account)?;
+                            self.purge_local_chat(&session_id)?;
+                            self.save_account()?;
                         }
                         _ => {}
                     }
                 }
                 if uncertain {
-                    if let Some(saved)=self.account.pending_controls.get_mut(&request_id) {saved.blocked=true;self.store.put(&self.identity,"account",&self.account)?;}
+                    if let Some(saved)=self.account.pending_controls.get_mut(&request_id) {saved.blocked=true;self.save_account()?;}
                 } else if self.account.pending_controls.remove(&request_id).is_some() {
-                    self.store.put(&self.identity,"account",&self.account)?;
+                    self.save_account()?;
                 }
             }
             ServerMessage::Hello { .. } => {}

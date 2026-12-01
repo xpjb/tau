@@ -11,7 +11,6 @@ use crate::{
     render::{Layer, color, contains, intersect},
 };
 use sanscale::Rect;
-use std::collections::BTreeSet;
 use tau_net::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -322,25 +321,17 @@ pub(in crate::app) struct AttachmentBrowser {
     pub show: bool,
     pub scroll: Scroll,
     pub history_attempt: Option<(String, String, u64, u64)>,
-    pub interests: BTreeSet<String>,
     pub hints: Vec<(Rect, Info)>,
 }
 impl AttachmentBrowser {
     pub fn new() -> Self {
-        Self {
-            show: false,
-            scroll: Scroll::new(false),
-            history_attempt: None,
-            interests: BTreeSet::new(),
-            hints: vec![],
-        }
+        Self { show: false, scroll: Scroll::new(false), history_attempt: None, hints: vec![] }
     }
     pub fn reset(&mut self) {
         self.scroll.stop();
         self.scroll.value = 0.;
         self.scroll.max = 0.;
         self.history_attempt = None;
-        self.interests.clear();
         self.hints.clear();
     }
 }
@@ -418,7 +409,6 @@ impl App {
         }
     }
     pub(super) fn paint_attachments(&mut self, layer: &mut Layer, bounds: Rect) {
-        self.attachments.interests.clear();
         self.attachments.hints.clear();
         let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
             return;
@@ -437,10 +427,7 @@ impl App {
         paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.close_hit, if layout.side { "×" } else { "Back" }, None, ButtonStyle::Tonal, s);
 
         let mut card_hints = vec![];
-        for (id, entry, file, rect) in &layout.files {
-            if rect.y + rect.height >= layout.viewport.y - layout.viewport.height && rect.y <= layout.viewport.y + 2. * layout.viewport.height {
-                self.attachments.interests.insert(id.clone());
-            }
+        for (_, entry, file, rect) in &layout.files {
             if rect.y + rect.height >= layout.viewport.y && rect.y <= layout.viewport.y + layout.viewport.height {
                 layer.clipped_corners(*rect, [12. * s; 4], color(0x18212b), layout.viewport);
                 self.paint_attachment_card(layer, &session, entry, file, "attachments", *rect, layout.viewport, &mut card_hints);

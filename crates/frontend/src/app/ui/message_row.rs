@@ -280,9 +280,6 @@ impl MessageRow {
             .find(|s| t.open && s.visible && s.heading.open.is_some() && s.heading.key == key)
             .map(|s| s.heading.top)
     }
-    pub fn interest(&self, chat: &Chat) -> Option<String> {
-        if matches!(self.item, ItemId::Details { .. }) { None } else { self.item.root(chat).map(str::to_owned) }
-    }
     pub fn measure(&mut self, width: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
         let text_width = width - 28. * s;
         if let ItemId::Tool(id) = &self.item {

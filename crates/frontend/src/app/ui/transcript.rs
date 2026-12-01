@@ -10,7 +10,7 @@ use crate::{
 };
 use sanscale::Rect;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     time::Instant,
 };
 mod cache;
@@ -43,8 +43,6 @@ pub(in crate::app) struct Transcript {
     reading: Reading,
     pub history_attempt: Option<(String, String, u64, u64)>,
     pub autoscroll: Option<Autoscroll>,
-    pub interests: BTreeSet<String>,
-    pub window: BTreeSet<String>,
     pub hints: Vec<(Rect, Info)>,
     pub selecting: bool,
     binding: Option<(String, Option<String>, Option<String>)>,
@@ -63,16 +61,12 @@ impl Transcript {
             reading: Reading::Position(Position { follow: true, ..Position::default() }),
             history_attempt: None,
             autoscroll: None,
-            interests: BTreeSet::new(),
-            window: BTreeSet::new(),
             hints: vec![],
             selecting: false,
             binding: None,
         }
     }
     pub fn hide(&mut self) {
-        self.interests.clear();
-        self.window.clear();
         self.hints.clear();
         for row in &mut self.rows {
             row.rect = Rect::new(0., 0., 0., 0.);
@@ -345,8 +339,6 @@ impl App {
             return;
         };
         self.bind_transcript();
-        self.transcript.interests.clear();
-        self.transcript.window.clear();
         self.transcript.hints.clear();
         let s = self.ui.scale;
         let width = (viewport.width - 28. * s).min(900. * s).max(160. * s);
@@ -468,9 +460,6 @@ impl App {
             if !reading_anchor && !disc_anchor && (p_top + p_height < top || p_top > bottom) {
                 continue;
             }
-            if let Some(id) = p_item.root(&self.controller.chats[&session]) {
-                self.transcript.window.insert(id.to_owned());
-            }
             let mut row = if let Some(owner) = owners.remove(&p_key) {
                 owner
             } else {
@@ -483,9 +472,6 @@ impl App {
             let upper = if index > 0 && self.transcript.placed[index - 1].sender == p_sender { 0. } else { 12. * s };
             let lower = if self.transcript.placed.get(index + 1).is_some_and(|next| next.sender == p_sender) { 0. } else { 12. * s };
             row.corners = [upper, upper, lower, lower];
-            if let Some(id) = row.interest(&self.controller.chats[&session]) {
-                self.transcript.interests.insert(id);
-            }
             let screen_top = viewport.y + p_top - self.transcript.scroll.value;
             if screen_top + p_height >= viewport.y && screen_top <= viewport.y + viewport.height {
                 row.rect = Rect::new(x + if p_sender == tau_net::EventRole::User { width - bubble_width } else { 0. }, screen_top, bubble_width, p_height);
