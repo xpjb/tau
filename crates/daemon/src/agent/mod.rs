@@ -243,6 +243,7 @@ impl AgentManager {
                     Some(antigravity::Start {
                         owner: transcript.generation.clone(), previous: transcript.head.clone(), pending: agent.needs_turn,
                         prompts: requests.iter().map(|request| request.text.clone()).collect(),
+                        steer: runtime.steer.subscribe(),
                     })
                 } else { None };
                 let entries = requests.into_iter().map(|request| json!({"type":"message","origin":{"requestId":request.request_id,"requestRevision":request.revision},

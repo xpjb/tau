@@ -203,3 +203,110 @@ async fn silent_turn_ignores_http_idle_timeout_and_detects_exit_with_inherited_s
     assert!(detail.contains("Antigravity exited before its ACP reply: boom"), "{detail}");
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn mid_turn_steering_carries_tools_respects_pause_control_and_cancels_cleanly() {
+    let (_root, config, manager) = fixture(true).await;
+    let model: tau_net::SessionModel = "antigravity/default".parse().unwrap();
+    let id = manager.create_session_with_model("general", &model, None).await.unwrap();
+    let runtime = manager.runtime(&id).await.unwrap();
+
+    // 1. Double mid-turn steer with a running tool carried across both steer boundaries.
+    manager.prompt(&id, "steer hold", "s1").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime.content.lock().await.transcript.as_ref().unwrap().events()
+                .any(|e| e.phase == crate::transcript::EventPhase::Live && e.tool_name.as_deref() == Some("run_command") && e.text == "Long step") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("initial turn should stream running tool before steer");
+
+    assert!(matches!(manager.prompt(&id, "steer hold again", "s2").await.unwrap().disposition, PromptDisposition::Queued));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime.content.lock().await.transcript.as_ref().unwrap().queue.requests.is_empty()
+                && wire(&config.cwd, "session/prompt").len() == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("first steer should drain immediately while turn is running");
+
+    assert!(matches!(manager.prompt(&id, "steer final", "s3").await.unwrap().disposition, PromptDisposition::Queued));
+    assert_eq!(state(&manager, &id, SessionStatus::Idle).await, None);
+
+    let events: Vec<Value> = runtime.content.lock().await.transcript.as_ref().unwrap().events()
+        .map(|e| serde_json::to_value(e).unwrap()).collect();
+    let pre_tool = events.iter().find(|e| e["kind"] == "tool" && e["text"] == "Long step").unwrap();
+    let steer1 = events.iter().find(|e| e["role"] == "user" && e["text"] == "steer hold again").unwrap();
+    let steer2 = events.iter().find(|e| e["role"] == "user" && e["text"] == "steer final").unwrap();
+    let tool_res = events.iter().find(|e| e["role"] == "tool" && e["text"] == "Carried tool output").unwrap();
+    let final_reply = events.iter().find(|e| e["role"] == "assistant" && e["text"] == "Steered: steer final").unwrap();
+    assert!(pre_tool["order"].as_u64() < steer1["order"].as_u64());
+    assert!(steer1["order"].as_u64() < steer2["order"].as_u64());
+    assert!(steer2["order"].as_u64() < tool_res["order"].as_u64());
+    assert_eq!(tool_res["toolCallId"], pre_tool["toolCallId"], "carried tool result must link to pre-steer tool card");
+    assert_eq!(tool_res["isError"], false);
+    assert_eq!(final_reply["phase"], "saved");
+
+    // Next normal turn must reuse the same persistent worker and session ID without replay.
+    manager.prompt(&id, "after steer", "s4").await.unwrap();
+    assert_eq!(state(&manager, &id, SessionStatus::Idle).await, None);
+    assert_eq!(wire(&config.cwd, "process/start").len(), 1);
+    let prompts = wire(&config.cwd, "session/prompt");
+    assert_eq!(prompts.len(), 4);
+    let sid = &prompts[0]["params"]["sessionId"];
+    assert!(prompts.iter().all(|p| &p["params"]["sessionId"] == sid));
+    assert_eq!(prompts[3]["params"]["prompt"], json!([{"type":"text","text":"after steer"}]));
+
+    // 2. Waiting Pause control blocks mid-turn steer until cancelled.
+    manager.prompt(&id, "steer hold", "p1").await.unwrap();
+    let (generation, run_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let content = runtime.content.lock().await;
+            let t = content.transcript.as_ref().unwrap();
+            if t.events().any(|e| e.phase == crate::transcript::EventPhase::Live && e.text == "Working before steer")
+                && t.queue.run_id.is_some() {
+                break (t.generation.clone(), t.queue.run_id.clone());
+            }
+            drop(content);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    manager.queue_control(&id, &generation, "pause-cmd", tau_net::QueueOperation::Pause { run_id, boundary: "turn".into() }).await.unwrap();
+    assert!(matches!(manager.prompt(&id, "after pause cancel", "p2").await.unwrap().disposition, PromptDisposition::Queued));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(wire(&config.cwd, "session/prompt").len(), 5, "waiting Pause control must prevent mid-turn steer");
+    assert_eq!(runtime.content.lock().await.transcript.as_ref().unwrap().queue.requests.len(), 1);
+
+    manager.queue_control(&id, &generation, "cancel-pause", tau_net::QueueOperation::Cancel { control_id: "pause-cmd".into() }).await.unwrap();
+    assert_eq!(state(&manager, &id, SessionStatus::Idle).await, None);
+    assert_eq!(wire(&config.cwd, "session/prompt").len(), 6, "cancelling Pause control must wake mid-turn steer");
+    assert!(runtime.content.lock().await.transcript.as_ref().unwrap().events()
+        .any(|e| e.phase == crate::transcript::EventPhase::Saved && e.text == "Steered: after pause cancel"));
+
+    // 3. Cancel (Stop) after a mid-turn steer settles cleanly and marks unfinished carried tool as error.
+    manager.prompt(&id, "steer hold", "c1").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime.content.lock().await.transcript.as_ref().unwrap().events()
+                .any(|e| e.phase == crate::transcript::EventPhase::Live && e.text == "Working before steer") { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    manager.prompt(&id, "steer hold again", "c2").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if wire(&config.cwd, "session/prompt").len() == 8 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    manager.abort(&id, "stop-after-steer").await.unwrap();
+    let detail = state(&manager, &id, SessionStatus::Idle).await.unwrap();
+    assert!(detail.contains("Tau did not retry"), "{detail}");
+    assert_eq!(wire(&config.cwd, "session/cancel").len(), 1);
+    let final_events: Vec<Value> = runtime.content.lock().await.transcript.as_ref().unwrap().events()
+        .map(|e| serde_json::to_value(e).unwrap()).collect();
+    let last_tool = final_events.iter().rev().find(|e| e["kind"] == "tool" && e["text"] == "Long step").unwrap();
+    assert!(final_events.iter().any(|e| e["role"] == "tool" && e["toolCallId"] == last_tool["toolCallId"] && e["isError"] == true),
+        "unfinished carried tool must be marked failed/interrupted on abort");
+    manager.shutdown().await;
+}

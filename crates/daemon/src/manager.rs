@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
-use tokio::sync::{Mutex, Semaphore, broadcast};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tracing::warn;
 
 use crate::agent::{AgentSession, antigravity, auth::AuthStore};
@@ -58,6 +58,7 @@ pub(crate) struct SessionRuntime {
     pub operation: Mutex<()>,
     pub content: Mutex<SessionContent>,
     pub state: StdRwLock<RuntimeState>,
+    pub steer: watch::Sender<u64>,
 }
 pub(crate) struct SessionContent {
     pub agent: Option<AgentSession>,
@@ -69,7 +70,7 @@ impl Default for SessionContent {
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeState { pub revision:u64, pub status: SessionStatus, pub detail: Option<String>, pub idle_since: Option<Instant>, pub context_usage: Option<ContextUsage> }
 impl SessionRuntime {
-    fn new() -> Self { Self { operation: Mutex::new(()), content: Mutex::new(SessionContent::default()), state: StdRwLock::new(RuntimeState::default()) } }
+    fn new() -> Self { Self { operation: Mutex::new(()), content: Mutex::new(SessionContent::default()), state: StdRwLock::new(RuntimeState::default()), steer: watch::channel(0).0 } }
     pub fn snapshot(&self) -> RuntimeState { self.state.read().unwrap_or_else(|e| e.into_inner()).clone() }
 }
 impl AgentManager {
@@ -380,8 +381,10 @@ impl AgentManager {
         queue.requests.push(QueuedRequest { request_id:request_id.into(), revision:0, text:text.into(), timestamp_ms:Some(crate::agent::now_ms()) });
         content.commit(id,Vec::new(),Some(queue),Some(Receipt { id:request_id.into(),command:None,text:text.into(),disposition,finished:true,notice:None,error:None })).await?;
         // Queue, receipt and retained session metadata commit together before acknowledgement.
-        let paused = content.transcript.as_ref().unwrap().queue.paused && !content.agent.as_ref().unwrap().running;
+        let running = content.agent.as_ref().unwrap().running;
+        let paused = content.transcript.as_ref().unwrap().queue.paused && !running;
         self.start_run(id, &runtime, &mut content);
+        if running { runtime.steer.send_modify(|n| *n = n.wrapping_add(1)); }
         if paused {
             // A newly accepted send must not leave the UI displaying an old
             // provider error while the durable queue waits for explicit Resume.
@@ -412,6 +415,7 @@ impl AgentManager {
         // Never make Play depend on a separate Cancel action, including old
         // paused chats whose waiting control outlived its run.
         let stopping = content.agent.as_ref().is_some_and(|agent| agent.running && agent.cancel.is_cancelled());
+        let wake_steer = matches!(operation, QueueOperation::Resume { .. } | QueueOperation::Cancel { .. });
         let continuation = match &operation {
             QueueOperation::Resume { .. } | QueueOperation::Prefix { .. } => Some(stopping),
             QueueOperation::Pause { .. } => Some(false),
@@ -456,7 +460,9 @@ impl AgentManager {
         }
         content.save_queue(id, queue, Some(Receipt { id:command_id.into(),command:Some("queue_control".into()),text:payload,disposition:PromptDisposition::Handled,finished:true,notice:None,error:None })).await?;
         if let Some(continuation) = continuation { content.agent.as_mut().unwrap().resume_after_stop = continuation; }
+        let running = content.agent.as_ref().is_some_and(|a| a.running && !a.cancel.is_cancelled());
         self.start_run(id, &runtime, &mut content);
+        if wake_steer && running { runtime.steer.send_modify(|n| *n = n.wrapping_add(1)); }
         Ok("accepted".into())
     }
     pub async fn abort(&self, id: &str, request_id: &str) -> Result<()> {

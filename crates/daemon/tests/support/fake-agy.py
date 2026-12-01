@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
@@ -109,6 +110,45 @@ for line in sys.stdin:
         assert params["sessionId"] == session
         prompt_id = call
         text = params["prompt"][-1]["text"]
+        if text == "steer hold":
+            update("agent_thought_chunk", content={"type": "text", "text": "Pre-steer thought"})
+            update("agent_message_chunk", content={"type": "text", "text": "Working before steer"})
+            update("tool_call", toolCallId="carried-1", name="run_command", title="Long step", status="in_progress", kind="execute")
+            deadline = time.monotonic() + 10
+            steers = 0
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.01)
+                if not ready:
+                    continue
+                next_line = sys.stdin.readline()
+                if not next_line:
+                    break
+                incoming = json.loads(next_line)
+                log_wire(incoming)
+                if incoming.get("method") == "session/prompt":
+                    steers += 1
+                    old_id = prompt_id
+                    prompt_id = incoming["id"]
+                    steer_text = incoming["params"]["prompt"][-1]["text"]
+                    result = {"stopReason": "end_turn"}
+                    if steers == 1:
+                        result["usage"] = {"totalTokens": 30}
+                    send(id=old_id, result=result)
+                    if steer_text == "steer hold again":
+                        continue
+                    update("tool_call_update", toolCallId="carried-1", status="completed",
+                           rawOutput={"exit_code": 0, "output": "Carried tool output"})
+                    update("agent_message_chunk", content={"type": "text", "text": f"Steered: {steer_text}"})
+                    update("usage_update", used=42, size=1048576)
+                    send(id=prompt_id, result={"stopReason": "end_turn", "usage": {"totalTokens": 42}})
+                    break
+                elif incoming.get("method") == "session/cancel":
+                    update("tool_call_update", toolCallId="carried-1", status="failed", rawOutput={"output": ""})
+                    send(id=prompt_id, result={"stopReason": "cancelled"})
+                    break
+                else:
+                    raise AssertionError(incoming)
+            continue
         update("agent_thought_chunk", content={"type": "text", "text": "Thinking π"})
         update("tool_call", toolCallId="read-1", name="read_file", title="Read config", status="pending", kind="read")
         update("tool_call_update", toolCallId="read-1", status="completed")
