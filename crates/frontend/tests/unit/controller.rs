@@ -36,7 +36,7 @@ let _mailbox=c.test_mailbox(Arc::new(||{}));c.epoch=Some(1);c.connection="Connec
 let stuck=c.request(ClientCommand::ListSessions).unwrap();
 c.clear_replica().unwrap();
 let cleared=c.catalog.as_ref().unwrap().id.clone();assert_ne!(cleared,stuck,"Clear must abandon the request that failed before its descriptor arrived");
-let new_chat=SessionSummary {id:"new-conversation".into(),project_id:GENERAL_PROJECT_ID.into(),title:"Visible after recovery".into(),status:SessionStatus::Idle,detail:None,context_usage:None,model:None,thinking_level:None,parent_id:None,created_at_ms:1,updated_at_ms:2,head_seq:0};
+let new_chat=SessionSummary {id:"new-conversation".into(),project_id:GENERAL_PROJECT_ID.into(),title:"Visible after recovery".into(),status:SessionStatus::Idle,detail:None,context_usage:None,model:None,thinking_level:None,cwd:None,parent_id:None,created_at_ms:1,updated_at_ms:2,head_seq:0};
 c.message(ServerMessage::SessionPage {catalog_id:cleared.clone(),revision:1,after:None,next:None,sessions:vec![new_chat],states:Default::default()}).unwrap();
 c.message(ServerMessage::ProjectPage {catalog_id:cleared,revision:1,after:None,next:None,projects:vec![Project::general()]}).unwrap();
 assert!(c.account.sessions.iter().any(|session|session.id=="new-conversation"));assert!(c.sync_error.is_none());
@@ -86,7 +86,7 @@ let local=LocalChat {draft:"keep me".into(),pending:vec![Pending {request:Client
 c.store.save_chat(&c.identity,"missing",&local).unwrap();
 let db=rusqlite::Connection::open(root.path().join("client.sqlite3")).unwrap();db.execute_batch("CREATE TRIGGER fail_fence BEFORE UPDATE ON local WHEN NEW.key='account' BEGIN SELECT RAISE(ABORT,'fence full');END").unwrap();
 c.epoch=Some(99);
-assert!(c.network_event(NetworkEvent::Ready {epoch:1,lineage:"after".into(),at:std::time::Instant::now()}).is_err());
+assert!(c.network_event(NetworkEvent::Ready {epoch:1,lineage:"after".into(),default_cwd:None,at:std::time::Instant::now()}).is_err());
 assert!(c.epoch.is_none(),"Source persistence must revoke the previous epoch before any fallible write");
 assert_eq!(c.store.load_chat(&c.identity,"missing").unwrap().pending[0].status,Delivery::WaitingForConnection);
 assert_eq!(c.store.get::<crate::store::Account>(&c.identity,"account").unwrap().source_lineage.as_deref(),Some("before"));
@@ -107,11 +107,11 @@ fn delayed_catalogue_pages_do_not_overwrite_newer_status_even_before_membership_
 let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 c.catalog=Some(Catalog {id:"walk".into(),..Default::default()});
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:10,restore_review:None,status:SessionStatus::Running,detail:Some("new".into()),context_usage:None}).unwrap();
-let a=Controller::draft_summary("a",GENERAL_PROJECT_ID,None,0);
+let a=Controller::draft_summary("a",GENERAL_PROJECT_ID,None,None,0);
 // The first page is staged before its continuation can be sent offline.
 assert!(c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:None,next:Some("a".into()),sessions:vec![a],states:std::collections::BTreeMap::from([("a".into(),9)])}).is_err());
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:11,restore_review:None,status:SessionStatus::Idle,detail:Some("latest".into()),context_usage:None}).unwrap();
-c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:Some("a".into()),next:None,sessions:vec![Controller::draft_summary("b",GENERAL_PROJECT_ID,None,0)],states:Default::default()}).unwrap();
+c.message(ServerMessage::SessionPage {catalog_id:"walk".into(),revision:3,after:Some("a".into()),next:None,sessions:vec![Controller::draft_summary("b",GENERAL_PROJECT_ID,None,None,0)],states:Default::default()}).unwrap();
 assert_eq!(c.account.sessions[0].status,SessionStatus::Idle);assert_eq!(c.account.sessions[0].detail.as_deref(),Some("latest"));
 c.message(ServerMessage::SessionState {session_id:"a".into(),revision:8,restore_review:None,status:SessionStatus::Running,detail:None,context_usage:None}).unwrap();
 c.message(ServerMessage::SessionPage {catalog_id:"old-walk".into(),revision:1,after:None,next:None,sessions:vec![],states:Default::default()}).unwrap();
@@ -123,7 +123,7 @@ fn all_ongoing_and_recent_chats_sync_without_a_count_cap() {
 let root=tempfile::tempdir().unwrap();
 let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 let sessions=(0..20).map(|n| {
-    let mut s=Controller::draft_summary(&format!("chat-{n}"),GENERAL_PROJECT_ID,None,n);
+    let mut s=Controller::draft_summary(&format!("chat-{n}"),GENERAL_PROJECT_ID,None,None,n);
     s.status=SessionStatus::Idle;s.updated_at_ms=n;s
 }).collect();
 c.install_sessions(sessions).unwrap();
@@ -161,7 +161,7 @@ fn list_resyncs_coalesce_without_starving_an_in_progress_traversal() {
 let root=tempfile::tempdir().unwrap();let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
 let _mailbox=c.test_mailbox(Arc::new(||{}));c.epoch=Some(1);
 let walk=c.request(ClientCommand::ListSessions).unwrap();
-let sessions=(0..205).map(|n|{let mut session=Controller::draft_summary(&format!("session-{n:03}"),GENERAL_PROJECT_ID,None,n);session.updated_at_ms=n;session}).collect::<Vec<_>>();
+let sessions=(0..205).map(|n|{let mut session=Controller::draft_summary(&format!("session-{n:03}"),GENERAL_PROJECT_ID,None,None,n);session.updated_at_ms=n;session}).collect::<Vec<_>>();
 let mut after=None;
 for chunk in sessions.chunks(64) {
     let next=(chunk.len()==64).then(||chunk.last().unwrap().id.clone());

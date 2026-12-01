@@ -20,6 +20,8 @@ pub struct StoredSession {
     pub project_id: String,
     #[serde(default)]
     pub project_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub parent_id: Option<String>,
     pub model: SessionModel,
     pub thinking: String,
@@ -289,9 +291,17 @@ impl StateStore {
     }
     #[cfg(test)]
     pub async fn create(&self, model: SessionModel, thinking: String, project_id: String) -> Result<String> {
-        self.create_requested(model, thinking, project_id, None).await
+        self.create_requested(model, thinking, project_id, None, None, None).await
     }
-    pub async fn create_requested(&self, model: SessionModel, thinking: String, project_id: String, requested_id: Option<String>) -> Result<String> {
+    pub async fn create_requested(
+        &self,
+        model: SessionModel,
+        thinking: String,
+        project_id: String,
+        title: Option<String>,
+        cwd: Option<String>,
+        requested_id: Option<String>,
+    ) -> Result<String> {
         self.access(move |db| {
             let tx = db.transaction()?;
             if let Some(id) = &requested_id {
@@ -303,7 +313,18 @@ impl StateStore {
             let project_prompt: String = tx.query_row("SELECT prompt FROM projects WHERE id=?1", [&project_id], |r| r.get(0)).context("Unknown topic")?;
             let id = requested_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let now = activity(&tx)?;
-            let mut session = StoredSession { title:"New chat".into(), project_id, project_prompt, parent_id:None, model:model.clone(), thinking:thinking.clone(),
+            let title = match title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(custom) => {
+                    ensure!(
+                        custom.chars().count() <= tau_net::MAX_TITLE_CHARS && !custom.contains(['\n', '\r']),
+                        "Title must be a single line of at most {} characters",
+                        tau_net::MAX_TITLE_CHARS
+                    );
+                    custom.to_owned()
+                }
+                None => "New chat".into(),
+            };
+            let mut session = StoredSession { title, project_id, project_prompt, cwd, parent_id:None, model:model.clone(), thinking:thinking.clone(),
                 created_at_ms:now, updated_at_ms:now, tokens:None, context_window:None, needs_turn:false, head:None, next_order:0, revision:0 };
             let entry = json!({"id":uuid::Uuid::new_v4().to_string(),"type":"model_change","parentId":null,
                 "timestamp":chrono::Utc::now().to_rfc3339(),"provider":model.provider,"modelId":model.model_id,"thinkingLevel":thinking});

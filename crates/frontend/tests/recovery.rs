@@ -93,7 +93,7 @@ fn offline_draft_model_topic_and_send_survive_restart() {
     c.install_sessions(vec![SessionSummary {
         id: id.clone(), project_id: topic.clone(), title: "Work chat".into(),
         status: SessionStatus::Idle, detail: None, context_usage: None,
-        model: Some(chosen.clone()), thinking_level: None,
+        model: Some(chosen.clone()), thinking_level: None, cwd: None,
         parent_id: None, created_at_ms: 1, updated_at_ms: 1, head_seq: 0,
     }]).unwrap();
     assert!(c.account.draft_chat.is_none());
@@ -126,7 +126,7 @@ async fn lost_ack_survives_restart_without_replay_and_reconciles_by_id() {
         let peer = handler_peer.clone();
         async move {
             let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()), default_cwd: None,
             }))).await;
             while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
                 let ControlClient::Request(req) = frame else { continue; };
@@ -210,7 +210,7 @@ async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
         let count = count.clone();
         async move {
             let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version: 999, daemon_version: "future".into(), lineage: None,
+                protocol_version: 999, daemon_version: "future".into(), lineage: None, default_cwd: None,
             }))).await;
             while let Ok(Some(_)) = stream.recv_json::<ControlClient>().await {
                 count.fetch_add(1, Ordering::SeqCst);
@@ -235,7 +235,7 @@ async fn protocol_mismatch_and_stale_socket_epoch_cannot_send() {
         let done_tx = done_tx.clone();
         async move {
             let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()), default_cwd: None,
             }))).await;
             if let Ok(Some(ControlClient::Request(req))) = stream.recv_json::<ControlClient>().await {
                 let _ = done_tx.send(req);
@@ -293,7 +293,7 @@ async fn generic_control_outbox_recovers_original_outcome_without_reexecuting_af
         let peer=peer.clone();
         async move {
             let _=stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version:PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into()),
+                protocol_version:PROTOCOL_VERSION,daemon_version:"fixture".into(),lineage:Some("fixture".into()),default_cwd:None,
             }))).await;
             while let Ok(Some(frame))=stream.recv_json::<ControlClient>().await {
                 let ControlClient::Request(request)=frame else {continue;};
@@ -345,7 +345,7 @@ async fn missing_receipt_retries_original_intent_in_order_after_restart_in_anoth
         let seen = seen.clone();
         async move {
             let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()),
+                protocol_version: PROTOCOL_VERSION, daemon_version: "fixture".into(), lineage: Some("fixture".into()), default_cwd: None,
             }))).await;
             while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
                 let ControlClient::Request(request) = frame else { continue; };
@@ -408,7 +408,7 @@ async fn first_prompt_and_local_selection_do_not_wait_for_any_create_or_catalog_
         let sent = sent.clone();
         async move {
             let _ = stream.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
-                protocol_version: PROTOCOL_VERSION, daemon_version: "gated-fixture".into(), lineage: Some("same-source".into()),
+                protocol_version: PROTOCOL_VERSION, daemon_version: "gated-fixture".into(), lineage: Some("same-source".into()), default_cwd: None,
             }))).await;
             // Deliberately send no catalogue, create receipt, session list or
             // prompt response. Everything below must work on the local first frame.

@@ -74,6 +74,8 @@ impl App {
                 if changed {
                     match field {
                         ui::Field::Composer => self.composer_edited(),
+                        ui::Field::DraftTitle => self.draft_title_edited(),
+                        ui::Field::DraftCwd => self.draft_cwd_edited(),
                         ui::Field::CodeSearch => self.code_query(),
                         _ => {}
                     }

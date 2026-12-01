@@ -439,6 +439,7 @@ async fn files_download_over_single_quic_connection_with_sha256_and_resume() {
                                 protocol_version: PROTOCOL_VERSION,
                                 daemon_version: "fixture".into(),
                                 lineage: Some("fixture-lineage".into()),
+                                default_cwd: None,
                             }))).await;
                             tokio::spawn(async move { while let Ok(Some(_)) = stream.recv_json::<tau_net::sync::ControlClient>().await {} });
                         }
@@ -508,7 +509,7 @@ async fn projects_sync_between_real_clients_preserve_drafts_and_recover_selectio
     let mut a = connect(a_root.path()); let mut b = connect(b_root.path());
     until(&mut a, |c| c.epoch.is_some()).await; until(&mut b, |c| c.epoch.is_some()).await;
     let model: SessionModel = "openai-codex/gpt-6-astra".parse().unwrap();
-    let general = a.request(ClientCommand::CreateSession { project_id: general_project_id(), model: model.clone() }).unwrap();
+    let general = a.request(ClientCommand::CreateSession { project_id: general_project_id(), model: model.clone(), title: None, cwd: None }).unwrap();
     until(&mut a, |c| c.account.sessions.iter().any(|s| s.id == general)).await;
     a.select(&general).unwrap();
     until(&mut a, |c| c.selected().is_some_and(|chat| chat.feed.synchronized) && c.account.sessions.len() == 1).await;
@@ -518,7 +519,7 @@ async fn projects_sync_between_real_clients_preserve_drafts_and_recover_selectio
     a.request(ClientCommand::CreateProject { project_id:project.clone(),name:"Build".into(),prompt:"Exact\n  project text\n".into() }).unwrap();
     until(&mut a, |c| c.account.selected_project == project && c.account.projects.iter().any(|p| p.id == project)).await;
     until(&mut b, |c| c.account.projects.iter().any(|p| p.id == project)).await;
-    let work = a.request(ClientCommand::CreateSession { project_id: project.clone(), model }).unwrap();
+    let work = a.request(ClientCommand::CreateSession { project_id: project.clone(), model, title: None, cwd: None }).unwrap();
     until(&mut a, |c| c.account.sessions.iter().any(|s| s.id == work)).await;
     a.select(&work).unwrap();
     until(&mut a, |c| c.selected().is_some_and(|chat| chat.feed.synchronized) && c.account.sessions.len() == 2).await;

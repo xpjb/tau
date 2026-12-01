@@ -45,6 +45,7 @@ async fn private_diagnostics_upload_over_quic_control_without_leaking_secrets() 
                     protocol_version: PROTOCOL_VERSION,
                     daemon_version: "fixture".into(),
                     lineage: Some("fixture".into()),
+                    default_cwd: None,
                 }))).await;
                 while let Ok(Some(frame)) = stream.recv_json::<ControlClient>().await {
                     if let ControlClient::CrashReport(report) = frame {

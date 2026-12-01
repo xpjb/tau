@@ -81,6 +81,10 @@ pub enum ClientCommand {
         #[serde(default = "general_project_id")]
         project_id: String,
         model: SessionModel,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     Prompt {
         session_id: String,
@@ -142,6 +146,7 @@ pub enum ServerMessage {
         protocol_version: u32,
         daemon_version: String,
         #[serde(default)] lineage: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] default_cwd: Option<String>,
     },
     Response {
         request_id: String,
@@ -343,6 +348,8 @@ pub struct SessionSummary {
     pub model: Option<SessionModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub parent_id: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -422,6 +429,10 @@ pub struct SessionModel {
 pub struct ChatCreation {
     pub project_id: String,
     pub model: SessionModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]

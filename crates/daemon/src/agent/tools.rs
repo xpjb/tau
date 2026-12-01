@@ -25,10 +25,10 @@ pub fn definitions(image_bridge: bool) -> Vec<Value> {
 }
 
 pub fn text_result(text: impl Into<String>) -> Value { json!({"content":[{"type":"text","text":text.into()}]}) }
-fn path(config: &Config, input: &str) -> PathBuf {
+fn path(cwd: &Path, input: &str) -> PathBuf {
     let input = input.strip_prefix('@').unwrap_or(input);
     if let Some(rest) = input.strip_prefix("~/") { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest) }
-    else { config.cwd.join(input) }
+    else { cwd.join(input) }
 }
 fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> { value[field].as_str().with_context(|| format!("{field} must be a string")) }
 
@@ -75,11 +75,11 @@ fn shell_script(process: &mut tokio::process::Command, source: &str) -> Result<t
 #[path = "../../tests/unit/agent/tools.rs"]
 mod tests;
 
-pub async fn execute(config: &Config, settings: &Settings, name: &str, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+pub async fn execute(config: &Config, cwd: &Path, settings: &Settings, name: &str, args: &Value, cancel: &CancellationToken) -> Result<Value> {
     if cancel.is_cancelled() { bail!("Tool cancelled"); }
     match name {
         "read" => {
-            let path = path(config, string(args, "path")?);
+            let path = path(cwd, string(args, "path")?);
             let mut file = regular_file(&path).await?;
             if !file.metadata().await?.is_file() { bail!("Path is not a regular file"); }
             let mut header = [0; 12]; let length = file.read(&mut header).await?;
@@ -109,7 +109,7 @@ pub async fn execute(config: &Config, settings: &Settings, name: &str, args: &Va
             Ok(text_result(output))
         }
         "write" | "edit" => {
-            let input = path(config, string(args, "path")?);
+            let input = path(cwd, string(args, "path")?);
             let path = match tokio::fs::canonicalize(&input).await { Ok(path) => path, Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "write" => input, Err(e) => return Err(e.into()) };
             let text = if name == "write" { string(args, "content")?.to_owned() } else {
                 let file = regular_file(&path).await?;
@@ -149,7 +149,7 @@ pub async fn execute(config: &Config, settings: &Settings, name: &str, args: &Va
             let output = options.open(&output_path)?;
             let mut process = tokio::process::Command::new(&settings.agent.shell_path);
             let _script = shell_script(&mut process, &format!("{}\n{command}", settings.agent.shell_command_prefix))?;
-            process.current_dir(&config.cwd)
+            process.current_dir(cwd)
                 .stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output).kill_on_drop(true)
                 .env_remove("TAU_FLAG_TOKEN");
             #[cfg(unix)] process.process_group(0);
@@ -181,7 +181,7 @@ pub async fn execute(config: &Config, settings: &Settings, name: &str, args: &Va
             let input = string(args, "path")?;
             if input.is_empty() { bail!("Attachment path must not be empty"); }
             let caption = args.get("caption").map(|_| string(args, "caption")).transpose()?;
-            crate::attachments::send_file(&config.attachment_root, &path(config, input), caption, cancel).await
+            crate::attachments::send_file(&config.attachment_root, &path(cwd, input), caption, cancel).await
         }
         _ => bail!("Unknown tool {name}"),
     }

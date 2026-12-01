@@ -159,6 +159,7 @@ async fn handle_control(stream: Stream, state: ServerState) -> Result<()> {
         protocol_version: PROTOCOL_VERSION,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         lineage: Some(lineage),
+        default_cwd: Some(state.manager.inner.config.cwd.to_string_lossy().into_owned()),
     }));
     if tx.send(hello).await.is_err() {
         writer.abort();
@@ -425,8 +426,18 @@ async fn handle_upload(mut stream: Stream, state: ServerState) -> Result<()> {
 }
 
 async fn handle_files(mut stream: Stream, state: ServerState) -> Result<()> {
-    let Some(req) = stream.recv_json::<FileRequest>().await? else { return Ok(()) };
-    let reply = state.manager.inner.files.request(state.manager.inner.config.cwd.clone(), req).await;
+    let Some(mut req) = stream.recv_json::<FileRequest>().await? else { return Ok(()) };
+    if let Some(path) = req.path.as_deref()
+        && let Some(home) = std::env::var_os("HOME").and_then(|v| v.into_string().ok())
+    {
+        if path == "~" {
+            req.path = Some(home);
+        } else if let Some(rest) = path.strip_prefix("~/") {
+            req.path = Some(format!("{}/{rest}", home.trim_end_matches('/')));
+        }
+    }
+    let cwd = state.manager.session_cwd(&req.session_id).await;
+    let reply = state.manager.inner.files.request(cwd, req).await;
     match reply {
         Ok(reply) => stream.send_json(&Ok::<_, String>(reply)).await?,
         Err(error) => stream.send_json(&Err::<tau_net::files::FileReply, _>(error.to_string())).await?,
@@ -505,6 +516,7 @@ impl AgentManager {
                     parent_id: stored.parent_id,
                     model: Some(stored.model.clone()),
                     thinking_level: Some(stored.thinking),
+                    cwd: stored.cwd,
                     status: state.as_ref().map(|s| s.status).unwrap_or(SessionStatus::Sleeping),
                     detail: state.as_ref().and_then(|s| s.detail.clone()),
                     context_usage: self.context_usage(&settings, &stored.model, tokens, window),
@@ -588,8 +600,8 @@ async fn dispatch(manager: &AgentManager, request: ClientRequest, tx: &mpsc::Sen
             };
             send_msg(tx, ServerMessage::Settings { request_id: request_id.clone(), settings: Box::new(settings) }).await;
         }
-        ClientCommand::CreateSession { project_id, model } => {
-            session_id = Some(manager.create_session_operation(&request_id, &ChatCreation { project_id, model }).await?);
+        ClientCommand::CreateSession { project_id, model, title, cwd } => {
+            session_id = Some(manager.create_session_operation(&request_id, &ChatCreation { project_id, model, title, cwd }).await?);
         }
         ClientCommand::CreateProject { project_id, name, prompt } => manager.create_project(project_id, name, prompt).await?,
         ClientCommand::UpdateProject { project_id, revision, name, prompt } => manager.update_project(project_id, revision, name, prompt).await?,

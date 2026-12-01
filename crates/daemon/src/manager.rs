@@ -211,8 +211,8 @@ impl AgentManager {
             anyhow::ensure!(!self.inner.shutting_down.load(Ordering::Acquire), "Tau is shutting down");
             let cancel = tokio_util::sync::CancellationToken::new();
             let config = &self.inner.config;
-            let mut client = antigravity::Client::connect(config, &cancel).await?;
-            let (id, session, _) = client.session(config, None, "", None, &cancel).await?;
+            let mut client = antigravity::Client::connect(config, &config.cwd, &cancel).await?;
+            let (id, session, _) = client.session(&config.cwd, None, "", None, &cancel).await?;
             let count = self.publish_antigravity_models(&session);
             client.shutdown(Some(&id)).await;
             return Ok(format!("Refreshed {provider} model catalog: {count} models"));
@@ -254,14 +254,17 @@ impl AgentManager {
     #[cfg(test)]
     pub async fn create_session_with_model(&self, project_id: &str, model: &SessionModel, requested_id: Option<&str>) -> Result<String> {
         let _gate = self.inner.projects.lock().await;
-        self.create_session_inner(project_id, model, requested_id).await
+        self.create_session_inner(project_id, model, None, None, requested_id).await
     }
     /// Both standalone and pipelined creates own the same immutable journal
     /// entry under the topic gate.
     pub async fn create_session_operation(&self, request_id: &str, creation: &tau_net::ChatCreation) -> Result<String> {
         let _gate = self.inner.projects.lock().await;
         let request = tau_net::ClientRequest { id: request_id.into(), command: tau_net::ClientCommand::CreateSession {
-            project_id: creation.project_id.clone(), model: creation.model.clone(),
+            project_id: creation.project_id.clone(),
+            model: creation.model.clone(),
+            title: creation.title.clone(),
+            cwd: creation.cwd.clone(),
         }};
         if let Some(response) = self.inner.state.reserve_operation(&request).await? {
             match response {
@@ -275,8 +278,13 @@ impl AgentManager {
                 _ => bail!("Invalid creation receipt"),
             }
         }
-        let result = self.create_session_inner(&creation.project_id, &creation.model,
-            uuid::Uuid::parse_str(request_id).ok().as_ref().map(|_| request_id)).await;
+        let result = self.create_session_inner(
+            &creation.project_id,
+            &creation.model,
+            creation.title.as_deref(),
+            creation.cwd.as_deref(),
+            uuid::Uuid::parse_str(request_id).ok().as_ref().map(|_| request_id),
+        ).await;
         let response = match &result {
             Ok(id) => ServerMessage::success(request_id.into(), Some(id.clone()), None),
             Err(error) => ServerMessage::failure(request_id.into(), error.to_string()),
@@ -285,13 +293,61 @@ impl AgentManager {
             .map_err(|error| crate::state::UncertainOutcome(format!("Creation outcome could not be saved: {error}")))?;
         result
     }
-    async fn create_session_inner(&self, project_id: &str, model: &SessionModel, requested_id: Option<&str>) -> Result<String> {
+    pub async fn session_cwd(&self, id: &str) -> std::path::PathBuf {
+        self.inner
+            .state
+            .get(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.cwd)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.inner.config.cwd.clone())
+    }
+    async fn create_session_inner(
+        &self,
+        project_id: &str,
+        model: &SessionModel,
+        title: Option<&str>,
+        cwd: Option<&str>,
+        requested_id: Option<&str>,
+    ) -> Result<String> {
         if self.inner.shutting_down.load(Ordering::Acquire) { bail!("Tau is shutting down"); }
         anyhow::ensure!(model.provider != antigravity::PROVIDER || self.inner.config.antigravity_bin.is_some(), "Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon");
         let settings = self.inner.settings.get();
         settings.model(model)?;
+        let resolved_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                anyhow::ensure!(
+                    raw.len() <= tau_net::files::MAX_PATH_BYTES && !raw.chars().any(char::is_control),
+                    "Working directory path is invalid"
+                );
+                let expanded = if raw == "~" {
+                    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| self.inner.config.cwd.clone())
+                } else if let Some(rest) = raw.strip_prefix("~/") {
+                    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(|| self.inner.config.cwd.clone()).join(rest)
+                } else {
+                    let p = std::path::Path::new(raw);
+                    if p.is_absolute() { p.to_path_buf() } else { self.inner.config.cwd.join(p) }
+                };
+                let meta = std::fs::metadata(&expanded)
+                    .with_context(|| format!("Working directory {} is unavailable", expanded.display()))?;
+                anyhow::ensure!(meta.is_dir(), "Working directory {} is not a directory", expanded.display());
+                let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+                let utf8 = canonical.to_str().context("Working directory must be valid UTF-8")?.to_owned();
+                Some(utf8)
+            }
+        };
         let thinking = settings.agent.model_thinking_levels.get(&format!("{}/{}", model.provider, model.model_id)).unwrap_or(&settings.agent.thinking_level).clone();
-        let id = self.inner.state.create_requested(model.clone(), thinking, project_id.into(), requested_id.map(str::to_owned)).await?;
+        let id = self.inner.state.create_requested(
+            model.clone(),
+            thinking,
+            project_id.into(),
+            title.map(str::to_owned),
+            resolved_cwd,
+            requested_id.map(str::to_owned),
+        ).await?;
         self.schedule_catalog(model);
         self.broadcast_sessions().await;
         Ok(id)
@@ -566,8 +622,9 @@ impl AgentManager {
         let head_seq: u64 = self.inner.state.read(move |db| Ok(db.query_row("SELECT head_seq FROM sessions WHERE id=?1", [&id_owned], |r| r.get(0))?)).await?;
         let generation = format!("{}:{id}", self.inner.state.lineage().await?);
         content.transcript = Some(Transcript::new(generation,stored.head,stored.next_order,queue));
+        let cwd = stored.cwd.map(std::path::PathBuf::from).unwrap_or_else(|| self.inner.config.cwd.clone());
         content.agent = Some(AgentSession { store:self.inner.state.clone(), events:self.inner.events.clone(), revision:stored.revision, head_seq, model:stored.model, thinking:stored.thinking,
-            running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens,
+            cwd, running:false, resume_after_stop:false, cancel:tokio_util::sync::CancellationToken::new(), task:None, tokens:stored.tokens,
             context_window:stored.context_window, needs_turn:stored.needs_turn, antigravity:None });
         self.set_runtime_state(id,runtime,SessionStatus::Idle,detail,Some(usage)); Ok(())
     }

@@ -546,12 +546,18 @@ impl Controller {
             let summary = self.account.sessions.iter().find(|s| s.id == session).context("Draft chat is missing")?;
             let model = summary.model.clone().context("Choose a model first")?;
             let project_id = summary.project_id.clone();
-            if self.account.last_model.as_ref() != Some(&model) {
+            let title = (summary.title != "New chat" && !summary.title.trim().is_empty())
+                .then(|| summary.title.trim().to_owned());
+            let cwd = summary.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            if self.account.last_model.as_ref() != Some(&model) || self.account.last_cwd != cwd {
                 let mut account = self.account.clone();
                 account.last_model = Some(model.clone());
+                if cwd.is_some() {
+                    account.last_cwd = cwd.clone();
+                }
                 self.commit_account(account)?;
             }
-            Some(ChatCreation { project_id, model })
+            Some(ChatCreation { project_id, model, title, cwd })
         } else { None };
         let activity = self.next_local_activity();
         let chat = self.chats.get_mut(&session).unwrap();
@@ -881,6 +887,30 @@ impl Controller {
         account.last_model = Some(model);
         self.commit_account(account)
     }
+    pub fn set_draft_title(&mut self, session: &str, title: &str) -> Result<()> {
+        ensure!(self.quick_start(session), "Rename existing chats from the chat menu");
+        let trimmed = title.trim();
+        let next = if trimmed.is_empty() { "New chat".to_owned() } else { trimmed.to_owned() };
+        let mut account = self.account.clone();
+        let summary = account.sessions.iter_mut().find(|s| s.id == session).context("Draft chat is missing")?;
+        if summary.title == next {
+            return Ok(());
+        }
+        summary.title = next;
+        self.commit_account(account)
+    }
+    pub fn set_draft_cwd(&mut self, session: &str, cwd: &str) -> Result<()> {
+        ensure!(self.quick_start(session), "Set working directory before sending the first message");
+        let trimmed = cwd.trim();
+        let next = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        let mut account = self.account.clone();
+        let summary = account.sessions.iter_mut().find(|s| s.id == session).context("Draft chat is missing")?;
+        if summary.cwd == next {
+            return Ok(());
+        }
+        summary.cwd = next;
+        self.commit_account(account)
+    }
     pub fn cache_ttl(&self, session: &SessionSummary) -> crate::cache_ttl::Estimate {
         crate::cache_ttl::Estimate::from_session(
             session,
@@ -898,6 +928,9 @@ impl Controller {
                 summary.project_id = self.account.selected_project.clone();
                 summary.model = self.account.last_model.clone()
                     .or_else(|| self.model_preferences.slugs.iter().find_map(|s| s.parse().ok()));
+                if summary.cwd.is_none() {
+                    summary.cwd = self.account.last_cwd.clone().or_else(|| self.account.default_cwd.clone());
+                }
             }
             return self.select(&id);
         }
@@ -905,11 +938,12 @@ impl Controller {
         let now = crate::clock::now_ms().unwrap_or(0);
         let model = self.account.last_model.clone()
             .or_else(|| self.model_preferences.slugs.iter().find_map(|s| s.parse().ok()));
+        let cwd = self.account.last_cwd.clone().or_else(|| self.account.default_cwd.clone());
         let mut account = self.account.clone();
         account.draft_chat = Some(id.clone());
         account.selected = Some(id.clone());
         account.remember_chat(&id, now);
-        account.sessions.insert(0, Self::draft_summary(&id, &account.selected_project, model, now));
+        account.sessions.insert(0, Self::draft_summary(&id, &account.selected_project, model, cwd, now));
         account.last_chat_by_project.insert(account.selected_project.clone(), id.clone());
         let local = LocalChat { activity: self.next_local_activity(), ..Default::default() };
         self.store.save_chat(&self.identity, &id, &local)?;
@@ -918,9 +952,9 @@ impl Controller {
         self.ensure_chat(&id)?;
         Ok(())
     }
-    fn draft_summary(id: &str, project: &str, model: Option<SessionModel>, at: u64) -> SessionSummary {
+    fn draft_summary(id: &str, project: &str, model: Option<SessionModel>, cwd: Option<String>, at: u64) -> SessionSummary {
         SessionSummary { id:id.into(), project_id:project.into(), title:"New chat".into(), status:SessionStatus::Sleeping,
-            detail:None, context_usage:None, model, thinking_level:None,
+            detail:None, context_usage:None, model, thinking_level:None, cwd,
             parent_id:None, created_at_ms:at, updated_at_ms:0, head_seq:0 }
     }
     pub fn delete_draft(&mut self, id: &str) -> Result<()> {
@@ -984,6 +1018,8 @@ impl Controller {
                         command: ClientCommand::CreateSession {
                             project_id: create.project_id.clone(),
                             model: create.model.clone(),
+                            title: create.title.clone(),
+                            cwd: create.cwd.clone(),
                         },
                     };
                     if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {
@@ -1365,8 +1401,18 @@ impl Controller {
         match event {
             net::Event::Connecting { attempt, at } => self.health.attempt(attempt, at),
             net::Event::RetryScheduled { at } => self.health.retry_scheduled(at),
-            net::Event::Ready {epoch,lineage,at}=>{
+            net::Event::Ready { epoch, lineage, default_cwd, at } => {
                 self.bind_source(lineage)?;
+                if default_cwd.is_some() && self.account.default_cwd != default_cwd {
+                    self.account.default_cwd = default_cwd;
+                    if let Some(draft_id) = self.account.draft_chat.clone()
+                        && let Some(summary) = self.account.sessions.iter_mut().find(|s| s.id == draft_id)
+                        && summary.cwd.is_none()
+                    {
+                        summary.cwd = self.account.last_cwd.clone().or_else(|| self.account.default_cwd.clone());
+                    }
+                    self.save_account()?;
+                }
                 self.state_versions.clear();self.catalog=None;self.receipt_queue.clear();self.receipt_inflight=None;
                 self.epoch = Some(epoch);
                 self.model_catalog_revision = None;
@@ -1499,7 +1545,7 @@ impl Controller {
         self.account.missing_chats.clear();
         for id in self.store.work_chats(&self.identity, false)? {
             if present.contains(&id) || draft_id.as_deref() == Some(id.as_str()) {continue;}
-            let mut summary=self.account.sessions.iter().find(|s|s.id==id).cloned().unwrap_or_else(||Self::draft_summary(&id,GENERAL_PROJECT_ID,None,0));
+            let mut summary=self.account.sessions.iter().find(|s|s.id==id).cloned().unwrap_or_else(||Self::draft_summary(&id,GENERAL_PROJECT_ID,None,None,0));
             summary.title=format!("Local recovery: {}",summary.title.trim_start_matches("Local recovery: "));
             summary.project_id=GENERAL_PROJECT_ID.into();summary.status=SessionStatus::Sleeping;
             summary.detail=Some("Source chat missing. Drafts, files and original intents are retained locally; nothing is resent.".into());
@@ -1517,7 +1563,7 @@ impl Controller {
                 self.requests.remove(&id);
                 if self.epoch.is_some() && self.chats.contains_key(&id) { self.open(&id)?; }
             } else {
-                self.account.sessions.push(draft_summary.unwrap_or_else(|| Self::draft_summary(&id, &self.account.selected_project, self.account.last_model.clone(), 0)));
+                self.account.sessions.push(draft_summary.unwrap_or_else(|| Self::draft_summary(&id, &self.account.selected_project, self.account.last_model.clone(), self.account.last_cwd.clone().or_else(|| self.account.default_cwd.clone()), 0)));
                 // If the daemon snapshot does not contain this draft, an in-flight
                 // first send never committed; retry its original idempotent ID.
                 if let Some(chat) = self.chats.get_mut(&id) {

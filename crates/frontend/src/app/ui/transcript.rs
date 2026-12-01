@@ -356,7 +356,8 @@ impl App {
         let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
         let bubble_width = width * 0.9;
         let quick_models = self.controller.quick_start(&session);
-        let quick_h = if quick_models { quick_models_height(&self.controller, s, width) } else { 0. };
+        let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
+        let quick_h = if quick_models { quick_models_height(&self.controller, &self.composer, cwd_focused, s, width) } else { 0. };
         let quick_top = if quick_models && self.controller.chats[&session].feed.order.is_empty() {
             ((viewport.height - quick_h) / 2.).max(12. * s)
         } else {
@@ -606,7 +607,8 @@ impl App {
         let mut child = false;
         if self.controller.quick_start(&session) {
             let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
-            let quick_h = quick_models_height(&self.controller, s, width);
+            let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
+            let quick_h = quick_models_height(&self.controller, &self.composer, cwd_focused, s, width);
             let quick_top = if self.controller.chats[&session].feed.order.is_empty() {
                 ((viewport.height - quick_h) / 2.).max(12. * s)
             } else {

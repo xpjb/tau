@@ -18,6 +18,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::app) enum Field {
     Composer,
+    DraftTitle,
+    DraftCwd,
     CodeSearch,
     SettingsUrl,
     SettingsModels,

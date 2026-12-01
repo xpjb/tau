@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, path::PathBuf, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex as StdMutex, atomic::Ordering}, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Router, extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::post};
@@ -53,14 +53,14 @@ impl Drop for McpBridge {
     fn drop(&mut self) { self.task.abort(); }
 }
 impl McpBridge {
-    async fn start(config: &Config) -> Result<Self> {
+    async fn start(config: &Config, cwd: &Path) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("Could not bind Antigravity MCP loopback listener")?;
         let addr = listener.local_addr()?;
         let token = uuid::Uuid::new_v4().to_string();
         let turn = Arc::new(StdMutex::new(None));
         let state = McpState {
             token: token.clone(),
-            cwd: config.cwd.clone(),
+            cwd: cwd.to_path_buf(),
             attachment_root: config.attachment_root.clone(),
             turn: turn.clone(),
         };
@@ -190,7 +190,7 @@ impl std::fmt::Display for RpcError {
 impl std::error::Error for RpcError {}
 
 impl Client {
-    pub(crate) async fn connect(config: &Config, cancel: &CancellationToken) -> Result<Self> {
+    pub(crate) async fn connect(config: &Config, cwd: &Path, cancel: &CancellationToken) -> Result<Self> {
         ensure!(!cancel.is_cancelled(), "Antigravity run stopped");
         let bin = config.antigravity_bin.as_ref().context("Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon")?;
         let mut command = Command::new(bin);
@@ -199,7 +199,7 @@ impl Client {
         if let Some(profile) = &config.antigravity_home {
             command.arg("--gemini-dir").arg(profile.join(".gemini"));
         }
-        command.current_dir(&config.cwd).env_clear()
+        command.current_dir(cwd).env_clear()
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let base_env: &[&str] = &[
             "PATH", "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "DBUS_SESSION_BUS_ADDRESS",
@@ -214,10 +214,10 @@ impl Client {
                 "XDG_RUNTIME_DIR", "SSH_AUTH_SOCK", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOMODCACHE"] {
                 if let Some(value) = std::env::var_os(name) { command.env(name, value); }
             }
-            if std::env::var_os("HOME").is_none() { command.env("HOME", &config.cwd); }
+            if std::env::var_os("HOME").is_none() { command.env("HOME", cwd); }
         } else {
             let home = config.antigravity_home.as_ref().map(|p| p.as_os_str().to_owned())
-                .or_else(|| std::env::var_os("HOME")).unwrap_or_else(|| config.cwd.as_os_str().to_owned());
+                .or_else(|| std::env::var_os("HOME")).unwrap_or_else(|| cwd.as_os_str().to_owned());
             command.env("HOME", home);
         }
         #[cfg(unix)] command.process_group(0);
@@ -252,8 +252,8 @@ impl Client {
         Ok(client)
     }
 
-    pub(crate) async fn session(&mut self, config: &Config, previous: Option<&str>, append_system: &str, mcp: Option<Value>, cancel: &CancellationToken) -> Result<(String, Value, bool)> {
-        let cwd = config.cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
+    pub(crate) async fn session(&mut self, cwd: &Path, previous: Option<&str>, append_system: &str, mcp: Option<Value>, cancel: &CancellationToken) -> Result<(String, Value, bool)> {
+        let cwd = cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
         let mut params = json!({"cwd":cwd,"mcpServers": mcp.into_iter().collect::<Vec<_>>()});
         if !append_system.is_empty() {
             params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":append_system}}});
@@ -603,7 +603,7 @@ impl Turn<'_> {
 }
 
 pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<SessionRuntime>, store: &StateStore,
-    settings: &Settings, selected: &SessionModel, thinking: &str, project: &str, mut start: Start, cancel: &CancellationToken) -> Result<()> {
+    settings: &Settings, selected: &SessionModel, thinking: &str, cwd: &Path, project: &str, mut start: Start, cancel: &CancellationToken) -> Result<()> {
     let config = &manager.inner.config;
     let attachments = Arc::new(StdMutex::new(Vec::new()));
     let mut turn = Turn {manager, settings, id, runtime, model:selected, stream:uuid::Uuid::new_v4().to_string(), blocks:Vec::new(),
@@ -617,9 +617,9 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
             .unwrap_or_else(|| if settings.agent.system_prompt == DEFAULT_SYSTEM_PROMPT { "" } else { &settings.agent.system_prompt });
         let append_system = [system, project].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
         let bin = config.antigravity_bin.as_ref().context("Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon")?;
-        let cwd = config.cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
+        let cwd_str = cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
         let profile = config.antigravity_home.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
-        let scope = blake3::hash(&serde_json::to_vec(&json!([cwd, bin.to_string_lossy(), profile,
+        let scope = blake3::hash(&serde_json::to_vec(&json!([cwd_str, bin.to_string_lossy(), profile,
             config.antigravity_host_tools, selected.model_id, thinking, append_system]))?).to_hex().to_string();
         let previous = if !start.pending && let Some(head) = &start.previous {
             let entry = store.entry(id, head).await?;
@@ -637,9 +637,9 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
             (live.client, live.mcp, live.session_id, true)
         } else {
             if let Some(old) = existing { old.close().await; }
-            let mcp = McpBridge::start(config).await?;
-            let mut client = Client::connect(config, cancel).await?;
-            let (session, mut options, resumed) = client.session(config, previous.as_deref(), &append_system, Some(mcp.acp_entry()), cancel).await?;
+            let mcp = McpBridge::start(config, cwd).await?;
+            let mut client = Client::connect(config, cwd, cancel).await?;
+            let (session, mut options, resumed) = client.session(cwd, previous.as_deref(), &append_system, Some(mcp.acp_entry()), cancel).await?;
             manager.publish_antigravity_models(&options);
             for (category, desired, required) in [("model", selected.model_id.as_str(), selected.model_id != "default"),
                 ("thought_level", if thinking == "minimal" {"low"} else {thinking}, false)] {

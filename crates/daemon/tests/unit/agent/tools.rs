@@ -22,7 +22,7 @@ impl Fixture {
         let mut args = json!({"command": command});
         if let Some(seconds) = seconds { args["timeout"] = json!(seconds); }
         let result = tokio::time::timeout(Duration::from_secs(10), execute(
-            &self.config, &self.settings, "bash", &args, cancel,
+            &self.config, &self.config.cwd, &self.settings, "bash", &args, cancel,
         )).await.expect("bash tool did not finish")?;
         Ok(result["content"][0]["text"].as_str().unwrap().to_owned())
     }

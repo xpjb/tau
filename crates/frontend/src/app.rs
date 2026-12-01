@@ -803,6 +803,8 @@ impl App {
         }
         match field {
             ui::Field::Composer => Some(&self.composer.editor),
+            ui::Field::DraftTitle => Some(&self.composer.draft_title),
+            ui::Field::DraftCwd => Some(&self.composer.draft_cwd),
             ui::Field::CodeSearch => self.code.view.as_ref().and_then(|v| v.search.as_ref()),
             _ => None,
         }
@@ -814,6 +816,8 @@ impl App {
         }
         match field {
             ui::Field::Composer => Some(&mut self.composer.editor),
+            ui::Field::DraftTitle => Some(&mut self.composer.draft_title),
+            ui::Field::DraftCwd => Some(&mut self.composer.draft_cwd),
             ui::Field::CodeSearch => self.code.view.as_mut().and_then(|v| v.search.as_mut()),
             _ => None,
         }

@@ -56,7 +56,7 @@ pub enum Command {
 pub enum Event {
     Connecting { attempt: u64, at: Instant },
     RetryScheduled { at: Instant },
-    Ready { epoch: u64, lineage: String, at: Instant },
+    Ready { epoch: u64, lineage: String, default_cwd: Option<String>, at: Instant },
     HeartbeatSent { epoch: u64, at: Instant },
     HeartbeatReply { epoch: u64, at: Instant, rtt: Duration },
     Message(u64, Box<ServerMessage>),
@@ -252,8 +252,8 @@ async fn run(
             let (send, mut recv) = ctrl.split();
             let first = recv.recv_json::<ControlServer>().await?.context("No hello from daemon")?;
             let ControlServer::Message(msg) = first else { bail!("Expected Tau hello"); };
-            let ServerMessage::Hello { protocol_version, lineage, .. } = *msg else { bail!("Expected Tau hello"); };
-            Ok::<_, anyhow::Error>((conn, send, recv, protocol_version, lineage))
+            let ServerMessage::Hello { protocol_version, lineage, default_cwd, .. } = *msg else { bail!("Expected Tau hello"); };
+            Ok::<_, anyhow::Error>((conn, send, recv, protocol_version, lineage, default_cwd))
         });
         tokio::pin!(connect_fut);
 
@@ -275,7 +275,7 @@ async fn run(
         };
 
         let outcome: Result<()> = async {
-            let (conn, mut send, mut recv, protocol_version, lineage) = connected.context("Connection timed out")??;
+            let (conn, mut send, mut recv, protocol_version, lineage, default_cwd) = connected.context("Connection timed out")??;
             if protocol_version != PROTOCOL_VERSION {
                 events.send(Event::Fatal(format!("Protocol {protocol_version} requires a matching client (this client uses {PROTOCOL_VERSION})")));
                 commands.close();
@@ -305,7 +305,7 @@ async fn run(
             epoch += 1;
             let connected_at = Instant::now();
             ready_tx.send_replace(Some(files::ActivePeer { conn: conn.clone(), lineage: lineage.clone() }));
-            if !events.send(Event::Ready { epoch, lineage, at: connected_at }) { return Ok(()); }
+            if !events.send(Event::Ready { epoch, lineage, default_cwd, at: connected_at }) { return Ok(()); }
 
             if !crash_sent && let Some(root) = &crash_root {
                 crash_sent = true;

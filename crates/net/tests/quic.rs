@@ -32,6 +32,7 @@ async fn quic_control_independent_streams_and_fingerprint_pinning() {
                                 protocol_version: PROTOCOL_VERSION,
                                 daemon_version: "test".into(),
                                 lineage: Some("lin-1".into()),
+                                default_cwd: None,
                             }))).await.unwrap();
                         }
                         StreamKind::Sync => {

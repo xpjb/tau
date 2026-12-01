@@ -28,6 +28,7 @@ pub struct AgentSession {
     pub head_seq: u64,
     pub model: SessionModel,
     pub thinking: String,
+    pub cwd: std::path::PathBuf,
     pub running: bool,
     pub resume_after_stop: bool,
     pub cancel: CancellationToken,
@@ -217,7 +218,7 @@ impl AgentManager {
         let mut stream_retries = 0u32;
         loop {
             let settings = self.inner.settings.get();
-            let (selected, thinking, cancel, store, tokens, external) = {
+            let (selected, thinking, cwd, cancel, store, tokens, external) = {
                 let mut content = runtime.content.lock().await;
                 if content.agent.as_ref().unwrap().cancel.is_cancelled() { return Ok(()); }
                 let mut queue = content.transcript.as_ref().unwrap().queue.clone();
@@ -258,10 +259,10 @@ impl AgentManager {
                 // Consuming queued messages and saving their user entries is one transaction.
                 content.commit(id,entries,Some(queue),None).await?;
                 let agent = content.agent.as_ref().unwrap();
-                (agent.model.clone(),agent.thinking.clone(),agent.cancel.clone(),agent.store.clone(),agent.tokens,external)
+                (agent.model.clone(),agent.thinking.clone(),agent.cwd.clone(),agent.cancel.clone(),agent.store.clone(),agent.tokens,external)
             };
             if let Some(start) = external {
-                antigravity::execute(self, id, runtime, &store, &settings, &selected, &thinking,
+                antigravity::execute(self, id, runtime, &store, &settings, &selected, &thinking, &cwd,
                     project_prompt.as_deref().unwrap_or_default(), start, &cancel).await?;
                 continue;
             }
@@ -269,7 +270,7 @@ impl AgentManager {
             // Preparing a provider request cannot own the queue/content mutex.
             // New intents and aborts remain independently durable while this runs.
             let entries=tokio::select! {_=cancel.cancelled()=>return Ok(()),result=store.context(id,&selected)=>result?};
-            let mut system = settings.system_prompt(&selected, &self.inner.config.cwd).await?;
+            let mut system = settings.system_prompt(&selected, &cwd).await?;
             if let Some(prompt) = project_prompt.as_ref().filter(|p| !p.is_empty()) {system.push_str("\n\n");system.push_str(prompt);}
             let messages = tokio::select! {
                 _=cancel.cancelled()=>return Ok(()),
@@ -373,7 +374,7 @@ impl AgentManager {
                 let result: Result<Value> = match args {
                     Err(error) => Err(error).context("Tool arguments are invalid JSON"),
                     Ok(args) if name == "generate_image" => {
-                        match self.generate_image(id,&settings,&args,&cancel).await {
+                        match self.generate_image(id,&cwd,&settings,&args,&cancel).await {
                             Ok(staged) => {
                                 let path=staged["details"]["tauAttachment"]["path"].as_str().unwrap_or_default();
                                 let result=tools::text_result(format!("Generated image delivered to the user. Local reference: {path}"));
@@ -395,7 +396,7 @@ impl AgentManager {
                                 result.map(|completion| tools::text_result(format!("{}\n{}", completion.message["content"].as_str().unwrap_or_default(), completion.message["annotations"]))),
                         }
                     }
-                    Ok(args) => tools::execute(&self.inner.config, &settings, name, &args, &cancel).await,
+                    Ok(args) => tools::execute(&self.inner.config, &cwd, &settings, name, &args, &cancel).await,
                 };
                 let mut result = match result { Ok(result) => result, Err(error) => { let mut result = tools::text_result(bounded(&error.to_string(), 2000)); result["isError"] = json!(true); result } };
                 result["role"] = json!("toolResult"); result["toolCallId"] = call["id"].clone(); result["toolName"] = json!(name); result["timestamp"] = json!(now_ms());
@@ -406,7 +407,7 @@ impl AgentManager {
         }
     }
 
-    async fn generate_image(&self, id: &str, settings: &crate::settings::Settings, args: &Value, cancel: &CancellationToken) -> Result<Value> {
+    async fn generate_image(&self, id: &str, cwd: &std::path::Path, settings: &crate::settings::Settings, args: &Value, cancel: &CancellationToken) -> Result<Value> {
         use tokio::io::AsyncReadExt;
         use base64::Engine as _;
         let prompt=args["prompt"].as_str().filter(|p|!p.trim().is_empty() && p.chars().count()<=32000).context("Image prompt must contain 1–32000 characters")?;
@@ -419,7 +420,7 @@ impl AgentManager {
             let paths=paths.as_array().filter(|paths|paths.len()<=4).context("imagePaths must be an array of at most four paths")?;
             for path in paths {
                 let path=path.as_str().context("Image path must be text")?;
-                let file=crate::attachments::regular_file(&self.inner.config.cwd.join(path)).await?;
+                let file=crate::attachments::regular_file(&cwd.join(path)).await?;
                 let mut bytes=vec![]; file.take(crate::transcript::IMAGE_LIMIT+1).read_to_end(&mut bytes).await?;
                 if bytes.len() as u64>crate::transcript::IMAGE_LIMIT { bail!("Reference image exceeds 10 MB"); }
                 let mime=crate::attachments::image_mime(&bytes).filter(|mime|matches!(*mime,"image/png" | "image/jpeg" | "image/webp")).context("Reference must be PNG, JPEG or WebP")?;
@@ -444,9 +445,9 @@ impl AgentManager {
     }
     async fn compact_with_project(&self, id: &str, runtime: &Arc<SessionRuntime>, instructions: &str, project: Option<&str>) -> Result<()> {
         let settings = self.inner.settings.get();
-        let (selected,thinking,cancel,store,before_tokens)={
+        let (selected,thinking,cwd,cancel,store,before_tokens)={
             let content=runtime.content.lock().await;let agent=content.agent.as_ref().unwrap();
-            (agent.model.clone(),agent.thinking.clone(),agent.cancel.clone(),agent.store.clone(),agent.tokens)
+            (agent.model.clone(),agent.thinking.clone(),agent.cwd.clone(),agent.cancel.clone(),agent.store.clone(),agent.tokens)
         };
         anyhow::ensure!(selected.provider != antigravity::PROVIDER, "Antigravity manages its own context; Tau /compact does not apply");
         let entries=tokio::select! {_=cancel.cancelled()=>bail!("Compaction cancelled"),result=store.context(id,&selected)=>result?};
@@ -470,7 +471,7 @@ impl AgentManager {
         settings.model(&selected)?;
         self.set_runtime_state(id, runtime, SessionStatus::Running, Some("Compacting context".into()), None);
         let native = settings.agent.compaction.native_codex && settings.providers[&selected.provider].api == crate::settings::Api::Codex;
-        let mut system = settings.system_prompt(&selected, &self.inner.config.cwd).await?;
+        let mut system = settings.system_prompt(&selected, &cwd).await?;
         let prompt = match project { Some(prompt) => prompt.to_owned(), None => self.inner.state.project_prompt(id).await? };
         if !prompt.is_empty() { system.push_str("\n\n"); system.push_str(&prompt); }
         let mut messages = history::messages(&prefix,system, &selected, &self.inner.config.attachment_root).await?;

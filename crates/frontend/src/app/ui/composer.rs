@@ -27,11 +27,18 @@ enum Choice {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ModelChoice {
     Select(String, String),
+    CompleteCwd(String),
     Configure,
 }
 
 pub(in crate::app) struct Composer {
     pub editor: Editor,
+    pub draft_title: Editor,
+    pub draft_cwd: Editor,
+    cwd_dir: Option<Option<String>>,
+    cwd_entries: Vec<tau_net::files::FileEntry>,
+    cwd_selected: usize,
+    cwd_generation: Option<u64>,
     binding: Option<(String, Option<String>, Option<String>)>,
     pub usage_rect: Rect,
     pub usage: Content,
@@ -40,6 +47,12 @@ impl Composer {
     pub fn new() -> Self {
         Self {
             editor: Editor::composer(String::new()),
+            draft_title: Editor::line(String::new()),
+            draft_cwd: Editor::line(String::new()),
+            cwd_dir: None,
+            cwd_entries: vec![],
+            cwd_selected: 0,
+            cwd_generation: None,
             binding: None,
             usage_rect: Rect::new(0., 0., 0., 0.),
             usage: Content::default(),
@@ -47,6 +60,8 @@ impl Composer {
     }
     pub fn hide(&mut self) {
         self.editor.hide();
+        self.draft_title.hide();
+        self.draft_cwd.hide();
         self.usage_rect = Rect::new(0., 0., 0., 0.);
     }
     pub fn bound(&self, model: &crate::controller::Controller) -> bool {
@@ -59,16 +74,44 @@ impl Composer {
     pub fn bind(&mut self, model: &crate::controller::Controller, ui: &mut super::Ui) {
         let binding = (model.identity.clone(), model.account.source_lineage.clone(), model.account.selected.clone());
         let value = model.selected().map(|c| c.local.draft.clone()).unwrap_or_default();
+        let summary = model
+            .account
+            .selected
+            .as_deref()
+            .and_then(|id| model.account.sessions.iter().find(|s| s.id == id));
+        let title_value = summary
+            .map(|s| if s.title == "New chat" { String::new() } else { s.title.clone() })
+            .unwrap_or_default();
+        let cwd_value = summary
+            .and_then(|s| s.cwd.clone())
+            .or_else(|| model.account.default_cwd.clone())
+            .unwrap_or_default();
         if self.binding.as_ref() != Some(&binding) {
             let focused = ui.interact.focus == Some(Field::Composer);
             self.editor = Editor::composer(value);
+            self.draft_title = Editor::line(title_value);
+            self.draft_cwd = Editor::line(cwd_value);
+            self.cwd_dir = None;
+            self.cwd_entries.clear();
+            self.cwd_selected = 0;
+            self.cwd_generation = None;
             self.binding = Some(binding);
             if focused {
                 ui.interact.focus = Some(Field::Composer);
             }
             ui.dirty = true;
-        } else if self.editor.value != value {
-            self.replace(value, ui);
+        } else {
+            if self.editor.value != value {
+                self.replace(value, ui);
+            }
+            if ui.interact.focus != Some(Field::DraftCwd)
+                && self.draft_cwd.value.is_empty()
+                && !cwd_value.is_empty()
+                && model.account.selected.as_deref().is_some_and(|id| model.quick_start(id))
+            {
+                self.draft_cwd = Editor::line(cwd_value);
+                ui.dirty = true;
+            }
         }
     }
     pub fn replace(&mut self, value: String, ui: &mut super::Ui) {
@@ -186,9 +229,83 @@ impl App {
             self.report(result);
         }
     }
+    pub(in crate::app) fn draft_title_edited(&mut self) {
+        if let Some(session) = self.controller.account.selected.clone()
+            && self.controller.quick_start(&session)
+        {
+            let result = self.controller.set_draft_title(&session, &self.composer.draft_title.value);
+            self.report(result);
+        }
+    }
+    pub(in crate::app) fn draft_cwd_edited(&mut self) {
+        if let Some(session) = self.controller.account.selected.clone()
+            && self.controller.quick_start(&session)
+        {
+            self.composer.cwd_selected = 0;
+            let result = self.controller.set_draft_cwd(&session, &self.composer.draft_cwd.value);
+            self.report(result);
+            self.request_cwd_completions(&session);
+        }
+    }
+    fn request_cwd_completions(&mut self, session: &str) {
+        if self.code.view.is_some() || self.controller.epoch.is_none() {
+            return;
+        }
+        let (dir_req, _) = split_cwd_input(&self.composer.draft_cwd.value);
+        if self.composer.cwd_dir.as_ref() == Some(&dir_req) {
+            return;
+        }
+        let req = tau_net::files::FileRequest {
+            session_id: session.into(),
+            path: dir_req.clone(),
+            operation: tau_net::files::FileOperation::List { after: None },
+        };
+        if let Ok(generation) = self.controller.view_files(Some(req)) {
+            self.composer.cwd_dir = Some(dir_req);
+            self.composer.cwd_generation = Some(generation);
+        }
+    }
     pub(super) fn update_composer(&mut self, dt: f32) {
+        let quick = self.code.view.is_none()
+            && self.controller.account.selected.as_deref().is_some_and(|s| self.controller.quick_start(s));
+        if quick
+            && let Some(generation) = self.composer.cwd_generation
+            && let Some(update) = self.controller.file_update.clone()
+            && update.generation == generation
+        {
+            match &update.response {
+                Ok(tau_net::files::FileReply::Directory { entries, .. }) => {
+                    self.composer.cwd_entries = entries.iter().filter(|e| e.directory).cloned().collect();
+                    let count = cwd_suggestions(&self.composer.draft_cwd.value, &self.composer.cwd_entries).len();
+                    if count == 0 {
+                        self.composer.cwd_selected = 0;
+                    } else {
+                        self.composer.cwd_selected = self.composer.cwd_selected.min(count - 1);
+                    }
+                    self.ui.dirty = true;
+                }
+                Err(_) => {
+                    if !self.composer.cwd_entries.is_empty() {
+                        self.composer.cwd_entries.clear();
+                        self.composer.cwd_selected = 0;
+                        self.ui.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            self.composer.cwd_generation = None;
+        }
+        if quick && self.ui.interact.focus == Some(Field::DraftCwd)
+            && let Some(session) = self.controller.account.selected.clone()
+        {
+            self.request_cwd_completions(&session);
+        }
         let Self { controller, ui, services, composer, .. } = self;
         update_editor(&mut composer.editor, Field::Composer, true, dt, controller, ui, services);
+        if quick {
+            update_editor(&mut composer.draft_title, Field::DraftTitle, true, dt, controller, ui, services);
+            update_editor(&mut composer.draft_cwd, Field::DraftCwd, true, dt, controller, ui, services);
+        }
     }
     pub(super) fn paint_composer(&mut self, layer: &mut Layer, bounds: Rect) {
         let Some(session) = self.controller.account.selected.clone().filter(|id| self.controller.chats.contains_key(id)) else {
@@ -339,15 +456,132 @@ fn paint_model_status(renderer: &mut Renderer, layer: &mut Layer, summary: Optio
 }
 
 // ---------------------------------------------------------------------------
-// Quick model picker (shown at top of new/quick-start chats)
+// Quick start: title, working directory (with autocomplete), and model picker
 // ---------------------------------------------------------------------------
 
-pub(super) fn quick_models_height(model: &crate::controller::Controller, scale: f32, width: f32) -> f32 {
-    let columns = if width / scale >= 520. { 2 } else { 1 };
-    (38. + model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * scale
+fn split_cwd_input(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    if let Some((dir, leaf)) = trimmed.rsplit_once('/') {
+        let req = if dir.is_empty() { Some("/".to_owned()) } else { Some(dir.to_owned()) };
+        (req, leaf.to_owned())
+    } else {
+        (None, trimmed.to_owned())
+    }
 }
 
-fn quick_model_hits(model: &crate::controller::Controller, session: &str, bounds: Rect, clip: Rect, scale: f32) -> Vec<(ButtonHit<ModelChoice>, String, bool, bool)> {
+fn cwd_suggestions(raw: &str, entries: &[tau_net::files::FileEntry]) -> Vec<(String, String)> {
+    let (_, leaf) = split_cwd_input(raw);
+    let needle = leaf.to_lowercase();
+    let show_hidden = leaf.starts_with('.');
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for entry in entries {
+        if !entry.directory || (!show_hidden && entry.name.starts_with('.')) {
+            continue;
+        }
+        let lower = entry.name.to_lowercase();
+        let completed = format!("{}/", entry.path.trim_end_matches('/'));
+        if needle.is_empty() || lower.starts_with(&needle) {
+            prefix.push((lower, entry.path.clone(), completed));
+        } else if lower.contains(&needle) {
+            contains.push((lower, entry.path.clone(), completed));
+        }
+    }
+    prefix.sort_by(|a, b| a.0.cmp(&b.0));
+    contains.sort_by(|a, b| a.0.cmp(&b.0));
+    prefix
+        .into_iter()
+        .chain(contains)
+        .take(6)
+        .map(|(_, _, completed)| (completed.clone(), completed))
+        .collect()
+}
+
+struct DraftSetupLayout {
+    title_label: Rect,
+    title_box: Rect,
+    cwd_label: Rect,
+    cwd_box: Rect,
+    suggestions_box: Option<Rect>,
+    suggestion_rects: Vec<Rect>,
+    model_top: f32,
+}
+
+fn draft_setup_layout(
+    composer: &Composer,
+    cwd_focused: bool,
+    bounds: Rect,
+    scale: f32,
+) -> (DraftSetupLayout, Vec<(String, String)>) {
+    let s = scale;
+    let mut y = bounds.y;
+    let title_label = Rect::new(bounds.x, y, bounds.width, 18. * s);
+    let title_box = Rect::new(bounds.x, y + 22. * s, bounds.width, 40. * s);
+    y += 74. * s;
+    let cwd_label = Rect::new(bounds.x, y, bounds.width, 18. * s);
+    let cwd_box = Rect::new(bounds.x, y + 22. * s, bounds.width, 40. * s);
+    y += 66. * s;
+    let suggestions = if cwd_focused {
+        cwd_suggestions(&composer.draft_cwd.value, &composer.cwd_entries)
+    } else {
+        vec![]
+    };
+    let mut suggestion_rects = Vec::with_capacity(suggestions.len());
+    let suggestions_box = if !suggestions.is_empty() {
+        let box_top = y;
+        let pad = 4. * s;
+        let row_h = 30. * s;
+        let gap = 2. * s;
+        let box_h = pad * 2. + suggestions.len() as f32 * row_h + (suggestions.len().saturating_sub(1)) as f32 * gap;
+        for i in 0..suggestions.len() {
+            suggestion_rects.push(Rect::new(
+                bounds.x + pad,
+                box_top + pad + i as f32 * (row_h + gap),
+                (bounds.width - pad * 2.).max(1.),
+                row_h,
+            ));
+        }
+        y += box_h + 6. * s;
+        Some(Rect::new(bounds.x, box_top, bounds.width, box_h))
+    } else {
+        None
+    };
+    let model_top = y + 12. * s;
+    (
+        DraftSetupLayout { title_label, title_box, cwd_label, cwd_box, suggestions_box, suggestion_rects, model_top },
+        suggestions,
+    )
+}
+
+pub(super) fn quick_models_height(
+    model: &crate::controller::Controller,
+    composer: &Composer,
+    cwd_focused: bool,
+    scale: f32,
+    width: f32,
+) -> f32 {
+    let columns = if width / scale >= 520. { 2 } else { 1 };
+    let suggestions_h = if cwd_focused {
+        let n = cwd_suggestions(&composer.draft_cwd.value, &composer.cwd_entries).len();
+        if n > 0 { 8. + n as f32 * 30. + (n.saturating_sub(1)) as f32 * 2. + 6. } else { 0. }
+    } else {
+        0.
+    };
+    let setup_h = 74. + 66. + suggestions_h + 12.;
+    (setup_h + 38. + model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * scale
+}
+
+fn quick_model_hits(
+    model: &crate::controller::Controller,
+    session: &str,
+    bounds: Rect,
+    model_top: f32,
+    clip: Rect,
+    scale: f32,
+) -> Vec<(ButtonHit<ModelChoice>, String, bool, bool)> {
     let s = scale;
     let ready = model.quick_start(session);
     let columns = if bounds.width / s >= 520. { 2 } else { 1 };
@@ -361,7 +595,12 @@ fn quick_model_hits(model: &crate::controller::Controller, session: &str, bounds
         .map(|m| format!("{}/{}", m.provider, m.model_id));
     let mut items = vec![];
     for (i, selector) in model.model_preferences.slugs.iter().enumerate() {
-        let r = Rect::new(bounds.x + (i % columns) as f32 * (w + 8. * s), bounds.y + (38. + (i / columns) as f32 * 84.) * s, w, 76. * s);
+        let r = Rect::new(
+            bounds.x + (i % columns) as f32 * (w + 8. * s),
+            model_top + (38. + (i / columns) as f32 * 84.) * s,
+            w,
+            76. * s,
+        );
         let valid = selector.parse::<tau_net::SessionModel>().is_ok();
         let selected = current.as_deref() == Some(selector.as_str());
         let enabled = ready && valid;
@@ -383,8 +622,86 @@ impl App {
     pub(super) fn paint_quick_models(&mut self, layer: &mut Layer, bounds: Rect, clip: Rect) {
         let Some(session) = self.controller.account.selected.clone() else { return; };
         let s = self.ui.scale;
-        self.services.renderer.clipped_label(layer, "Choose a model", Rect::new(bounds.x, bounds.y, bounds.width, 28. * s), 20. * s, color(0xe5eaf0), true, clip);
-        let items = quick_model_hits(&self.controller, &session, bounds, clip, s);
+        let title_focused = self.ui.interact.focus == Some(Field::DraftTitle);
+        let cwd_focused = self.ui.interact.focus == Some(Field::DraftCwd);
+        let (setup, suggestions) = draft_setup_layout(&self.composer, cwd_focused, bounds, s);
+
+        self.services.renderer.clipped_label(layer, "Title", setup.title_label, 12. * s, color(0xb7c2ce), true, clip);
+        paint_editor(
+            layer,
+            &mut self.services.renderer,
+            &mut self.composer.draft_title,
+            setup.title_box,
+            clip,
+            15. * s,
+            title_focused,
+            false,
+            "Chat title (auto if blank)",
+            true,
+            self.ui.mobile,
+        );
+
+        self.services.renderer.clipped_label(layer, "Working directory", setup.cwd_label, 12. * s, color(0xb7c2ce), true, clip);
+        if cwd_focused && !suggestions.is_empty() && !self.ui.mobile {
+            let hint = "Tab to complete";
+            let hw = self.services.renderer.label_width(hint, 11. * s, false);
+            self.services.renderer.clipped_label(
+                layer,
+                hint,
+                Rect::new((setup.cwd_label.x + setup.cwd_label.width - hw).max(setup.cwd_label.x), setup.cwd_label.y + s, hw, 16. * s),
+                11. * s,
+                color(0x82909f),
+                false,
+                clip,
+            );
+        }
+        let cwd_placeholder = self.controller.account.default_cwd.as_deref().unwrap_or("/path/to/directory");
+        paint_editor(
+            layer,
+            &mut self.services.renderer,
+            &mut self.composer.draft_cwd,
+            setup.cwd_box,
+            clip,
+            14. * s,
+            cwd_focused,
+            false,
+            cwd_placeholder,
+            true,
+            self.ui.mobile,
+        );
+
+        if let Some(box_rect) = setup.suggestions_box {
+            layer.clipped_rounded_rect(box_rect, 8. * s, color(0x111922), clip);
+            for (i, ((label, completed), rect)) in suggestions.iter().zip(&setup.suggestion_rects).enumerate() {
+                let selected = i == self.composer.cwd_selected;
+                let choice = ModelChoice::CompleteCwd(completed.clone());
+                let key = key_pair(&"qm-cwd", &choice);
+                if selected {
+                    layer.clipped_rounded_rect(*rect, 6. * s, color(0x223042), clip);
+                }
+                self.ui.interact.highlight(layer, key, *rect, [6. * s; 4], clip, true, false);
+                self.services.renderer.clipped_label(
+                    layer,
+                    label,
+                    Rect::new(rect.x + 10. * s, rect.y + 6. * s, (rect.width - 20. * s).max(1.), 18. * s),
+                    13. * s,
+                    color(if selected { 0x67d4ff } else { 0xe5eaf0 }),
+                    false,
+                    intersect(*rect, clip),
+                );
+            }
+        }
+
+        self.services.renderer.clipped_label(
+            layer,
+            "Choose a model",
+            Rect::new(bounds.x, setup.model_top, bounds.width, 28. * s),
+            20. * s,
+            color(0xe5eaf0),
+            true,
+            clip,
+        );
+        let items = quick_model_hits(&self.controller, &session, bounds, setup.model_top, clip, s);
         for (hit, label, valid, selected) in items {
             if matches!(hit.action, ModelChoice::Configure) {
                 layer.clipped_rounded_rect(hit.rect, 16. * s, color(0x18212b), clip);
@@ -425,12 +742,142 @@ impl App {
     }
     pub(super) fn route_quick_models(&mut self, bounds: Rect, clip: Rect, event: &Event<'_>) -> bool {
         let Some(session) = self.controller.account.selected.clone() else { return false; };
-        let hits: Vec<_> = quick_model_hits(&self.controller, &session, bounds, clip, self.ui.scale)
-            .into_iter()
-            .map(|(h, ..)| h)
+        let s = self.ui.scale;
+        let cwd_focused = self.ui.interact.focus == Some(Field::DraftCwd);
+        let (setup, suggestions) = draft_setup_layout(&self.composer, cwd_focused, bounds, s);
+
+        if !self.composing() && let Event::Key { key, ctrl: false, shift } = *event {
+            if self.ui.interact.focus == Some(Field::DraftTitle) {
+                if matches!(key, "Tab" | "Enter") {
+                    self.ui.interact.focus = Some(Field::DraftCwd);
+                    self.request_cwd_completions(&session);
+                    self.ui.dirty = true;
+                    return true;
+                }
+                if key == "Escape" {
+                    self.ui.interact.focus = Some(Field::Composer);
+                    self.ui.dirty = true;
+                    return true;
+                }
+            } else if cwd_focused {
+                match key {
+                    "ArrowDown" if !suggestions.is_empty() => {
+                        self.composer.cwd_selected = (self.composer.cwd_selected + 1) % suggestions.len();
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    "ArrowUp" if !suggestions.is_empty() => {
+                        self.composer.cwd_selected = (self.composer.cwd_selected + suggestions.len() - 1) % suggestions.len();
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    "Tab" if shift => {
+                        self.ui.interact.focus = Some(Field::DraftTitle);
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    "Tab" => {
+                        if suggestions.is_empty() {
+                            self.request_cwd_completions(&session);
+                        } else {
+                            let mut common = suggestions[0].1.as_str();
+                            for (_, next) in &suggestions[1..] {
+                                let shared = common
+                                    .char_indices()
+                                    .zip(next.chars())
+                                    .take_while(|((_, a), b)| a == b)
+                                    .last()
+                                    .map(|((i, a), _)| i + a.len_utf8())
+                                    .unwrap_or(0);
+                                common = &common[..shared];
+                            }
+                            let current = self.composer.draft_cwd.value.trim_start();
+                            let next = if suggestions.len() > 1
+                                && common.len() > current.len()
+                                && common.starts_with(current)
+                            {
+                                common.to_owned()
+                            } else {
+                                suggestions[self.composer.cwd_selected.min(suggestions.len() - 1)].1.clone()
+                            };
+                            self.composer.draft_cwd = Editor::line(next);
+                            self.draft_cwd_edited();
+                        }
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    "Enter" => {
+                        let picked = suggestions.get(self.composer.cwd_selected).map(|(_, p)| p.clone());
+                        let cur = self.composer.draft_cwd.value.trim();
+                        if let Some(path) = picked
+                            && !cur.ends_with('/')
+                            && cur != path.trim_end_matches('/')
+                        {
+                            self.composer.draft_cwd = Editor::line(path);
+                            self.draft_cwd_edited();
+                        } else {
+                            self.ui.interact.focus = Some(Field::Composer);
+                        }
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    "Escape" => {
+                        self.ui.interact.focus = Some(Field::Composer);
+                        self.ui.dirty = true;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let (title_handled, title_edited) = {
+            let Self { controller, ui, services, composer, .. } = self;
+            route_editor(&mut composer.draft_title, Field::DraftTitle, setup.title_box, clip, true, event, controller, ui, services)
+        };
+        if title_edited {
+            self.draft_title_edited();
+        }
+        if title_handled {
+            return true;
+        }
+
+        let was_cwd_focused = self.ui.interact.focus == Some(Field::DraftCwd);
+        let (cwd_handled, cwd_edited) = {
+            let Self { controller, ui, services, composer, .. } = self;
+            route_editor(&mut composer.draft_cwd, Field::DraftCwd, setup.cwd_box, clip, true, event, controller, ui, services)
+        };
+        if cwd_edited {
+            self.draft_cwd_edited();
+        } else if !was_cwd_focused && self.ui.interact.focus == Some(Field::DraftCwd) {
+            self.request_cwd_completions(&session);
+        }
+        if cwd_handled {
+            return true;
+        }
+
+        let mut hits: Vec<_> = suggestions
+            .iter()
+            .zip(&setup.suggestion_rects)
+            .map(|((_, completed), rect)| {
+                let choice = ModelChoice::CompleteCwd(completed.clone());
+                let key = key_pair(&"qm-cwd", &choice);
+                ButtonHit::rounded(choice, key, *rect, clip, 6. * s, true)
+            })
             .collect();
-        let (handled, clicked, _) = route_buttons(&hits, event, self.ui.scale, &mut self.ui.interact);
+        hits.extend(
+            quick_model_hits(&self.controller, &session, bounds, setup.model_top, clip, s)
+                .into_iter()
+                .map(|(h, ..)| h),
+        );
+        let (handled, clicked, _) = route_buttons(&hits, event, s, &mut self.ui.interact);
         match clicked {
+            Some(ModelChoice::CompleteCwd(completed)) => {
+                self.composer.draft_cwd = Editor::line(completed);
+                self.ui.interact.focus = Some(Field::DraftCwd);
+                self.draft_cwd_edited();
+                self.ui.dirty = true;
+            }
             Some(ModelChoice::Select(s, slug)) if Some(&s) == self.controller.account.selected.as_ref() => {
                 let result = self.controller.choose_model(&s, &slug);
                 self.report(result);

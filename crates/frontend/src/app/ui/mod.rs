@@ -114,7 +114,7 @@ impl Ui {
             identity: model.identity.clone(),
             lineage: model.account.source_lineage.clone(),
             session: model.account.selected.clone(),
-            session_bound: matches!(field, Field::Composer | Field::CodeSearch),
+            session_bound: matches!(field, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch),
         });
     }
     pub(in crate::app) fn request_paste(&mut self, model: &Controller, field: Field, platform: &mut Vec<PlatformAction>) {
@@ -126,7 +126,7 @@ impl Ui {
             identity: model.identity.clone(),
             lineage: model.account.source_lineage.clone(),
             session: model.account.selected.clone(),
-            session_bound: matches!(field, Field::Composer | Field::CodeSearch),
+            session_bound: matches!(field, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch),
         });
         platform.push(PlatformAction::Paste { token });
     }
@@ -143,7 +143,7 @@ impl Ui {
         if self.paste.as_ref().is_some_and(|e| e.session_bound) {
             self.paste = None;
         }
-        if self.interact.focus.is_some_and(|f| matches!(f, Field::Composer | Field::CodeSearch)) {
+        if self.interact.focus.is_some_and(|f| matches!(f, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch)) {
             self.interact.focus = None;
         }
     }

@@ -63,6 +63,8 @@ pub struct SavedDownload {
 #[serde(default)]
 pub struct Account {
     #[serde(default)] pub source_lineage:Option<String>,
+    #[serde(default)] pub default_cwd: Option<String>,
+    #[serde(default)] pub last_cwd: Option<String>,
     pub last_model: Option<SessionModel>,
     pub draft_chat: Option<String>,
     pub projects: Vec<Project>,
@@ -81,7 +83,7 @@ pub struct Account {
 }
 impl Default for Account {
     fn default() -> Self {
-        Self { last_model:None,draft_chat:None,missing_chats:BTreeSet::new(),source_lineage:None,projects: vec![Project::general()], selected_project: general_project_id(),
+        Self { default_cwd: None, last_cwd: None, last_model:None,draft_chat:None,missing_chats:BTreeSet::new(),source_lineage:None,projects: vec![Project::general()], selected_project: general_project_id(),
             last_chat_by_project: BTreeMap::new(), sessions: vec![], selected: None, recent_chats: vec![], prefetch_at: BTreeMap::new(), read_at: BTreeMap::new(), pending_controls:BTreeMap::new() }
     }
 }

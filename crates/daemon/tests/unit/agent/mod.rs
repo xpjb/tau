@@ -99,7 +99,7 @@ async fn client_named_create_is_immediate_and_idempotent_after_a_lost_ack() {
     let model = ModelServer::start(vec![]).await;
     let (_root, manager) = manager_fixture(&model, Api::Codex).await;
     let default_model = manager.inner.settings.get().agent.model.clone();
-    let create = |project: &str| tau_net::ChatCreation { project_id: project.into(), model: default_model.clone() };
+    let create = |project: &str| tau_net::ChatCreation { project_id: project.into(), model: default_model.clone(), title: None, cwd: None };
     let first = uuid::Uuid::new_v4().to_string();
     assert_eq!(manager.create_session_operation(&first, &create("general")).await.unwrap(), first);
     let candidate = uuid::Uuid::new_v4().to_string();
