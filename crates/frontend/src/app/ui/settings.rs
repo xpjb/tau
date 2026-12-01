@@ -1,5 +1,5 @@
 //! Unified Settings modal (Connection + Codex Sign-in + Tools, Quick Models, Daemon Settings).
-//! One layout function drives both paint and event routing; no retained widgets.
+//! Geometry and direct painting share one layout walk; no display lists or retained widgets.
 use super::kit::{
     ButtonHit, ButtonStyle, Field, Scroll, UiInteract, key_pair, paint_button, paint_editor,
     route_buttons, route_editor, route_tab, update_editor,
@@ -19,11 +19,7 @@ use std::time::{Duration, Instant};
 use tau_net::{CODEX_LOGIN_URL, ClientCommand, CodexLogin, QueueOperation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SettingsTab {
-    Connection,
-    Models,
-    Daemon,
-}
+pub(crate) enum SettingsTab { Connection, Models, Daemon }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Action {
@@ -33,8 +29,8 @@ enum Action {
     CodexStart,
     CodexOpen,
     CodexCopy,
-    CodexCancel,
     CodexRetry,
+    CodexCancel,
     CodexResume,
     Outbox,
     Diagnostics,
@@ -46,28 +42,21 @@ enum Action {
     DaemonSection(usize),
     DaemonToggle(usize),
     DaemonReset(usize),
-    DaemonSave,
     DaemonReload,
+    DaemonSave,
 }
 
 pub(in crate::app) struct CodexFlow {
     pub active: bool,
-    pub state: Option<CodexLogin>,
+    pub session: Option<String>,
     pub request: Option<(String, Instant)>,
     pub login_id: Option<String>,
+    pub state: Option<CodexLogin>,
     pub next_poll: Instant,
-    pub session: Option<String>,
 }
 impl Default for CodexFlow {
     fn default() -> Self {
-        Self {
-            active: false,
-            state: None,
-            request: None,
-            login_id: None,
-            next_poll: Instant::now(),
-            session: None,
-        }
+        Self { active: false, session: None, request: None, login_id: None, state: None, next_poll: Instant::now() }
     }
 }
 
@@ -87,27 +76,12 @@ pub(in crate::app) struct SettingsModal {
 }
 
 impl SettingsModal {
-    pub fn new(
-        tab: SettingsTab,
-        start_codex: Option<Option<String>>,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-    ) -> Self {
+    pub fn new(tab: SettingsTab, start_codex: Option<Option<String>>, model: &mut Controller, interact: &mut UiInteract) -> Self {
         if model.notice.as_ref().is_none_or(|n| n.download.is_none()) {
             model.notice = None;
         }
-        let provider = model
-            .daemon_settings
-            .as_ref()
-            .map(|s| s.agent.model.provider.clone())
-            .or_else(|| {
-                model
-                    .account
-                    .sessions
-                    .iter()
-                    .find(|s| Some(&s.id) == model.account.selected.as_ref())
-                    .and_then(|s| s.model.as_ref().map(|m| m.provider.clone()))
-            })
+        let provider = model.daemon_settings.as_ref().map(|s| s.agent.model.provider.clone())
+            .or_else(|| model.account.sessions.iter().find(|s| Some(&s.id) == model.account.selected.as_ref()).and_then(|s| s.model.as_ref().map(|m| m.provider.clone())))
             .unwrap_or_else(|| "openai-codex".into());
         let mut modal = Self {
             tab,
@@ -128,10 +102,8 @@ impl SettingsModal {
             interact.focus = Some(Field::SettingsModels);
         } else if tab == SettingsTab::Daemon {
             modal.reload_daemon(model, interact);
-        } else if start_codex.is_none() {
-            interact.focus = Some(Field::SettingsUrl);
         } else {
-            interact.focus = None;
+            interact.focus = start_codex.is_none().then_some(Field::SettingsUrl);
         }
         if let Some(session) = start_codex {
             modal.start_codex_login(session, model, interact);
@@ -139,31 +111,40 @@ impl SettingsModal {
         modal
     }
 
-    pub fn codex_active(&self) -> bool {
-        self.codex.active
+    pub fn codex_active(&self) -> bool { self.codex.active }
+
+    pub fn reset_source(&mut self, model: &Controller, interact: &mut UiInteract) {
+        if self.connect_attempt.as_deref() != Some(model.identity.as_str()) {
+            self.connect_attempt = None;
+        }
+        self.codex = CodexFlow::default();
+        self.daemon_draft = None;
+        self.daemon_editors.clear();
+        self.daemon_waiting = false;
+        self.daemon_saving = None;
+        self.models = Editor::new(model.model_preferences.text());
+        interact.dirty = true;
     }
 
-    pub fn start_codex_login(
-        &mut self,
-        session: Option<String>,
-        model: &mut Controller,
-        interact: &mut UiInteract,
-    ) {
+    pub fn start_codex_login(&mut self, session: Option<String>, model: &mut Controller, interact: &mut UiInteract) {
         self.tab = SettingsTab::Connection;
-        self.codex.active = true;
-        self.codex.session = session;
-        self.codex.state = None;
-        self.codex.login_id = None;
-        model.codex_login_required = None;
-        self.send_codex(ClientCommand::StartCodexLogin, model, interact);
+        self.codex = CodexFlow { active: true, session, ..Default::default() };
+        if model.epoch.is_some() {
+            self.send_codex(ClientCommand::StartCodexLogin, model, interact);
+        } else {
+            self.codex.state = Some(CodexLogin::Failed { message: "Connect to Tau, then try again.".into() });
+        }
+        interact.focus = None;
+        interact.dirty = true;
     }
 
     fn send_codex(&mut self, command: ClientCommand, model: &mut Controller, interact: &mut UiInteract) {
+        model.codex_login_result = None;
         match model.request(command) {
             Ok(id) => self.codex.request = Some((id, Instant::now())),
             Err(error) => {
-                self.codex.state = Some(CodexLogin::Failed { message: error.to_string() });
                 self.codex.request = None;
+                self.codex.state = Some(CodexLogin::Failed { message: error.to_string() });
             }
         }
         interact.dirty = true;
@@ -174,19 +155,11 @@ impl SettingsModal {
             None => "Getting your Codex sign-in link…".into(),
             Some(CodexLogin::Pending { user_code, .. }) => format!(
                 "1. Open the sign-in page:\n{CODEX_LOGIN_URL}\n\n2. Enter this code:\n{user_code}\n\n{}\n\nThis signs this beta into your Codex account separately. Stable's login is not changed.",
-                if connected {
-                    "Waiting for browser approval. The code expires within 15 minutes."
-                } else {
-                    "Disconnected. Approval can finish in your browser; Tau will check when it reconnects."
-                }
+                if connected { "Waiting for browser approval. The code expires within 15 minutes." }
+                else { "Disconnected. Approval can finish in your browser; Tau will check when it reconnects." }
             ),
-            Some(CodexLogin::Complete) => {
-                "Signed in to Codex.\n\nStable's login is unchanged. No message or tool operation has been replayed."
-                    .into()
-            }
-            Some(CodexLogin::Failed { message }) => {
-                format!("{message}\n\nTry again to get a sign-in code. No terminal command is needed.")
-            }
+            Some(CodexLogin::Complete) => "Signed in to Codex.\n\nStable's login is unchanged. No message or tool operation has been replayed.".into(),
+            Some(CodexLogin::Failed { message }) => format!("{message}\n\nTry again to get a sign-in code. No terminal command is needed."),
             Some(CodexLogin::Cancelled) => "Sign-in cancelled. Your existing credentials were not replaced.".into(),
         }
     }
@@ -202,56 +175,43 @@ impl SettingsModal {
         } else {
             self.daemon_waiting = true;
         }
-        if matches!(interact.focus, Some(Field::SettingsDaemon(_))) {
-            interact.focus = None;
-        }
+        if matches!(interact.focus, Some(Field::SettingsDaemon(_))) { interact.focus = None; }
         interact.dirty = true;
+    }
+
+    fn editor_for_kind(kind: Kind, text: String) -> Editor {
+        if matches!(kind, Kind::Line | Kind::Number | Kind::Bool | Kind::Model | Kind::OptionalModel | Kind::PromptModel) {
+            Editor::line(text)
+        } else {
+            Editor::new(text).at_top()
+        }
     }
 
     fn load_daemon_section(&mut self) -> Result<()> {
         self.daemon_editors.clear();
-        let Some(draft) = &mut self.daemon_draft else {
-            return Ok(());
-        };
-        let defs = fields(draft.section);
-        for (i, def) in defs.iter().enumerate() {
+        let Some(draft) = &mut self.daemon_draft else { return Ok(()); };
+        for (i, def) in fields(draft.section).iter().enumerate() {
             draft.field = i;
-            let text = draft.text()?;
-            let editor = if matches!(
-                def.kind,
-                Kind::Line | Kind::Number | Kind::Bool | Kind::Model | Kind::OptionalModel | Kind::PromptModel
-            ) {
-                Editor::line(text)
-            } else {
-                Editor::new(text).at_top()
-            };
-            self.daemon_editors.push(editor);
+            self.daemon_editors.push(Self::editor_for_kind(def.kind, draft.text()?));
         }
-        draft.field = 0;
         Ok(())
     }
 
     fn apply_daemon_section(&mut self) -> Result<()> {
-        let Some(draft) = &mut self.daemon_draft else {
-            return Ok(());
-        };
+        let Some(draft) = &mut self.daemon_draft else { return Ok(()); };
         let defs = fields(draft.section);
-        // Apply PromptModel before PromptOverride if both exist in this section.
+        // Apply PromptModel before PromptOverride so overrides land on the active model.
         for (i, def) in defs.iter().enumerate() {
-            if def.kind == Kind::PromptModel
-                && let Some(editor) = self.daemon_editors.get(i)
-            {
+            if def.kind == Kind::PromptModel && let Some(ed) = self.daemon_editors.get(i) {
                 draft.field = i;
-                draft.apply(&editor.value)?;
+                draft.apply(&ed.value)?;
             }
         }
         for (i, def) in defs.iter().enumerate() {
-            if def.kind == Kind::PromptModel {
-                continue;
-            }
-            if let Some(editor) = self.daemon_editors.get(i) {
+            if def.kind == Kind::PromptModel || (def.kind == Kind::PromptOverride && draft.inherit) { continue; }
+            if let Some(ed) = self.daemon_editors.get(i) {
                 draft.field = i;
-                draft.apply(&editor.value)?;
+                draft.apply(&ed.value)?;
             }
         }
         Ok(())
@@ -284,61 +244,32 @@ impl SettingsModal {
         f(&mut self.models);
         f(&mut self.model_search);
         f(&mut self.catalog_provider);
-        for ed in &mut self.daemon_editors {
-            f(ed);
-        }
+        for ed in &mut self.daemon_editors { f(ed); }
     }
 
     pub fn composing(&self) -> bool {
-        self.url.composing()
-            || self.models.composing()
-            || self.model_search.composing()
-            || self.catalog_provider.composing()
-            || self.daemon_editors.iter().any(Editor::composing)
-    }
-
-    pub fn reset_source(&mut self, model: &Controller, interact: &mut UiInteract) {
-        if self.connect_attempt.as_deref() != Some(model.identity.as_str()) {
-            self.connect_attempt = None;
-        }
-        self.codex = CodexFlow::default();
-        self.daemon_draft = None;
-        self.daemon_editors.clear();
-        self.daemon_waiting = false;
-        self.daemon_saving = None;
-        self.models = Editor::new(model.model_preferences.text());
-        interact.dirty = true;
+        self.url.composing() || self.models.composing() || self.model_search.composing()
+            || self.catalog_provider.composing() || self.daemon_editors.iter().any(Editor::composing)
     }
 
     pub fn update(&mut self, dt: f32, model: &mut Controller, ui: &mut Ui, services: &mut Services) -> ModalAction {
         ui.interact.dirty |= self.scroll.update(dt, ui.scale);
-        // Track connection attempt completion.
         if let Some(identity) = &self.connect_attempt {
             if identity != &model.identity {
                 self.connect_attempt = None;
             } else if model.epoch.is_some() {
                 self.connect_attempt = None;
-                if self.tab == SettingsTab::Connection && !self.codex.active {
-                    return ModalAction::Close;
-                }
+                if self.tab == SettingsTab::Connection && !self.codex.active { return ModalAction::Close; }
             } else if model.connection != "Connecting…" {
                 self.connect_attempt = None;
             }
-            if self.connect_attempt.is_none() {
-                ui.interact.dirty = true;
-            }
+            if self.connect_attempt.is_none() { ui.interact.dirty = true; }
         }
-        // Poll Codex login state.
         if self.codex.active {
-            if let Some((id, _)) = &self.codex.request
-                && model.codex_login_result.as_ref().is_some_and(|(got, _)| got == id)
-            {
+            if let Some((id, _)) = &self.codex.request && model.codex_login_result.as_ref().is_some_and(|(got, _)| got == id) {
                 let (_, result) = model.codex_login_result.take().unwrap();
                 self.codex.request = None;
-                self.codex.state = Some(match result {
-                    Ok(state) => state,
-                    Err(message) => CodexLogin::Failed { message },
-                });
+                self.codex.state = Some(result.unwrap_or_else(|message| CodexLogin::Failed { message }));
                 if let Some(CodexLogin::Pending { login_id, .. }) = &self.codex.state {
                     self.codex.login_id = Some(login_id.clone());
                 }
@@ -347,36 +278,22 @@ impl SettingsModal {
             }
             if self.codex.request.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(35)) {
                 self.codex.request = None;
-                self.codex.state = Some(CodexLogin::Failed {
-                    message: "The sign-in request timed out. Check your connection and try again.".into(),
-                });
+                self.codex.state = Some(CodexLogin::Failed { message: "The sign-in request timed out. Check your connection and try again.".into() });
                 ui.interact.dirty = true;
             }
             if model.epoch.is_none() {
                 if self.codex.request.take().is_some() && self.codex.state.is_none() {
-                    self.codex.state = Some(CodexLogin::Failed {
-                        message: "Connect to Tau, then try again.".into(),
-                    });
+                    self.codex.state = Some(CodexLogin::Failed { message: "Connect to Tau, then try again.".into() });
                     ui.interact.dirty = true;
                 }
-            } else if self.codex.request.is_none()
-                && matches!(self.codex.state, Some(CodexLogin::Pending { .. }))
-                && Instant::now() >= self.codex.next_poll
-            {
+            } else if self.codex.request.is_none() && matches!(self.codex.state, Some(CodexLogin::Pending { .. })) && Instant::now() >= self.codex.next_poll {
                 let login_id = self.codex.login_id.clone().unwrap();
                 self.send_codex(ClientCommand::GetCodexLogin { login_id }, model, &mut ui.interact);
             }
         }
-        // Poll Daemon settings load & save results.
-        if self.daemon_waiting
-            && let Some(doc) = model.daemon_settings.clone()
-        {
+        if self.daemon_waiting && let Some(doc) = model.daemon_settings.clone() {
             self.daemon_waiting = false;
-            let result = Draft::new(&doc).and_then(|draft| {
-                self.daemon_draft = Some(draft);
-                self.load_daemon_section()
-            });
-            if let Err(error) = result {
+            if let Err(error) = Draft::new(&doc).and_then(|d| { self.daemon_draft = Some(d); self.load_daemon_section() }) {
                 model.notice = Some(error.to_string().into());
             }
             ui.interact.dirty = true;
@@ -396,29 +313,19 @@ impl SettingsModal {
                 ui.interact.dirty = true;
             }
         }
-        // Update active tab's editors (scroll inertia & mobile long-press).
         let busy_connect = self.connect_attempt.is_some();
         let busy_daemon = self.daemon_saving.is_some();
         match self.tab {
-            SettingsTab::Connection => {
-                update_editor(&mut self.url, Field::SettingsUrl, !busy_connect, dt, model, ui, services);
-            }
+            SettingsTab::Connection => update_editor(&mut self.url, Field::SettingsUrl, !busy_connect, dt, model, ui, services),
             SettingsTab::Models => {
-                for (field, ed) in [
-                    (Field::SettingsModels, &mut self.models),
-                    (Field::SettingsModelSearch, &mut self.model_search),
-                    (Field::SettingsCatalogProvider, &mut self.catalog_provider),
-                ] {
+                for (field, ed) in [(Field::SettingsModels, &mut self.models), (Field::SettingsModelSearch, &mut self.model_search), (Field::SettingsCatalogProvider, &mut self.catalog_provider)] {
                     update_editor(ed, field, true, dt, model, ui, services);
                 }
             }
             SettingsTab::Daemon => {
                 if let Some(draft) = &self.daemon_draft {
-                    let defs = fields(draft.section);
-                    for (i, (def, ed)) in defs.iter().zip(&mut self.daemon_editors).enumerate() {
-                        let enabled = !busy_daemon
-                            && def.kind != Kind::Bool
-                            && !(def.kind == Kind::PromptOverride && draft.inherit);
+                    for (i, (def, ed)) in fields(draft.section).iter().zip(&mut self.daemon_editors).enumerate() {
+                        let enabled = !busy_daemon && def.kind != Kind::Bool && !(def.kind == Kind::PromptOverride && draft.inherit);
                         update_editor(ed, Field::SettingsDaemon(i), enabled, dt, model, ui, services);
                     }
                 }
@@ -437,259 +344,120 @@ struct EditorSlot {
     placeholder: &'static str,
 }
 
-struct LabelDraw {
-    text: String,
-    rect: Rect,
-    clip: Rect,
-    size: f32,
-    color: u32,
-    bold: bool,
-}
-
-struct CardDraw {
-    rect: Rect,
-    clip: Rect,
-    radius: f32,
-    color: u32,
-}
-
-struct SettingsLayout {
-    x: f32,
-    w: f32,
+struct SettingsHits {
     body: Rect,
-    footer_y: f32,
-    show_footer_divider: bool,
     content_height: f32,
-    cards: Vec<CardDraw>,
-    labels: Vec<LabelDraw>,
     buttons: Vec<(ButtonHit<Action>, String, ButtonStyle)>,
     editors: Vec<EditorSlot>,
 }
 
-fn layout_settings(
+/// Computes interactive geometry and, when `layer` is `Some`, paints chrome/cards/labels directly.
+fn walk_settings(
     modal: &SettingsModal,
     model: &Controller,
     renderer: &mut Renderer,
     bounds: Rect,
-    scale: f32,
-) -> SettingsLayout {
-    let s = scale;
+    s: f32,
+    mut layer: Option<&mut Layer>,
+) -> SettingsHits {
     let w = (bounds.width - 32. * s).min(820. * s).max(200. * s);
     let x = bounds.x + (bounds.width - w) / 2.;
-    let mut cards = vec![];
-    let mut labels = vec![];
+    let gap = 8. * s;
     let mut buttons = vec![];
     let mut editors = vec![];
 
     let mut push_btn = |action: Action, label: String, rect: Rect, clip: Rect, style: ButtonStyle, enabled: bool| {
-        let key = key_pair(&"settings-btn", &action);
-        buttons.push((ButtonHit::pill(action, key, rect, clip, enabled), label, style));
+        buttons.push((ButtonHit::pill(action.clone(), key_pair(&"settings-btn", &action), rect, clip, enabled), label, style));
+    };
+    let card = |layer: &mut Option<&mut Layer>, rect: Rect, clip: Rect, radius: f32| {
+        if let Some(l) = layer.as_deref_mut() && intersect(rect, clip).height > 0. {
+            l.clipped_rounded_rect(rect, radius, color(0x141d26), clip);
+        }
+    };
+    let label = |layer: &mut Option<&mut Layer>, renderer: &mut Renderer, text: &str, rect: Rect, clip: Rect, size: f32, ink: u32, bold: bool| {
+        if let Some(l) = layer.as_deref_mut() && intersect(rect, clip).height > 0. {
+            renderer.clipped_label(l, text, rect, size, color(ink), bold, clip);
+        }
     };
 
-    // Header
+    // Header + tabs
     let header_y = bounds.y + 10. * s;
-    labels.push(LabelDraw {
-        text: "Settings".into(),
-        rect: Rect::new(x, header_y + 2. * s, w - 180. * s, 28. * s),
-        clip: bounds,
-        size: 20. * s,
-        color: 0xe5eaf0,
-        bold: true,
-    });
-    labels.push(LabelDraw {
-        text: concat!("v", env!("CARGO_PKG_VERSION"), " · Beta").into(),
-        rect: Rect::new(x + 92. * s, header_y + 9. * s, 140. * s, 18. * s),
-        clip: bounds,
-        size: 12. * s,
-        color: 0x82909f,
-        bold: false,
-    });
-    push_btn(
-        Action::Close,
-        "Close".into(),
-        Rect::new(x + w - 76. * s, header_y, 76. * s, 32. * s),
-        bounds,
-        ButtonStyle::Tonal,
-        true,
-    );
+    label(&mut layer, renderer, "Settings", Rect::new(x, header_y + 2. * s, w - 180. * s, 28. * s), bounds, 20. * s, 0xe5eaf0, true);
+    label(&mut layer, renderer, concat!("v", env!("CARGO_PKG_VERSION"), " · Beta"), Rect::new(x + 92. * s, header_y + 9. * s, 140. * s, 18. * s), bounds, 12. * s, 0x82909f, false);
+    push_btn(Action::Close, "Close".into(), Rect::new(x + w - 76. * s, header_y, 76. * s, 32. * s), bounds, ButtonStyle::Tonal, true);
 
-    // Top-level tabs
     let tab_y = bounds.y + 52. * s;
-    let gap = 8. * s;
     let tab_w = (w - 2. * gap) / 3.;
-    for (i, (tab, title)) in [
-        (SettingsTab::Connection, "Connection"),
-        (SettingsTab::Models, "Quick models"),
-        (SettingsTab::Daemon, "Daemon"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        push_btn(
-            Action::Tab(tab),
-            title.into(),
-            Rect::new(x + i as f32 * (tab_w + gap), tab_y, tab_w, 34. * s),
-            bounds,
-            if modal.tab == tab { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-            true,
-        );
+    for (i, (tab, title)) in [(SettingsTab::Connection, "Connection"), (SettingsTab::Models, "Quick models"), (SettingsTab::Daemon, "Daemon")].into_iter().enumerate() {
+        push_btn(Action::Tab(tab), title.into(), Rect::new(x + i as f32 * (tab_w + gap), tab_y, tab_w, 34. * s), bounds, if modal.tab == tab { ButtonStyle::Primary } else { ButtonStyle::Tonal }, true);
     }
 
-    // Footer feedback + action row
-    let connection_error = (!matches!(model.connection.as_str(), "Connected" | "Connecting…" | "Not connected"))
-        .then_some(model.connection.as_str());
+    // Footer feedback + Daemon actions
+    let conn_err = (!matches!(model.connection.as_str(), "Connected" | "Connecting…" | "Not connected")).then_some(model.connection.as_str());
     let notice: Option<&str> = model.notice.as_ref().filter(|n| n.download.is_none()).map(|n| &**n);
-    let feedback_text: Option<(String, bool)> = if let Some(text) = notice {
-        Some((text.into(), true))
-    } else if modal.tab == SettingsTab::Connection
-        && let Some(err) = model.sync_error.as_deref().or(connection_error)
-    {
-        Some((err.into(), true))
-    } else if modal.tab == SettingsTab::Connection && modal.connect_attempt.is_some() {
-        Some(("Connecting…".into(), false))
-    } else if modal.tab == SettingsTab::Daemon && modal.daemon_saving.is_some() {
-        Some(("Saving daemon settings…".into(), false))
-    } else {
-        None
-    };
-    let feedback_h = feedback_text.as_ref().map_or(0., |(text, _)| {
-        (renderer.label_height(text, w, 12. * s, false) + 10. * s).min(72. * s)
-    });
+    let feedback: Option<(&str, bool)> = if let Some(t) = notice { Some((t, true)) }
+        else if modal.tab == SettingsTab::Connection && let Some(e) = model.sync_error.as_deref().or(conn_err) { Some((e, true)) }
+        else if modal.tab == SettingsTab::Connection && modal.connect_attempt.is_some() { Some(("Connecting…", false)) }
+        else if modal.tab == SettingsTab::Daemon && modal.daemon_saving.is_some() { Some(("Saving daemon settings…", false)) }
+        else { None };
+    let feedback_h = feedback.map_or(0., |(t, _)| (renderer.label_height(t, w, 12. * s, false) + 10. * s).min(72. * s));
     let has_footer_buttons = modal.tab == SettingsTab::Daemon;
-    let show_footer_divider = has_footer_buttons || feedback_text.is_some();
-    let footer_btn_h = if has_footer_buttons { 48. * s } else { 8. * s };
-    let footer_h = feedback_h + footer_btn_h + 8. * s;
+    let footer_h = feedback_h + if has_footer_buttons { 48. * s } else { 8. * s } + 8. * s;
     let footer_y = (bounds.y + bounds.height - footer_h).max(tab_y + 64. * s);
-    if let Some((text, is_error)) = feedback_text {
-        labels.push(LabelDraw {
-            text,
-            rect: Rect::new(x, footer_y + 6. * s, w, (feedback_h - 6. * s).max(1.)),
-            clip: bounds,
-            size: 12. * s,
-            color: if is_error { 0xffb4ab } else { 0xb7c2ce },
-            bold: false,
-        });
+    let body_top = tab_y + 44. * s;
+    let body = Rect::new(x, body_top, w, (footer_y - body_top - 4. * s).max(1.));
+
+    if let Some(l) = layer.as_deref_mut() {
+        l.rect(Rect::new(x, body.y - 2. * s, w, s), color(0x2a3541));
+        if has_footer_buttons || feedback.is_some() {
+            l.rect(Rect::new(x, footer_y, w, s), color(0x2a3541));
+        }
+    }
+    if let Some((text, err)) = feedback {
+        label(&mut layer, renderer, text, Rect::new(x, footer_y + 6. * s, w, (feedback_h - 6. * s).max(1.)), bounds, 12. * s, if err { 0xffb4ab } else { 0xb7c2ce }, false);
     }
     if has_footer_buttons {
         let by = footer_y + feedback_h + 6. * s;
         let busy = modal.daemon_saving.is_some();
         let bw = (w - 2. * gap) / 3.;
-        push_btn(
-            Action::DaemonSave,
-            "Save".into(),
-            Rect::new(x, by, bw, 38. * s),
-            bounds,
-            ButtonStyle::Primary,
-            !busy && modal.daemon_draft.is_some(),
-        );
-        push_btn(
-            Action::DaemonReload,
-            "Reload".into(),
-            Rect::new(x + bw + gap, by, bw, 38. * s),
-            bounds,
-            ButtonStyle::Tonal,
-            !busy,
-        );
-        push_btn(
-            Action::Close,
-            "Close".into(),
-            Rect::new(x + 2. * (bw + gap), by, bw, 38. * s),
-            bounds,
-            ButtonStyle::Tonal,
-            true,
-        );
+        push_btn(Action::DaemonSave, "Save".into(), Rect::new(x, by, bw, 38. * s), bounds, ButtonStyle::Primary, !busy && modal.daemon_draft.is_some());
+        push_btn(Action::DaemonReload, "Reload".into(), Rect::new(x + bw + gap, by, bw, 38. * s), bounds, ButtonStyle::Tonal, !busy);
+        push_btn(Action::Close, "Close".into(), Rect::new(x + 2. * (bw + gap), by, bw, 38. * s), bounds, ButtonStyle::Tonal, true);
     }
 
     // Scrollable body
-    let body_top = tab_y + 44. * s;
-    let body = Rect::new(x, body_top, w, (footer_y - body_top - 4. * s).max(1.));
-    let inner_w = (w - 16. * s).max(1.); // room for scrollbar on right
+    let inner_w = (w - 16. * s).max(1.);
     let pad = 16. * s;
+    let cx = x + pad;
+    let cw = (inner_w - 2. * pad).max(1.);
     let mut y = body.y + 8. * s - modal.scroll.value;
     let content_start = y;
 
     match modal.tab {
         SettingsTab::Connection => {
             let connected = model.epoch.is_some();
-            // Card 1: Server connection
-            let card_y = y;
-            let cx = x + pad;
-            let cw = (inner_w - 2. * pad).max(1.);
+            // Card 1: Server
             let intro = "Connect directly to the Tau daemon over your Tailnet.";
             let intro_h = renderer.label_height(intro, cw, 13. * s, false).max(20. * s);
-            let card_h = pad + 26. * s + intro_h + 12. * s + 18. * s + 44. * s + 14. * s + 38. * s + pad;
-            cards.push(CardDraw { rect: Rect::new(x, card_y, inner_w, card_h), clip: body, radius: 12. * s, color: 0x141d26 });
-            let mut cy = card_y + pad;
-            labels.push(LabelDraw {
-                text: "Server".into(),
-                rect: Rect::new(cx, cy, cw - 130. * s, 22. * s),
-                clip: body,
-                size: 16. * s,
-                color: 0xe5eaf0,
-                bold: true,
-            });
-            let (status_label, status_color) = if connected {
-                ("Connected", 0x93cbb4)
-            } else if modal.connect_attempt.is_some() {
-                ("Connecting…", 0x67d4ff)
-            } else {
-                ("Not connected", 0x82909f)
-            };
-            labels.push(LabelDraw {
-                text: status_label.into(),
-                rect: Rect::new(cx + cw - 124. * s, cy + 2. * s, 124. * s, 18. * s),
-                clip: body,
-                size: 12. * s,
-                color: status_color,
-                bold: true,
-            });
+            let card_h = pad * 2. + 152. * s + intro_h;
+            card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
+            let mut cy = y + pad;
+            label(&mut layer, renderer, "Server", Rect::new(cx, cy, cw - 130. * s, 22. * s), body, 16. * s, 0xe5eaf0, true);
+            let (st_label, st_col) = if connected { ("Connected", 0x93cbb4) } else if modal.connect_attempt.is_some() { ("Connecting…", 0x67d4ff) } else { ("Not connected", 0x82909f) };
+            label(&mut layer, renderer, st_label, Rect::new(cx + cw - 124. * s, cy + 2. * s, 124. * s, 18. * s), body, 12. * s, st_col, true);
             cy += 26. * s;
-            labels.push(LabelDraw {
-                text: intro.into(),
-                rect: Rect::new(cx, cy, cw, intro_h),
-                clip: body,
-                size: 13. * s,
-                color: 0xb7c2ce,
-                bold: false,
-            });
+            label(&mut layer, renderer, intro, Rect::new(cx, cy, cw, intro_h), body, 13. * s, 0xb7c2ce, false);
             cy += intro_h + 12. * s;
-            labels.push(LabelDraw {
-                text: "Server URL".into(),
-                rect: Rect::new(cx, cy, cw, 16. * s),
-                clip: body,
-                size: 11. * s,
-                color: 0xb7c2ce,
-                bold: false,
-            });
+            label(&mut layer, renderer, "Server URL", Rect::new(cx, cy, cw, 16. * s), body, 11. * s, 0xb7c2ce, false);
             cy += 18. * s;
-            editors.push(EditorSlot {
-                field: Field::SettingsUrl,
-                rect: Rect::new(cx, cy, cw, 44. * s),
-                clip: body,
-                enabled: modal.connect_attempt.is_none(),
-                size: 15. * s,
-                placeholder: "http://vibe:8789",
-            });
-            cy += 44. * s + 14. * s;
-            push_btn(
-                Action::Connect,
-                if modal.connect_attempt.is_some() { "Connecting…".into() } else { "Connect".into() },
-                Rect::new(cx, cy, 132. * s, 38. * s),
-                body,
-                ButtonStyle::Primary,
-                modal.connect_attempt.is_none(),
-            );
-            y = card_y + card_h + 14. * s;
+            editors.push(EditorSlot { field: Field::SettingsUrl, rect: Rect::new(cx, cy, cw, 44. * s), clip: body, enabled: modal.connect_attempt.is_none(), size: 15. * s, placeholder: "http://vibe:8789" });
+            cy += 58. * s;
+            push_btn(Action::Connect, if modal.connect_attempt.is_some() { "Connecting…" } else { "Connect" }.into(), Rect::new(cx, cy, 132. * s, 38. * s), body, ButtonStyle::Primary, modal.connect_attempt.is_none());
+            y += card_h + 14. * s;
 
-            // Card 2: Codex Sign-in
-            let card_y = y;
-            let mut cy = card_y + pad;
-            let codex_body_text = if modal.codex.active {
-                modal.codex_text(connected)
-            } else {
-                "Sign this Tau client into Codex on the connected daemon. Tokens remain on the daemon.".into()
-            };
-            let codex_text_h = renderer.label_height(&codex_body_text, cw, 13. * s, false).max(20. * s);
+            // Card 2: Codex sign-in
+            let codex_text = if modal.codex.active { modal.codex_text(connected) } else { "Sign this Tau client into Codex on the connected daemon. Tokens remain on the daemon.".into() };
+            let codex_h = renderer.label_height(&codex_text, cw, 13. * s, false).max(20. * s);
             let codex_btns: Vec<(Action, &str, ButtonStyle, bool)> = if !modal.codex.active {
                 vec![(Action::CodexStart, "Sign in to Codex", ButtonStyle::Primary, connected)]
             } else if matches!(modal.codex.state, Some(CodexLogin::Pending { .. })) {
@@ -705,398 +473,165 @@ fn layout_settings(
             } else {
                 vec![]
             };
-            let btns_h = if codex_btns.is_empty() { 0. } else { 12. * s + codex_btns.len() as f32 * 42. * s - 6. * s };
-            let card_h = pad + 26. * s + codex_text_h + btns_h + pad;
-            cards.push(CardDraw { rect: Rect::new(x, card_y, inner_w, card_h), clip: body, radius: 12. * s, color: 0x141d26 });
-            labels.push(LabelDraw {
-                text: "Codex sign-in".into(),
-                rect: Rect::new(cx, cy, cw, 22. * s),
-                clip: body,
-                size: 16. * s,
-                color: 0xe5eaf0,
-                bold: true,
-            });
+            let btns_h = if codex_btns.is_empty() { 0. } else { 6. * s + codex_btns.len() as f32 * 42. * s };
+            let card_h = pad * 2. + 26. * s + codex_h + btns_h;
+            card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
+            let mut cy = y + pad;
+            label(&mut layer, renderer, "Codex sign-in", Rect::new(cx, cy, cw, 22. * s), body, 16. * s, 0xe5eaf0, true);
             cy += 26. * s;
-            labels.push(LabelDraw {
-                text: codex_body_text,
-                rect: Rect::new(cx, cy, cw, codex_text_h),
-                clip: body,
-                size: 13. * s,
-                color: 0xb7c2ce,
-                bold: false,
-            });
-            cy += codex_text_h + 12. * s;
-            for (action, label, style, enabled) in codex_btns {
-                push_btn(action, label.into(), Rect::new(cx, cy, cw, 36. * s), body, style, enabled);
+            label(&mut layer, renderer, &codex_text, Rect::new(cx, cy, cw, codex_h), body, 13. * s, 0xb7c2ce, false);
+            cy += codex_h + 12. * s;
+            for (action, text, style, enabled) in codex_btns {
+                push_btn(action, text.into(), Rect::new(cx, cy, cw, 36. * s), body, style, enabled);
                 cy += 42. * s;
             }
-            y = card_y + card_h + 14. * s;
+            y += card_h + 14. * s;
 
-            // Card 3: Maintenance & tools
-            let card_y = y;
-            let pending_n = model.account.pending_controls.len();
-            let outbox_label = if pending_n > 0 {
-                format!("Saved actions ({pending_n})")
-            } else {
-                "Saved actions".into()
-            };
-            let card_h = pad + 28. * s + 3. * 42. * s - 6. * s + pad;
-            cards.push(CardDraw { rect: Rect::new(x, card_y, inner_w, card_h), clip: body, radius: 12. * s, color: 0x141d26 });
-            let mut cy = card_y + pad;
-            labels.push(LabelDraw {
-                text: "Tools & diagnostics".into(),
-                rect: Rect::new(cx, cy, cw, 22. * s),
-                clip: body,
-                size: 16. * s,
-                color: 0xe5eaf0,
-                bold: true,
-            });
+            // Card 3: Tools & diagnostics
+            let pending = model.account.pending_controls.len();
+            let outbox = if pending > 0 { format!("Saved actions ({pending})") } else { "Saved actions".into() };
+            let card_h = pad * 2. + 148. * s;
+            card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
+            let mut cy = y + pad;
+            label(&mut layer, renderer, "Tools & diagnostics", Rect::new(cx, cy, cw, 22. * s), body, 16. * s, 0xe5eaf0, true);
             cy += 28. * s;
-            for (action, label) in [
-                (Action::Outbox, outbox_label),
-                (Action::Diagnostics, "Copy connection diagnostics".into()),
-                (Action::ClearCache, "Clear replica cache (keep local work)".into()),
-            ] {
-                push_btn(action, label, Rect::new(cx, cy, cw, 36. * s), body, ButtonStyle::Tonal, true);
+            for (action, text) in [(Action::Outbox, outbox), (Action::Diagnostics, "Copy connection diagnostics".into()), (Action::ClearCache, "Clear replica cache (keep local work)".into())] {
+                push_btn(action, text, Rect::new(cx, cy, cw, 36. * s), body, ButtonStyle::Tonal, true);
                 cy += 42. * s;
             }
-            y = card_y + card_h + 12. * s;
+            y += card_h + 12. * s;
         }
         SettingsTab::Models => {
-            let cx = x + pad;
-            let cw = (inner_w - 2. * pad).max(1.);
-            // Card 1: Quick model list
-            let card_y = y;
-            let card_h = pad + 24. * s + 22. * s + 150. * s + 12. * s + 38. * s + pad;
-            cards.push(CardDraw { rect: Rect::new(x, card_y, inner_w, card_h), clip: body, radius: 12. * s, color: 0x141d26 });
-            let mut cy = card_y + pad;
-            labels.push(LabelDraw {
-                text: "Quick models".into(),
-                rect: Rect::new(cx, cy, cw, 22. * s),
-                clip: body,
-                size: 16. * s,
-                color: 0xe5eaf0,
-                bold: true,
-            });
+            // Card 1: Quick models
+            let card_h = pad * 2. + 246. * s;
+            card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
+            let mut cy = y + pad;
+            label(&mut layer, renderer, "Quick models", Rect::new(cx, cy, cw, 22. * s), body, 16. * s, 0xe5eaf0, true);
             cy += 24. * s;
-            labels.push(LabelDraw {
-                text: "One provider/model per line (max 12).".into(),
-                rect: Rect::new(cx, cy, cw, 18. * s),
-                clip: body,
-                size: 12. * s,
-                color: 0xb7c2ce,
-                bold: false,
-            });
+            label(&mut layer, renderer, "One provider/model per line (max 12).", Rect::new(cx, cy, cw, 18. * s), body, 12. * s, 0xb7c2ce, false);
             cy += 22. * s;
-            editors.push(EditorSlot {
-                field: Field::SettingsModels,
-                rect: Rect::new(cx, cy, cw, 150. * s),
-                clip: body,
-                enabled: true,
-                size: 15. * s,
-                placeholder: "provider/model",
-            });
-            cy += 150. * s + 12. * s;
+            editors.push(EditorSlot { field: Field::SettingsModels, rect: Rect::new(cx, cy, cw, 150. * s), clip: body, enabled: true, size: 15. * s, placeholder: "provider/model" });
+            cy += 162. * s;
             let bw = (cw - gap) / 2.;
             push_btn(Action::ModelsSave, "Save quick models".into(), Rect::new(cx, cy, bw, 38. * s), body, ButtonStyle::Primary, true);
             push_btn(Action::ModelsPresets, "Reset presets".into(), Rect::new(cx + bw + gap, cy, bw, 38. * s), body, ButtonStyle::Tonal, true);
-            y = card_y + card_h + 14. * s;
+            y += card_h + 14. * s;
 
-            // Card 2: Refresh & browse model catalog
+            // Card 2: Model catalog
             let query = modal.model_search.value.to_lowercase();
-            let slugs: Vec<String> = model
-                .model_catalog
-                .models
-                .iter()
-                .filter(|m| m.value.to_lowercase().contains(&query))
-                .map(|m| m.value.clone())
-                .collect();
-            let preferences = crate::models::Preferences::parse(&modal.models.value).ok();
-            let card_y = y;
+            let slugs: Vec<String> = model.model_catalog.models.iter().filter(|m| m.value.to_lowercase().contains(&query)).map(|m| m.value.clone()).collect();
+            let prefs = crate::models::Preferences::parse(&modal.models.value).ok();
             let list_h = if slugs.is_empty() { 28. * s } else { slugs.len() as f32 * 36. * s };
-            let card_h = pad + 26. * s + 40. * s + 12. * s + 38. * s + 12. * s + list_h + pad;
-            cards.push(CardDraw { rect: Rect::new(x, card_y, inner_w, card_h), clip: body, radius: 12. * s, color: 0x141d26 });
-            let mut cy = card_y + pad;
-            labels.push(LabelDraw {
-                text: "Model catalog suggestions".into(),
-                rect: Rect::new(cx, cy, cw, 22. * s),
-                clip: body,
-                size: 16. * s,
-                color: 0xe5eaf0,
-                bold: true,
-            });
+            let card_h = pad * 2. + 128. * s + list_h;
+            card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
+            let mut cy = y + pad;
+            label(&mut layer, renderer, "Model catalog suggestions", Rect::new(cx, cy, cw, 22. * s), body, 16. * s, 0xe5eaf0, true);
             cy += 26. * s;
             let refresh_w = 128. * s;
-            editors.push(EditorSlot {
-                field: Field::SettingsCatalogProvider,
-                rect: Rect::new(cx, cy, (cw - refresh_w - gap).max(80. * s), 38. * s),
-                clip: body,
-                enabled: true,
-                size: 14. * s,
-                placeholder: "provider name",
-            });
-            push_btn(
-                Action::CatalogRefresh,
-                "Refresh catalog".into(),
-                Rect::new(cx + cw - refresh_w, cy, refresh_w, 38. * s),
-                body,
-                ButtonStyle::Tonal,
-                model.epoch.is_some(),
-            );
-            cy += 40. * s + 12. * s;
-            editors.push(EditorSlot {
-                field: Field::SettingsModelSearch,
-                rect: Rect::new(cx, cy, cw, 38. * s),
-                clip: body,
-                enabled: true,
-                size: 14. * s,
-                placeholder: "Filter model suggestions…",
-            });
-            cy += 38. * s + 12. * s;
+            editors.push(EditorSlot { field: Field::SettingsCatalogProvider, rect: Rect::new(cx, cy, (cw - refresh_w - gap).max(80. * s), 38. * s), clip: body, enabled: true, size: 14. * s, placeholder: "provider name" });
+            push_btn(Action::CatalogRefresh, "Refresh catalog".into(), Rect::new(cx + cw - refresh_w, cy, refresh_w, 38. * s), body, ButtonStyle::Tonal, model.epoch.is_some());
+            cy += 52. * s;
+            editors.push(EditorSlot { field: Field::SettingsModelSearch, rect: Rect::new(cx, cy, cw, 38. * s), clip: body, enabled: true, size: 14. * s, placeholder: "Filter model suggestions…" });
+            cy += 50. * s;
             if slugs.is_empty() {
-                labels.push(LabelDraw {
-                    text: "No matching catalog models. Enter any provider/model ID above.".into(),
-                    rect: Rect::new(cx, cy + 4. * s, cw, 22. * s),
-                    clip: body,
-                    size: 12. * s,
-                    color: 0x82909f,
-                    bold: false,
-                });
+                label(&mut layer, renderer, "No matching catalog models. Enter any provider/model ID above.", Rect::new(cx, cy + 4. * s, cw, 22. * s), body, 12. * s, 0x82909f, false);
             } else {
                 for slug in slugs {
-                    let chosen = preferences.as_ref().is_some_and(|p| p.slugs.contains(&slug));
-                    let label = format!("{} {slug}", if chosen { "−" } else { "+" });
-                    push_btn(
-                        Action::ToggleSuggestion(slug),
-                        label,
-                        Rect::new(cx, cy, cw, 32. * s),
-                        body,
-                        if chosen { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-                        true,
-                    );
+                    let chosen = prefs.as_ref().is_some_and(|p| p.slugs.contains(&slug));
+                    let text = format!("{} {slug}", if chosen { "−" } else { "+" });
+                    push_btn(Action::ToggleSuggestion(slug), text, Rect::new(cx, cy, cw, 32. * s), body, if chosen { ButtonStyle::Primary } else { ButtonStyle::Tonal }, true);
                     cy += 36. * s;
                 }
             }
-            y = card_y + card_h + 12. * s;
+            y += card_h + 12. * s;
         }
         SettingsTab::Daemon => {
             let busy = modal.daemon_saving.is_some();
             if let Some(draft) = &modal.daemon_draft {
-                // Section selector strip
                 let columns = if inner_w / s >= 560. { SECTIONS.len() } else { 3 };
                 let sw = (inner_w - gap * (columns - 1) as f32) / columns as f32;
-                for (i, label) in SECTIONS.iter().enumerate() {
-                    let r = Rect::new(
-                        x + (i % columns) as f32 * (sw + gap),
-                        y + (i / columns) as f32 * 38. * s,
-                        sw,
-                        32. * s,
-                    );
-                    push_btn(
-                        Action::DaemonSection(i),
-                        (*label).into(),
-                        r,
-                        body,
-                        if i == draft.section { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-                        !busy,
-                    );
+                for (i, title) in SECTIONS.iter().enumerate() {
+                    let r = Rect::new(x + (i % columns) as f32 * (sw + gap), y + (i / columns) as f32 * 38. * s, sw, 32. * s);
+                    push_btn(Action::DaemonSection(i), (*title).into(), r, body, if i == draft.section { ButtonStyle::Primary } else { ButtonStyle::Tonal }, !busy);
                 }
                 y += SECTIONS.len().div_ceil(columns) as f32 * 38. * s + 6. * s;
-                let rev_text = format!(
-                    "Revision {} · Edits are staged until Save. Reload discards them. Credentials stay on the daemon.",
-                    draft.revision
-                );
-                let rev_h = renderer.label_height(&rev_text, inner_w, 12. * s, false).max(18. * s);
-                labels.push(LabelDraw {
-                    text: rev_text,
-                    rect: Rect::new(x, y, inner_w, rev_h),
-                    clip: body,
-                    size: 12. * s,
-                    color: 0x82909f,
-                    bold: false,
-                });
+                let rev = format!("Revision {} · Edits are staged until Save. Reload discards them. Credentials stay on the daemon.", draft.revision);
+                let rev_h = renderer.label_height(&rev, inner_w, 12. * s, false).max(18. * s);
+                label(&mut layer, renderer, &rev, Rect::new(x, y, inner_w, rev_h), body, 12. * s, 0x82909f, false);
                 y += rev_h + 10. * s;
 
                 let defs = fields(draft.section);
                 let single_big = defs.len() == 1;
-                let cx = x + pad;
-                let cw = (inner_w - 2. * pad).max(1.);
                 for (i, def) in defs.iter().enumerate() {
-                    let help = if def.kind == Kind::PromptOverride {
-                        format!("Model: {}\n{}", draft.prompt_model, def.help)
-                    } else {
-                        def.help.into()
-                    };
+                    let help = if def.kind == Kind::PromptOverride { format!("Model: {}\n{}", draft.prompt_model, def.help) } else { def.help.into() };
                     let help_h = renderer.label_height(&help, cw, 12. * s, false).max(18. * s);
                     let toggle_h = if matches!(def.kind, Kind::Bool | Kind::PromptOverride) { 36. * s } else { 0. };
                     let editor_h = match def.kind {
                         Kind::Bool => 0.,
                         Kind::Line | Kind::Number | Kind::Model | Kind::OptionalModel | Kind::PromptModel => 42. * s,
-                        Kind::Text | Kind::Json | Kind::PromptOverride => {
-                            if single_big { 260. * s } else { 140. * s }
-                        }
+                        Kind::Text | Kind::Json | Kind::PromptOverride => if single_big { 260. * s } else { 140. * s },
                     };
                     let between = if toggle_h > 0. && editor_h > 0. { 10. * s } else { 0. };
-                    let card_h = pad + 28. * s + help_h + 10. * s + toggle_h + between + editor_h + pad;
-                    let card_y = y;
-                    cards.push(CardDraw {
-                        rect: Rect::new(x, card_y, inner_w, card_h),
-                        clip: body,
-                        radius: 10. * s,
-                        color: 0x141d26,
-                    });
-                    let mut cy = card_y + pad;
-                    labels.push(LabelDraw {
-                        text: def.name.into(),
-                        rect: Rect::new(cx, cy + 2. * s, (cw - 76. * s).max(1.), 22. * s),
-                        clip: body,
-                        size: 14. * s,
-                        color: 0xe5eaf0,
-                        bold: true,
-                    });
-                    push_btn(
-                        Action::DaemonReset(i),
-                        "Reset".into(),
-                        Rect::new(cx + cw - 68. * s, cy, 68. * s, 26. * s),
-                        body,
-                        ButtonStyle::Tonal,
-                        !busy,
-                    );
+                    let card_h = pad * 2. + 38. * s + help_h + toggle_h + between + editor_h;
+                    card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 10. * s);
+                    let mut cy = y + pad;
+                    label(&mut layer, renderer, def.name, Rect::new(cx, cy + 2. * s, (cw - 76. * s).max(1.), 22. * s), body, 14. * s, 0xe5eaf0, true);
+                    push_btn(Action::DaemonReset(i), "Reset".into(), Rect::new(cx + cw - 68. * s, cy, 68. * s, 26. * s), body, ButtonStyle::Tonal, !busy);
                     cy += 28. * s;
-                    labels.push(LabelDraw {
-                        text: help,
-                        rect: Rect::new(cx, cy, cw, help_h),
-                        clip: body,
-                        size: 12. * s,
-                        color: 0x9eaebd,
-                        bold: false,
-                    });
+                    label(&mut layer, renderer, &help, Rect::new(cx, cy, cw, help_h), body, 12. * s, 0x9eaebd, false);
                     cy += help_h + 10. * s;
                     if matches!(def.kind, Kind::Bool | Kind::PromptOverride) {
-                        let enabled_val = if def.kind == Kind::Bool {
-                            modal.daemon_editors.get(i).is_some_and(|e| e.value == "true")
-                        } else {
-                            draft.inherit
-                        };
-                        let toggle_label = if def.kind == Kind::Bool {
-                            if enabled_val { "✓ Enabled — click to disable" } else { "Disabled — click to enable" }
+                        let on = if def.kind == Kind::Bool { modal.daemon_editors.get(i).is_some_and(|e| e.value == "true") } else { draft.inherit };
+                        let text = if def.kind == Kind::Bool {
+                            if on { "✓ Enabled — click to disable" } else { "Disabled — click to enable" }
                         } else if draft.inherit {
                             "✓ Inherit default — switch to custom override"
                         } else {
                             "Custom override — switch to inherited default"
                         };
-                        push_btn(
-                            Action::DaemonToggle(i),
-                            toggle_label.into(),
-                            Rect::new(cx, cy, cw, 34. * s),
-                            body,
-                            if enabled_val { ButtonStyle::Primary } else { ButtonStyle::Tonal },
-                            !busy,
-                        );
+                        push_btn(Action::DaemonToggle(i), text.into(), Rect::new(cx, cy, cw, 34. * s), body, if on { ButtonStyle::Primary } else { ButtonStyle::Tonal }, !busy);
                         cy += toggle_h + between;
                     }
                     if editor_h > 0. {
                         let readonly = def.kind == Kind::PromptOverride && draft.inherit;
-                        editors.push(EditorSlot {
-                            field: Field::SettingsDaemon(i),
-                            rect: Rect::new(cx, cy, cw, editor_h),
-                            clip: body,
-                            enabled: !busy && !readonly,
-                            size: 14. * s,
-                            placeholder: "",
-                        });
+                        editors.push(EditorSlot { field: Field::SettingsDaemon(i), rect: Rect::new(cx, cy, cw, editor_h), clip: body, enabled: !busy && !readonly, size: 14. * s, placeholder: "" });
                     }
-                    y = card_y + card_h + 12. * s;
+                    y += card_h + 12. * s;
                 }
             } else {
-                let msg = if modal.daemon_waiting {
-                    "Loading the daemon's settings…"
-                } else {
-                    "Connect and click Reload to edit daemon settings."
-                };
-                cards.push(CardDraw {
-                    rect: Rect::new(x, y, inner_w, 72. * s),
-                    clip: body,
-                    radius: 12. * s,
-                    color: 0x141d26,
-                });
-                labels.push(LabelDraw {
-                    text: msg.into(),
-                    rect: Rect::new(x + pad, y + 24. * s, (inner_w - 2. * pad).max(1.), 28. * s),
-                    clip: body,
-                    size: 14. * s,
-                    color: 0xb7c2ce,
-                    bold: false,
-                });
+                let msg = if modal.daemon_waiting { "Loading the daemon's settings…" } else { "Connect and click Reload to edit daemon settings." };
+                card(&mut layer, Rect::new(x, y, inner_w, 72. * s), body, 12. * s);
+                label(&mut layer, renderer, msg, Rect::new(cx, y + 24. * s, cw, 28. * s), body, 14. * s, 0xb7c2ce, false);
                 y += 84. * s;
             }
         }
     }
 
-    let content_height = (y - content_start).max(0.) + 16. * s;
-    SettingsLayout { x, w, body, footer_y, show_footer_divider, content_height, cards, labels, buttons, editors }
+    SettingsHits { body, content_height: (y - content_start).max(0.) + 16. * s, buttons, editors }
 }
 
-pub(in crate::app) fn paint_settings(
-    modal: &mut SettingsModal,
-    model: &Controller,
-    ui: &mut Ui,
-    services: &mut Services,
-    layer: &mut Layer,
-    bounds: Rect,
-) {
-    let scale = ui.scale;
-    let renderer = &mut services.renderer;
-    let interact = &mut ui.interact;
+pub(in crate::app) fn paint_settings(modal: &mut SettingsModal, model: &Controller, ui: &mut Ui, services: &mut Services, layer: &mut Layer, bounds: Rect) {
+    let (s, renderer, interact) = (ui.scale, &mut services.renderer, &mut ui.interact);
     layer.above();
     layer.rect(bounds, color(0x0e141b));
-    let mut layout = layout_settings(modal, model, renderer, bounds, scale);
-    let max_scroll = (layout.content_height - layout.body.height).max(0.);
-    if (modal.scroll.max - max_scroll).abs() > 0.5 || modal.scroll.value > max_scroll {
-        modal.scroll.clamp_max(max_scroll);
-        layout = layout_settings(modal, model, renderer, bounds, scale);
-    }
+    let measure = walk_settings(modal, model, renderer, bounds, s, None);
+    let max_scroll = (measure.content_height - measure.body.height).max(0.);
+    modal.scroll.clamp_max(max_scroll);
+    let hits = walk_settings(modal, model, renderer, bounds, s, Some(layer));
 
-    // Dividers around body
-    layer.rect(Rect::new(layout.x, layout.body.y - 2. * scale, layout.w, scale), color(0x2a3541));
-    if layout.show_footer_divider {
-        layer.rect(Rect::new(layout.x, layout.footer_y, layout.w, scale), color(0x2a3541));
+    for (hit, text, style) in &hits.buttons {
+        paint_button(layer, renderer, interact, hit, text, None, *style, s);
     }
-
-    for card in &layout.cards {
-        if intersect(card.rect, card.clip).height > 0. {
-            layer.clipped_rounded_rect(card.rect, card.radius, color(card.color), card.clip);
-        }
-    }
-    for label in &layout.labels {
-        if intersect(label.rect, label.clip).height > 0. {
-            renderer.clipped_label(layer, &label.text, label.rect, label.size, color(label.color), label.bold, label.clip);
-        }
-    }
-    for (hit, label, style) in &layout.buttons {
-        paint_button(layer, renderer, interact, hit, label, None, *style, scale);
-    }
-    // Hide editors not currently visible on this tab, then paint visible ones.
     modal.for_each_editor(Editor::hide);
-    for slot in &layout.editors {
+    for slot in &hits.editors {
         if let Some(editor) = modal.editor(slot.field) {
-            paint_editor(
-                layer, renderer, editor, slot.rect, slot.clip, slot.size,
-                slot.enabled && interact.focus == Some(slot.field), false, slot.placeholder, true, ui.mobile,
-            );
+            paint_editor(layer, renderer, editor, slot.rect, slot.clip, slot.size, slot.enabled && interact.focus == Some(slot.field), false, slot.placeholder, true, ui.mobile);
         }
     }
-    modal.scroll.paint(layer, layout.body, scale, interact, key_pair(&"settings-scroll", &modal.tab));
+    modal.scroll.paint(layer, hits.body, s, interact, key_pair(&"settings-scroll", &modal.tab));
 }
 
-pub(in crate::app) fn route_settings(
-    modal: &mut SettingsModal,
-    model: &mut Controller,
-    ui: &mut Ui,
-    services: &mut Services,
-    bounds: Rect,
-    event: &Event<'_>,
-) -> ModalAction {
+pub(in crate::app) fn route_settings(modal: &mut SettingsModal, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
     let composing = modal.composing();
     if matches!(event, Event::Back) && composing {
         modal.for_each_editor(|e| e.preedit(String::new(), None));
@@ -1107,49 +642,36 @@ pub(in crate::app) fn route_settings(
         return ModalAction::Close;
     }
     if matches!(event, Event::Key { key: "Enter", shift: false, .. })
-        && !composing
-        && modal.tab == SettingsTab::Connection
-        && ui.interact.focus == Some(Field::SettingsUrl)
+        && !composing && modal.tab == SettingsTab::Connection && ui.interact.focus == Some(Field::SettingsUrl)
     {
-        let result = submit_connect(modal, model, &mut ui.interact);
-        report_inline(result, model, &mut ui.interact);
+        report_inline(submit_connect(modal, model, &mut ui.interact), model, &mut ui.interact);
         return ModalAction::None;
     }
 
-    let scale = ui.scale;
-    let layout = layout_settings(modal, model, &mut services.renderer, bounds, scale);
-    modal.scroll.clamp_max((layout.content_height - layout.body.height).max(0.));
+    let s = ui.scale;
+    let hits = walk_settings(modal, model, &mut services.renderer, bounds, s, None);
+    modal.scroll.clamp_max((hits.content_height - hits.body.height).max(0.));
     let scroll_key = key_pair(&"settings-scroll", &modal.tab);
 
     if let Event::Key { key: "Tab", ctrl: false, shift } = *event {
-        let fields: Vec<Field> = layout.editors.iter().filter(|e| e.enabled).map(|e| e.field).collect();
+        let fields: Vec<Field> = hits.editors.iter().filter(|e| e.enabled).map(|e| e.field).collect();
         route_tab(&fields, shift, composing, &mut ui.interact);
         return ModalAction::None;
     }
-
-    if modal.scroll.bar_event(layout.body, scale, scroll_key, event, &mut ui.interact) {
+    if modal.scroll.bar_event(hits.body, s, scroll_key, event, &mut ui.interact) {
         return ModalAction::None;
     }
-
-    // Route editors first when focused for key/text/paste/preedit, or on pointer hit.
-    let mut editor_handled = false;
-    for slot in &layout.editors {
+    for slot in &hits.editors {
         if let Some(editor) = modal.editor(slot.field)
             && route_editor(editor, slot.field, slot.rect, slot.clip, slot.enabled, event, model, ui, services).0
         {
-            editor_handled = true;
-            break;
+            modal.scroll.event(hits.body, s, scroll_key, event, true, &mut ui.interact);
+            return ModalAction::None;
         }
     }
-    if editor_handled {
-        modal.scroll.event(layout.body, scale, scroll_key, event, true, &mut ui.interact);
-        return ModalAction::None;
-    }
-
-    let hits: Vec<ButtonHit<Action>> = layout.buttons.into_iter().map(|(h, _, _)| h).collect();
-    let (btn_handled, clicked, _) = route_buttons(&hits, event, scale, &mut ui.interact);
-    modal.scroll.event(layout.body, scale, scroll_key, event, btn_handled, &mut ui.interact);
-
+    let btn_hits: Vec<ButtonHit<Action>> = hits.buttons.into_iter().map(|(h, _, _)| h).collect();
+    let (btn_handled, clicked, _) = route_buttons(&btn_hits, event, s, &mut ui.interact);
+    modal.scroll.event(hits.body, s, scroll_key, event, btn_handled, &mut ui.interact);
     if let Some(action) = clicked {
         return handle_settings_action(modal, action, model, &mut ui.interact, &mut services.platform);
     }
@@ -1157,9 +679,7 @@ pub(in crate::app) fn route_settings(
 }
 
 fn submit_connect(modal: &mut SettingsModal, model: &mut Controller, interact: &mut UiInteract) -> Result<()> {
-    if modal.connect_attempt.is_some() && model.connection == "Connecting…" {
-        return Ok(());
-    }
+    if modal.connect_attempt.is_some() && model.connection == "Connecting…" { return Ok(()); }
     model.configure(Settings { server_url: modal.url.value.clone() })?;
     modal.connect_attempt = Some(model.identity.clone());
     interact.focus = None;
@@ -1168,91 +688,50 @@ fn submit_connect(modal: &mut SettingsModal, model: &mut Controller, interact: &
 }
 
 fn report_inline(result: Result<()>, model: &mut Controller, interact: &mut UiInteract) {
-    if let Err(error) = result {
-        model.notice = Some(error.to_string().into());
-    }
+    if let Err(error) = result { model.notice = Some(error.to_string().into()); }
     interact.dirty = true;
 }
 
-fn handle_settings_action(
-    modal: &mut SettingsModal,
-    action: Action,
-    model: &mut Controller,
-    interact: &mut UiInteract,
-    platform: &mut Vec<PlatformAction>,
-) -> ModalAction {
+fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut Controller, interact: &mut UiInteract, platform: &mut Vec<PlatformAction>) -> ModalAction {
     match action {
         Action::Close => return ModalAction::Close,
         Action::Tab(tab) => {
             if modal.tab != tab {
-                if modal.tab == SettingsTab::Daemon {
-                    let _ = modal.apply_daemon_section();
-                }
+                if modal.tab == SettingsTab::Daemon { let _ = modal.apply_daemon_section(); }
                 modal.tab = tab;
                 modal.scroll.stop();
                 modal.scroll.value = 0.;
                 interact.focus = None;
-                if tab == SettingsTab::Models {
-                    model.warm_model_catalog();
-                } else if tab == SettingsTab::Daemon && modal.daemon_draft.is_none() && !modal.daemon_waiting && model.epoch.is_some() {
+                if tab == SettingsTab::Models { model.warm_model_catalog(); }
+                else if tab == SettingsTab::Daemon && modal.daemon_draft.is_none() && !modal.daemon_waiting && model.epoch.is_some() {
                     modal.reload_daemon(model, interact);
                 }
                 interact.dirty = true;
             }
         }
-        Action::Connect => {
-            let result = submit_connect(modal, model, interact);
+        Action::Connect => report_inline(submit_connect(modal, model, interact), model, interact),
+        Action::CodexStart => modal.start_codex_login(None, model, interact),
+        Action::CodexOpen => if matches!(modal.codex.state, Some(CodexLogin::Pending { .. })) { platform.push(PlatformAction::OpenUrl(CODEX_LOGIN_URL.into())); },
+        Action::CodexCopy => if let Some(CodexLogin::Pending { user_code, .. }) = &modal.codex.state { platform.push(PlatformAction::Copy(user_code.clone())); },
+        Action::CodexRetry => if modal.codex.request.is_none() {
+            modal.codex.state = None;
+            modal.send_codex(ClientCommand::StartCodexLogin, model, interact);
+        },
+        Action::CodexCancel => if let Some(login_id) = modal.codex.login_id.clone() {
+            modal.send_codex(ClientCommand::CancelCodexLogin { login_id }, model, interact);
+        },
+        Action::CodexResume => if matches!(modal.codex.state, Some(CodexLogin::Complete)) {
+            let result = (|| -> Result<()> {
+                let session_id = modal.codex.session.as_ref().ok_or_else(|| anyhow::anyhow!("Select a chat to resume"))?;
+                let chat = model.chats.get(session_id).ok_or_else(|| anyhow::anyhow!("Chat no longer available"))?;
+                model.control(ClientCommand::QueueControl {
+                    session_id: session_id.clone(), generation: chat.feed.generation.clone(),
+                    operation: QueueOperation::Resume { run_id: chat.feed.queue.run_id.clone() },
+                })
+            })();
+            if result.is_ok() { return ModalAction::Close; }
             report_inline(result, model, interact);
-        }
-        Action::CodexStart => {
-            modal.start_codex_login(None, model, interact);
-        }
-        Action::CodexOpen => {
-            if matches!(modal.codex.state, Some(CodexLogin::Pending { .. })) {
-                platform.push(PlatformAction::OpenUrl(CODEX_LOGIN_URL.into()));
-            }
-        }
-        Action::CodexCopy => {
-            if let Some(CodexLogin::Pending { user_code, .. }) = &modal.codex.state {
-                platform.push(PlatformAction::Copy(user_code.clone()));
-            }
-        }
-        Action::CodexRetry => {
-            if modal.codex.request.is_none() {
-                modal.codex.state = None;
-                modal.send_codex(ClientCommand::StartCodexLogin, model, interact);
-            }
-        }
-        Action::CodexCancel => {
-            if let Some(login_id) = modal.codex.login_id.clone() {
-                modal.send_codex(ClientCommand::CancelCodexLogin { login_id }, model, interact);
-            }
-        }
-        Action::CodexResume => {
-            if matches!(modal.codex.state, Some(CodexLogin::Complete)) {
-                let result = (|| -> Result<()> {
-                    let session_id = modal
-                        .codex
-                        .session
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("Select a chat to resume"))?;
-                    let chat = model
-                        .chats
-                        .get(session_id)
-                        .ok_or_else(|| anyhow::anyhow!("Chat no longer available"))?;
-                    model.control(ClientCommand::QueueControl {
-                        session_id: session_id.clone(),
-                        generation: chat.feed.generation.clone(),
-                        operation: QueueOperation::Resume { run_id: chat.feed.queue.run_id.clone() },
-                    })?;
-                    Ok(())
-                })();
-                if result.is_ok() {
-                    return ModalAction::Close;
-                }
-                report_inline(result, model, interact);
-            }
-        }
+        },
         Action::Outbox => return ModalAction::OpenOperation(super::modal::Operation::Outbox(0)),
         Action::Diagnostics => {
             platform.push(PlatformAction::Copy(model.diagnostics()));
@@ -1268,24 +747,15 @@ fn handle_settings_action(
             report_inline(result, model, interact);
         }
         Action::ModelsSave => {
-            let result = crate::models::Preferences::parse(&modal.models.value)
-                .and_then(|prefs| model.save_model_preferences(prefs));
-            if result.is_ok() {
-                model.notice = Some("Quick models saved".into());
-            }
+            let result = crate::models::Preferences::parse(&modal.models.value).and_then(|p| model.save_model_preferences(p));
+            if result.is_ok() { model.notice = Some("Quick models saved".into()); }
             report_inline(result, model, interact);
         }
-        Action::ModelsPresets => {
-            modal.models = Editor::new(crate::models::Preferences::default().text());
-            interact.dirty = true;
-        }
+        Action::ModelsPresets => { modal.models = Editor::new(crate::models::Preferences::default().text()); interact.dirty = true; }
         Action::CatalogRefresh => {
             let result = (|| -> Result<()> {
                 let provider = modal.catalog_provider.value.trim();
-                anyhow::ensure!(
-                    !provider.is_empty() && provider.len() <= 120 && !provider.chars().any(char::is_whitespace),
-                    "Enter a configured provider name"
-                );
+                anyhow::ensure!(!provider.is_empty() && provider.len() <= 120 && !provider.chars().any(char::is_whitespace), "Enter a configured provider name");
                 model.request(ClientCommand::RefreshModelCatalog { provider: provider.into() })?;
                 model.notice = Some(format!("Refreshing {provider} model catalog…").into());
                 Ok(())
@@ -1295,12 +765,8 @@ fn handle_settings_action(
         Action::ToggleSuggestion(slug) => {
             let result = (|| -> Result<()> {
                 let mut prefs = crate::models::Preferences::parse(&modal.models.value)?;
-                if prefs.slugs.contains(&slug) {
-                    prefs.slugs.retain(|s| s != &slug);
-                } else {
-                    anyhow::ensure!(prefs.slugs.len() < 12, "Choose at most 12 quick models");
-                    prefs.slugs.push(slug);
-                }
+                if prefs.slugs.contains(&slug) { prefs.slugs.retain(|s| s != &slug); }
+                else { anyhow::ensure!(prefs.slugs.len() < 12, "Choose at most 12 quick models"); prefs.slugs.push(slug); }
                 modal.models = Editor::new(prefs.text());
                 Ok(())
             })();
@@ -1308,10 +774,7 @@ fn handle_settings_action(
         }
         Action::DaemonSection(section) => {
             let result = modal.apply_daemon_section().and_then(|()| {
-                if let Some(d) = &mut modal.daemon_draft {
-                    d.section = section;
-                    d.field = 0;
-                }
+                if let Some(d) = &mut modal.daemon_draft { d.section = section; d.field = 0; }
                 modal.scroll.stop();
                 modal.scroll.value = 0.;
                 interact.focus = None;
@@ -1322,22 +785,16 @@ fn handle_settings_action(
         Action::DaemonToggle(idx) => {
             let result = (|| -> Result<()> {
                 let Some(draft) = &mut modal.daemon_draft else { return Ok(()); };
-                let def = &fields(draft.section)[idx];
-                if def.kind == Kind::PromptOverride {
-                    // Sync PromptModel first so the override targets the current model.
+                if fields(draft.section)[idx].kind == Kind::PromptOverride {
                     for (j, d) in fields(draft.section).iter().enumerate() {
-                        if d.kind == Kind::PromptModel
-                            && let Some(ed) = modal.daemon_editors.get(j)
-                        {
+                        if d.kind == Kind::PromptModel && let Some(ed) = modal.daemon_editors.get(j) {
                             draft.field = j;
                             draft.apply(&ed.value)?;
                         }
                     }
                     draft.inherit = !draft.inherit;
-                    if draft.inherit
-                        && let Some(ed) = modal.daemon_editors.get_mut(idx)
-                    {
-                        *ed = Editor::new(draft.default_prompt().into());
+                    if draft.inherit && let Some(ed) = modal.daemon_editors.get_mut(idx) {
+                        *ed = Editor::new(draft.default_prompt().into()).at_top();
                     }
                 } else if let Some(ed) = modal.daemon_editors.get_mut(idx) {
                     *ed = Editor::line((ed.value != "true").to_string());
@@ -1352,25 +809,14 @@ fn handle_settings_action(
                 let Some(draft) = &mut modal.daemon_draft else { return Ok(()); };
                 draft.field = idx;
                 let text = draft.reset()?;
-                let def = &fields(draft.section)[idx];
-                if let Some(ed) = modal.daemon_editors.get_mut(idx) {
-                    *ed = if matches!(
-                        def.kind,
-                        Kind::Line | Kind::Number | Kind::Bool | Kind::Model | Kind::OptionalModel | Kind::PromptModel
-                    ) {
-                        Editor::line(text)
-                    } else {
-                        Editor::new(text)
-                    };
-                }
+                let kind = fields(draft.section)[idx].kind;
+                if let Some(ed) = modal.daemon_editors.get_mut(idx) { *ed = SettingsModal::editor_for_kind(kind, text); }
                 interact.focus = None;
                 Ok(())
             })();
             report_inline(result, model, interact);
         }
-        Action::DaemonReload => {
-            modal.reload_daemon(model, interact);
-        }
+        Action::DaemonReload => modal.reload_daemon(model, interact),
         Action::DaemonSave => {
             let result = (|| -> Result<()> {
                 modal.apply_daemon_section()?;
@@ -1378,8 +824,7 @@ fn handle_settings_action(
                 model.notice = None;
                 model.settings_result = None;
                 modal.daemon_saving = Some(model.request(ClientCommand::SetSettings {
-                    revision: draft.revision,
-                    settings: Box::new(draft.document()?),
+                    revision: draft.revision, settings: Box::new(draft.document()?),
                 })?);
                 interact.focus = None;
                 Ok(())
