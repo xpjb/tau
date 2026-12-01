@@ -69,7 +69,7 @@ pub struct Editor {
     view: Option<View>,
     visible: bool,
     scroll: Vec2, // em-space, independent of transcript scrolling and caret position
-    follow_caret: bool,
+    pub(crate) follow_caret: bool,
     motion: [ScrollMotion; 2],
 }
 impl Editor {

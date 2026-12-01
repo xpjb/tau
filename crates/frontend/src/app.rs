@@ -29,6 +29,7 @@ mod mobile_input;
 mod ui;
 mod ui_owner;
 use ui::Widget;
+pub(crate) use ui::SettingsTab;
 mod code_view;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +88,10 @@ pub enum ConnectionPreview {
 pub struct App {
     pub controller: Controller,
     root: ui::RootWidget,
+    modal: Option<ui::Modal>,
+    interact: ui::kit::UiInteract,
+    modal_native: Option<(ui::kit::Field, u64, String, Option<String>)>,
+    modal_paste: Option<(ui::kit::Field, u64, String, Option<String>)>,
     pub(crate) ui: ui::UiState,
     services: ui::Services,
 }
@@ -99,9 +104,6 @@ impl App {
         let needs_setup = controller.settings.url().is_err();
         let root = ui::RootWidget {
             workspace: ui::Workspace::new(&controller),
-            dialog: None,
-            viewer: None,
-            menu: None,
             notice: ui::NoticeWidget::new(),
             tooltips: ui::TooltipHost::default(),
         };
@@ -123,10 +125,19 @@ impl App {
                 progress_bucket: None,
             },
         };
-        let mut app = Self { controller, root, services, ui: ui::UiState::new(ctx.size(), mobile) };
+        let mut app = Self {
+            controller,
+            root,
+            modal: None,
+            interact: ui::kit::UiInteract::default(),
+            modal_native: None,
+            modal_paste: None,
+            services,
+            ui: ui::UiState::new(ctx.size(), mobile),
+        };
         app.sync_navigation();
         if needs_setup {
-            app.open_ui(ui::DialogSpec::Connection)?;
+            app.open_modal(ui::ModalSpec::Settings(ui::SettingsTab::Connection))?;
         }
         Ok(app)
     }
@@ -137,7 +148,9 @@ impl App {
         self.with_ui(|root, cx| root.workspace.sync_navigation(cx));
         if changed {
             self.root.tooltips.dismiss();
-            self.root.menu = None;
+            if self.modal.as_ref().is_some_and(ui::Modal::is_menu) {
+                self.modal = None;
+            }
             self.ui.menu_chat = None;
             self.ui.menu_section = None;
         }
@@ -150,7 +163,7 @@ impl App {
         #[cfg(not(target_os = "android"))]
         let _scope = living_telemetry::scope!("ui", "app_tick");
         let started = self.trace_started();
-        self.ui.covered = self.root.dialog.is_some() || self.root.viewer.is_some();
+        self.ui.covered = self.modal.as_ref().is_some_and(ui::Modal::covers_workspace);
         let visible = self.with_ui(|root, cx| root.workspace.chat_visible(cx));
         if let Err(error) = self.controller.viewing(visible) {
             self.controller.report_error(error);
@@ -181,9 +194,14 @@ impl App {
             let _scope = living_telemetry::scope!("app_tick", "update_widgets");
             self.update_widgets(dt);
         }
-        self.with_ui(|root, cx| root.timers(cx));
-        let waiting = self.ui.capture.is_some_and(|c| c.touch && !c.dragged && c.started.elapsed().as_millis() < 450);
-        let wants_redraw = std::mem::take(&mut self.ui.dirty) || waiting;
+        let modal_open = self.modal.as_ref().is_some_and(ui::Modal::covers_workspace);
+        let menu_open = self.modal.as_ref().is_some_and(ui::Modal::is_menu);
+        let codex_active = self.modal.as_ref().is_some_and(ui::Modal::codex_active);
+        self.with_ui(|root, cx| root.timers(cx, modal_open, menu_open, codex_active));
+        self.interact.prune_ripples();
+        let waiting = self.ui.capture.is_some_and(|c| c.touch && !c.dragged && c.started.elapsed().as_millis() < 450)
+            || self.interact.pressed.is_some_and(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() < 450);
+        let wants_redraw = std::mem::take(&mut self.ui.dirty) || std::mem::take(&mut self.interact.dirty) || waiting;
         if let (Some(trace), Some(started)) = (&mut self.services.renderer.trace, started) {
             trace.tick(wants_redraw, self.ui.window_focused, self.ui.visible, poll_us, started);
         }
@@ -230,6 +248,20 @@ impl App {
         let mut layer = Layer::default();
         layer.rect(bounds, color(0x0e141b));
         self.with_ui(|root, cx| root.visit_perframe(&mut ui::Frame { layer: &mut layer, bounds, clip: bounds }, cx));
+        if let Some(modal) = &mut self.modal {
+            modal.paint(
+                &self.controller,
+                &mut self.services.renderer,
+                &mut self.interact,
+                &mut layer,
+                bounds,
+                self.ui.scale,
+                self.ui.mobile,
+            );
+            if self.interact.dirty {
+                self.ui.dirty = true;
+            }
+        }
         if let Err(error) = self.finish_ui_requests() {
             self.report(Err(error));
         }
@@ -286,19 +318,31 @@ impl App {
         self.with_ui(|root, cx| root.workspace.chat.transcript.cancel_autoscroll(cx))
     }
     pub fn cancel_pointer(&mut self) {
-        if self.ui.native.is_none() { self.cancel_preedit(); }
+        if self.ui.native.is_none() && self.modal_native.is_none() { self.cancel_preedit(); }
         self.with_ui(|root, cx| {
             root.workspace.cancel(cx);
-            if let Some(dialog) = &mut root.dialog { dialog.stop_scrolling(); }
-            if let Some(viewer) = &mut root.viewer { viewer.cancel_pointer(); }
             root.tooltips.dismiss();
         });
-        self.root.menu = None;
+        if let Some(modal) = &mut self.modal {
+            if modal.is_menu() {
+                self.modal = None;
+            } else {
+                modal.cancel_pointer();
+            }
+        }
+        self.interact.cancel();
         self.ui.cancel();
     }
     #[cfg(not(target_os = "android"))]
     pub fn cursor(&self) -> chad::winit::cursor::CursorIcon {
         use chad::winit::cursor::CursorIcon as C;
+        if self.modal.is_some() {
+            return self.interact.hovered.map_or(C::Default, |(_, cursor)| match cursor {
+                ui::kit::Cursor::Default => C::Default,
+                ui::kit::Cursor::Pointer => C::Pointer,
+                ui::kit::Cursor::Text => C::Text,
+            });
+        }
         if let Some(auto) = &self.root.workspace.chat.transcript.autoscroll {
             return if auto.speed(self.ui.scale) < 0. {
                 C::NResize
@@ -314,12 +358,24 @@ impl App {
     }
     pub(super) fn open_download_notice(&mut self, target: DownloadTarget) -> Result<()> {
         self.with_ui(|root, cx| root.workspace.open_download(target, cx))?;
-        self.close_ui();
-        self.root.viewer = None;
+        self.close_modal();
         Ok(())
     }
     pub(crate) fn preview_attachments(&mut self) {
         self.root.workspace.attachments.show = true;
+    }
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn preview_settings(&mut self, tab: ui::SettingsTab) {
+        if tab == ui::SettingsTab::Daemon {
+            self.controller.daemon_settings = Some(tau_net::settings::Settings::default());
+        }
+        let _ = self.open_modal(ui::ModalSpec::Settings(tab));
+        if let Some(ui::Modal::Settings(s)) = &mut self.modal
+            && tab == ui::SettingsTab::Daemon
+        {
+            s.daemon_waiting = true;
+            self.controller.daemon_settings = Some(tau_net::settings::Settings::default());
+        }
     }
     #[cfg(not(target_os = "android"))]
     pub fn preview_connection(&mut self, preview: ConnectionPreview) {
@@ -388,7 +444,7 @@ impl App {
     }
     #[cfg(not(target_os = "android"))]
     pub fn needs_redraw(&self) -> bool {
-        self.ui.dirty
+        self.ui.dirty || self.interact.dirty
     }
     pub fn actions(&mut self) -> Vec<PlatformAction> {
         std::mem::take(&mut self.services.platform)
@@ -408,16 +464,28 @@ impl App {
         }
     }
     pub fn ime_rect(&self) -> Option<Rect> {
+        if let Some(modal) = &self.modal {
+            return modal.editor_ref(self.interact.focus?)?.ime_rect(&self.services.renderer.text);
+        }
         self.root.editor_ref(self.ui.focus)?.editor.ime_rect(&self.services.renderer.text)
     }
     pub fn composing(&self) -> bool {
+        if let Some(modal) = &self.modal {
+            return self.interact.focus.and_then(|f| modal.editor_ref(f)).is_some_and(Editor::composing);
+        }
         self.root.editor_ref(self.ui.focus).is_some_and(|f| f.editor.composing())
     }
     fn editor(&mut self) -> Option<&mut Editor> {
+        if let Some(modal) = &mut self.modal {
+            return modal.editor(self.interact.focus?);
+        }
         self.root.editor(self.ui.focus).map(|f| &mut f.editor)
     }
     #[cfg(target_os = "android")]
     fn edited(&mut self) {
+        if self.modal.is_some() {
+            return;
+        }
         self.with_ui(|root, cx| {
             if cx.ui.focus == Some(root.workspace.chat.composer.field.control.target) {
                 root.workspace.chat.composer.edited(cx);
@@ -436,10 +504,9 @@ impl App {
     }
     #[cfg(not(target_os = "android"))]
     pub fn can_paste_files(&mut self, token: u64) -> bool {
-        let allowed = self.ui.paste.as_ref().is_some_and(|edit| {
+        let allowed = self.modal.is_none() && self.ui.paste.as_ref().is_some_and(|edit| {
             edit.matches(token, &self.controller)
                 && edit.target == self.root.workspace.chat.composer.field.control.target
-                && self.root.dialog.is_none()
         });
         if allowed {
             self.ui.paste = None;
@@ -447,6 +514,16 @@ impl App {
         allowed
     }
     pub fn paste(&mut self, token: u64, value: String) {
+        if let Some((field, tok, id, lin)) = &self.modal_paste
+            && *tok == token
+            && *id == self.controller.identity
+            && *lin == self.controller.account.source_lineage
+        {
+            let field = *field;
+            self.modal_paste = None;
+            self.ui_event(ui::Event::PasteField { field, text: &value });
+            return;
+        }
         let Some(edit) = self.ui.paste.as_ref().filter(|edit| edit.matches(token, &self.controller)) else {
             return;
         };

@@ -274,8 +274,8 @@ impl MessageRow {
         let mut options = if cx.services.renderer.selected_text().is_some_and(|s| !s.is_empty()) { vec![("Copy selection".into(), MenuChoice::CopySelection)] } else { vec![] };
         if let ItemId::Message(id) = &self.item { options.extend(message_actions(chat, id, session)); }
         else if let Some(id) = self.item.root(chat) { options.push(("Copy message".into(), MenuChoice::CopyDetails(session.into(), detail_group(chat, id).iter().map(|e| e.id.clone()).collect()))); }
-        let menu = Menu::new(point, Some(self.key.clone()), None, options, cx);
-        cx.ui.requests.push_back(Request::Menu(Box::new(menu)));
+        let menu = Menu::new(point, Some(self.key.clone()), None, options, cx.model);
+        cx.ui.requests.push_back(Request::Modal(super::ModalSpec::Menu(menu)));
     }
 }
 impl Widget for MessageRow {
@@ -317,7 +317,7 @@ impl Widget for MessageRow {
         if matches!(event, Event::Down { touch: false, .. }) { return false; }
         let handled = self.control.handle(event, cx, false);
         if self.control.take_click() && let Event::Up { point, .. } = *event && let Some(link) = cx.services.renderer.hit_link(point) {
-            cx.ui.requests.push_back(Request::Open(super::DialogSpec::Operation(super::Operation::Link(link))));
+            cx.ui.requests.push_back(Request::Modal(super::ModalSpec::Operation(super::Operation::Link(link))));
         }
         handled
     }

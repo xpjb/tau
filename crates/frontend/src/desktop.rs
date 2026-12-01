@@ -517,11 +517,19 @@ pub fn run() -> Result<(), String> {
                 Some("waiting" | "--phone") | None => Ok(ConnectionPreview::Waiting),
                 Some(mode) => Err(format!("Unknown connection preview: {mode}")),
             }).transpose()?;
+        let settings_preview = args.iter().position(|a| a == "--settings-preview")
+            .map(|i| match args.get(i + 1).map(String::as_str) {
+                Some("models") => Ok(crate::app::SettingsTab::Models),
+                Some("daemon") => Ok(crate::app::SettingsTab::Daemon),
+                Some("connection") | None => Ok(crate::app::SettingsTab::Connection),
+                Some(mode) => Err(format!("Unknown settings preview: {mode}")),
+            }).transpose()?;
         return screenshot(
             Path::new(args.get(1).ok_or("Missing output path")?),
             args.iter().any(|a| a == "--phone"),
             preview,
             args.iter().any(|a| a == "--downloads-preview"),
+            settings_preview,
         );
     }
     let data_root = root();
@@ -589,7 +597,13 @@ pub fn save_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), String
         .write_image_data(rgba)
         .map_err(|e| e.to_string())
 }
-pub fn screenshot(path: &Path, phone: bool, connection_preview: Option<ConnectionPreview>, downloads_preview: bool) -> Result<(), String> {
+pub fn screenshot(
+    path: &Path,
+    phone: bool,
+    connection_preview: Option<ConnectionPreview>,
+    downloads_preview: bool,
+    settings_preview: Option<crate::app::SettingsTab>,
+) -> Result<(), String> {
     let size = if phone { (1080, 2160) } else { (1280, 900) };
     let root = std::env::temp_dir().join(format!("tau-preview-{}", uuid::Uuid::new_v4()));
     let mut headless = chad::Headless::new(
@@ -610,6 +624,9 @@ pub fn screenshot(path: &Path, phone: bool, connection_preview: Option<Connectio
     }
     if let Some(preview) = connection_preview {
         app.preview_connection(preview);
+    }
+    if let Some(tab) = settings_preview {
+        app.preview_settings(tab);
     }
     headless.step(0.0);
     let rgba = headless.read_rgba8()?;

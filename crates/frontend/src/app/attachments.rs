@@ -347,7 +347,7 @@ impl ui::Context<'_> {
         let in_progress = self.model.downloads.get(&key).is_some_and(|d| !d.status.done);
         if path.is_file() && !in_progress {
             if image && !save {
-                self.ui.requests.push_back(ui::Request::View(ui::ImageSpec { path, name: name.into(), target: self.export_target(session,entry) }));
+                self.ui.requests.push_back(ui::Request::Modal(ui::ModalSpec::Image(ui::ImageSpec { path, name: name.into(), target: self.export_target(session,entry) })));
             } else { self.begin_save(session,entry,path,name.into()); }
         } else if !image || save {
             self.services.transfers.export_targets.insert(key.clone(), self.export_target(session,entry));

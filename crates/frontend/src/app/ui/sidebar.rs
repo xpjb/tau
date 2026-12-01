@@ -1,4 +1,4 @@
-use super::{Context, Controller, DialogSpec, Event, Frame, Id, Request, Target, TopicEdit, UiState, Widget};
+use super::{Context, Controller, Event, Frame, Id, ModalSpec, Request, SettingsTab, Target, TopicEdit, UiState, Widget};
 use super::{
     controls::{ButtonStyle, Controls},
     scroll::ScrollState,
@@ -110,7 +110,7 @@ impl Widget for Sidebar {
         match choice {
             Some(Choice::Select(id)) => cx.ui.requests.push_back(Request::Select(id)),
             Some(Choice::New) => cx.ui.requests.push_back(Request::NewChat),
-            Some(Choice::Settings) => cx.ui.requests.push_back(Request::Open(DialogSpec::Connection)),
+            Some(Choice::Settings) => cx.ui.requests.push_back(Request::Modal(ModalSpec::Settings(SettingsTab::Connection))),
             Some(Choice::Info(info)) => {
                 if let Some((rect, _)) = self.hints().find(|(_, hint)| **hint == info) {
                     cx.ui.requests.push_back(Request::Tip { info, rect });
@@ -320,7 +320,7 @@ impl Widget for ProjectTabs {
         let (handled, choice) = self.controls.event(event, cx);
         match choice {
             Some(TopicChoice::Select(id)) => cx.ui.requests.push_back(Request::Project(id)),
-            Some(TopicChoice::New) => cx.ui.requests.push_back(Request::Open(DialogSpec::Topic(TopicEdit::New))),
+            Some(TopicChoice::New) => cx.ui.requests.push_back(Request::Modal(ModalSpec::Topic(TopicEdit::New))),
             None => {}
         }
         self.scroll.event(event, handled, cx)

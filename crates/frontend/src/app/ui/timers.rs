@@ -2,7 +2,7 @@ use super::*;
 use crate::app::{COUNTER_REFRESH, Info};
 use std::time::Instant;
 impl RootWidget {
-    pub fn timers(&mut self, cx: &mut Context<'_>) {
+    pub fn timers(&mut self, cx: &mut Context<'_>, modal_open: bool, menu_open: bool, codex_active: bool) {
         let visible = self.workspace.chat_visible(cx);
         // Refresh the selected Codex account periodically, even with its card closed.
         // The account view bounds requests to five minutes (30s after failure).
@@ -37,7 +37,7 @@ impl RootWidget {
         {
             cx.ui.dirty |= self.tooltips.info.content != cx.model.cache_ttl(session).details();
         }
-        if self.dialog.is_some() || self.viewer.is_some() {
+        if modal_open {
             self.tooltips.usage.dismiss();
             self.tooltips.info.dismiss();
         }
@@ -49,14 +49,13 @@ impl RootWidget {
             && self.tooltips.target == Info::Connection
             && self.tooltips.info.progress > 0.
             && self.tooltips.info.region.width > 0.
-            && self.dialog.is_none()
-            && self.viewer.is_none()
-            && self.menu.is_none();
+            && !modal_open
+            && !menu_open;
         let counter_bucket = card_visible
             .then(|| cx.model.health.counter(now))
             .flatten()
             .map(|(_, ms)| ms / COUNTER_REFRESH.as_millis());
-        let next_wake = if !cx.ui.visible || self.dialog.is_some() || self.viewer.is_some() {
+        let next_wake = if !cx.ui.visible || modal_open {
             None
         } else if card_visible && counter_bucket.is_some() {
             Some(COUNTER_REFRESH)
@@ -64,8 +63,7 @@ impl RootWidget {
             cx.model.health.next_color_wake(now)
         };
         let indeterminate = cx.ui.visible
-            && self.dialog.is_none()
-            && self.viewer.is_none()
+            && !modal_open
             && (!cx.ui.mobile || !self.workspace.show_chats || self.workspace.attachments.show)
             && (cx.model.downloads.values().any(|d| !d.status.done && d.status.total == 0)
                 || !cx.services.transfers.saving_downloads.is_empty());
@@ -83,9 +81,8 @@ impl RootWidget {
         // Quota reset / TTL text stays current when pinned, even while offline.
         // Share the existing timer; closed cards do not acquire a redraw loop.
         let timed_tooltip = cx.ui.visible
-            && self.dialog.is_none()
-            && self.viewer.is_none()
-            && self.menu.is_none()
+            && !modal_open
+            && !menu_open
             && (self.tooltips.usage.progress > 0. && self.tooltips.usage.region.width > 0.
                 || self.tooltips.info.progress > 0.
                     && self.tooltips.info.region.width > 0.
@@ -103,7 +100,7 @@ impl RootWidget {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let next_wake = if cx.ui.visible && matches!(self.dialog, Some(Dialog::CodexLogin(_))) {
+        let next_wake = if cx.ui.visible && codex_active {
             Some(next_wake.map_or(std::time::Duration::from_secs(1), |d| d.min(std::time::Duration::from_secs(1))))
         } else { next_wake };
         cx.services.wake.sync(next_wake);

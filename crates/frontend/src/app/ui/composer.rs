@@ -1,5 +1,5 @@
 use super::controls::{ButtonStyle, Controls, TextField};
-use super::{Context, Controller, DialogSpec, Event, Frame, Id, Request, Target, UiState, Widget};
+use super::{Context, Controller, Event, Frame, Id, ModalSpec, Request, SettingsTab, Target, UiState, Widget};
 use crate::{
     app::{PlatformAction, context_usage_display},
     editor::Editor,
@@ -431,7 +431,7 @@ impl Widget for QuickModels {
                 let result = cx.model.choose_model(&session, &slug);
                 cx.report(result);
             }
-            Some(ModelChoice::Configure) => cx.ui.requests.push_back(Request::Open(DialogSpec::Models)),
+            Some(ModelChoice::Configure) => cx.ui.requests.push_back(Request::Modal(ModalSpec::Settings(SettingsTab::Models))),
             _ => {}
         }
         handled

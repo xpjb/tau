@@ -671,7 +671,7 @@ impl Transcript {
                 if !c.dragged
                     && let Some(link) = cx.services.renderer.hit_link(point)
                 {
-                    cx.ui.requests.push_back(Request::Open(super::DialogSpec::Operation(super::Operation::Link(link))));
+                    cx.ui.requests.push_back(Request::Modal(super::ModalSpec::Operation(super::Operation::Link(link))));
                 }
                 child = true;
             }

@@ -10,21 +10,19 @@ use std::{
 
 mod attachments;
 pub(super) mod controls;
-mod dialogs;
-mod menu;
+pub(super) mod kit;
+pub(super) mod modal;
 mod notice;
 pub(super) mod scroll;
-mod settings;
-mod codex_login;
+pub(super) mod settings;
 pub(super) mod sidebar;
 mod tooltips;
-mod viewer;
 pub(super) use attachments::AttachmentBrowser;
-pub(super) use menu::{Choice as MenuChoice, Menu};
+pub(super) use modal::{ImageSpec, Menu, MenuChoice, Modal, ModalAction, ModalSpec, Operation, TopicEdit};
 pub(super) use notice::NoticeWidget;
+pub(crate) use settings::SettingsTab;
 pub(super) use sidebar::Sidebar;
 pub(super) use tooltips::TooltipHost;
-pub(super) use viewer::{ImageSpec, ImageViewer};
 pub(super) mod header;
 pub(super) mod message_row;
 mod timers;
@@ -33,10 +31,7 @@ mod workspace;
 pub(super) use workspace::Workspace;
 pub(super) mod composer;
 pub(super) use composer::Composer;
-mod operations;
 use controls::TextField;
-pub(super) use dialogs::{Dialog, DialogSpec, TopicEdit};
-pub(super) use operations::Operation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Id(u64);
@@ -89,6 +84,7 @@ pub(super) enum Event<'a> {
     Text(&'a str),
     Preedit(&'a str, Option<(usize, usize)>),
     Paste { target: Target, text: &'a str },
+    PasteField { field: kit::Field, text: &'a str },
     Back,
     Context(Vec2),
     Middle { pressed: bool, point: Vec2 },
@@ -152,6 +148,14 @@ impl Context<'_> {
         self.ui.paste = Some(edit);
         self.services.platform.push(PlatformAction::Paste { token });
     }
+    pub fn project_menu(&mut self, id: &str, point: Vec2) {
+        let menu = Menu::project_menu(id, point, self.model);
+        self.ui.requests.push_back(Request::Modal(ModalSpec::Menu(menu)));
+    }
+    pub fn chat_menu(&mut self, id: &str, point: Vec2) {
+        let menu = Menu::chat_menu(id, point, self.model);
+        self.ui.requests.push_back(Request::Modal(ModalSpec::Menu(menu)));
+    }
 }
 pub(super) trait Widget {
     /// Model/time advancement cannot be consumed by a sibling's input handler.
@@ -190,9 +194,7 @@ fn dispatch_children<'a>(
 }
 
 pub(super) enum Request {
-    Open(DialogSpec),
-    View(ImageSpec),
-    CloseViewer(Id),
+    Modal(ModalSpec),
     Download(crate::notice::DownloadTarget),
     Back,
     Files,
@@ -201,66 +203,20 @@ pub(super) enum Request {
     Project(String),
     NewChat,
     Tip { info: super::Info, rect: Rect },
-    Close(Id),
-    Menu(Box<Menu>),
-    CloseMenu(Id),
-    MoveMenu { owner: Id, session: String },
-    Replace { owner: Id, spec: DialogSpec },
 }
 pub(super) struct RootWidget {
     pub(super) workspace: Workspace,
-    pub(super) dialog: Option<Dialog>,
-    pub(super) viewer: Option<ImageViewer>,
-    pub(super) menu: Option<Box<Menu>>,
     pub(super) notice: NoticeWidget,
     pub(super) tooltips: TooltipHost,
 }
-#[derive(Clone, Copy)]
-enum Overlay {
-    Dialog,
-    Viewer,
-    Menu,
-}
 impl RootWidget {
-    fn overlay(&self) -> Option<Overlay> {
-        if self.dialog.is_some() {
-            Some(Overlay::Dialog)
-        } else if self.viewer.is_some() {
-            Some(Overlay::Viewer)
-        } else if self.menu.is_some() {
-            Some(Overlay::Menu)
-        } else {
-            None
-        }
-    }
-    fn overlay_widget(&self, overlay: Overlay) -> &dyn Widget {
-        match overlay {
-            Overlay::Dialog => self.dialog.as_ref().unwrap(),
-            Overlay::Viewer => self.viewer.as_ref().unwrap(),
-            Overlay::Menu => self.menu.as_deref().unwrap(),
-        }
-    }
-    fn overlay_mut(&mut self, overlay: Overlay) -> &mut dyn Widget {
-        match overlay {
-            Overlay::Dialog => self.dialog.as_mut().unwrap(),
-            Overlay::Viewer => self.viewer.as_mut().unwrap(),
-            Overlay::Menu => self.menu.as_deref_mut().unwrap(),
-        }
-    }
-
     pub fn editor(&mut self, focus: Option<Target>) -> Option<&mut TextField> {
-        if let Some(dialog) = &mut self.dialog {
-            return dialog.field(focus?);
-        }
         if focus == Some(self.workspace.chat.composer.field.control.target) {
             return Some(&mut self.workspace.chat.composer.field);
         }
         self.workspace.chat.code.view.as_mut()?.search.as_mut().filter(|f| Some(f.control.target) == focus)
     }
     pub fn editor_ref(&self, focus: Option<Target>) -> Option<&TextField> {
-        if let Some(dialog) = &self.dialog {
-            return dialog.field_ref(focus?);
-        }
         if focus == Some(self.workspace.chat.composer.field.control.target) {
             return Some(&self.workspace.chat.composer.field);
         }
@@ -271,16 +227,7 @@ impl Widget for RootWidget {
     fn update(&mut self, dt: f32, cx: &mut Context<'_>) {
         self.workspace.chat.code.code_tick(dt, cx);
         self.workspace.update(dt, cx);
-        if let Some(dialog) = &mut self.dialog {
-            dialog.update(dt, cx);
-        }
-        if let Some(viewer) = &mut self.viewer {
-            viewer.update(dt, cx);
-        }
-        if let Some(menu) = &mut self.menu {
-            menu.update(dt, cx);
-        }
-        let visible = self.overlay().is_none();
+        let visible = !cx.ui.covered && cx.ui.menu_chat.is_none() && cx.ui.menu_section.is_none();
         if visible {
             self.notice.update(dt, cx);
         } else {
@@ -299,17 +246,10 @@ impl Widget for RootWidget {
         }
     }
     fn owns(&self, target: Target, model: &Controller, ui: &UiState) -> bool {
-        if let Some(overlay) = self.overlay() {
-            return self.overlay_widget(overlay).owns(target, model, ui);
-        }
         self.notice.owns(target, model, ui) || self.workspace.owns(target, model, ui)
     }
 
     fn handle_event(&mut self, event: &Event<'_>, cx: &mut Context<'_>) -> bool {
-        if let Some(overlay) = self.overlay() {
-            self.overlay_mut(overlay).handle_event(event, cx);
-            return true; // Opaque/modal input boundary, including consumed-without-action.
-        }
         if self.notice.dispatch(event, cx) || self.tooltips.dispatch(event, cx) {
             return true;
         }
@@ -359,9 +299,7 @@ impl Widget for RootWidget {
             self.tooltips.info.dismiss();
         }
         self.notice.hide();
-        if let Some(overlay) = self.overlay() {
-            frame.visit(frame.bounds, self.overlay_mut(overlay), cx);
-        } else {
+        if !cx.ui.covered {
             self.tooltips.visit_perframe(frame, cx);
             self.notice.visit_perframe(frame, cx);
         }
