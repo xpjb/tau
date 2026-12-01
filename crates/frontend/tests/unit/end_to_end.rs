@@ -168,12 +168,7 @@ async fn real_native_daemon_chat_queue_upload_settings_fork_and_client_restart()
     c.draft("queued café 😀".repeat(4096)).unwrap();
     c.send_prompt().unwrap();
     let queued_request = c.selected().unwrap().local.pending.last().unwrap().request.id.clone();
-    until(&mut c, |c| {
-        let feed = &c.selected().unwrap().feed;
-        feed.queue.requests.first().is_some_and(|q| q.request_id == queued_request)
-            && !feed.incomplete.contains(&format!("queued:{queued_request}"))
-    })
-    .await;
+    until(&mut c, |c| c.selected().unwrap().feed.queue.requests.first().is_some_and(|q| q.request_id == queued_request)).await;
     let queued = c.selected().unwrap().feed.queue.requests[0].clone();
     let generation = c.selected().unwrap().feed.generation.clone();
     c.control(ClientCommand::QueueControl {
@@ -480,7 +475,7 @@ async fn files_download_over_single_quic_connection_with_sha256_and_resume() {
     let store = Store::open(root.path().join("local")).unwrap();
     store.put("", "settings", &Settings { server_url: format!("http://{address}") }).unwrap();
     let mut c = Controller::new(store, Arc::new(|| {})).unwrap();
-    until(&mut c, |c| c.epoch.is_some() && c.content_authorized()).await;
+    until(&mut c, |c| c.epoch.is_some()).await;
     assert_eq!(blob_reads.load(Ordering::SeqCst), 0, "Connecting must not read any files");
     for entry in ["entry?escaped", "second"] {
         let target = c.download("chat/escaped", entry, 50_000_000).unwrap();

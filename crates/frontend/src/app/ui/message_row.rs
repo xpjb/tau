@@ -60,7 +60,6 @@ impl ItemId {
         if let Some(id) = self.root(chat) {
             for id in std::iter::once(id).chain(feed.children.get(id).into_iter().flatten().map(String::as_str)) {
                 feed.event(id).hash(&mut hash);
-                feed.bodies.get(id).hash(&mut hash);
                 feed.block_states.get(id).map(|s| s.as_str()).hash(&mut hash);
             }
         }
@@ -146,8 +145,8 @@ impl Section {
     fn new(key: String) -> Self {
         Self { key: format!("{key}:text"), heading: Disclosure::new(key), top: 0., height: 0., visible: false }
     }
-    fn measure(&mut self, source: &str, length: u64, missing: bool, limited: bool, width: f32, top: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
-        self.visible = length > 0 || !source.is_empty() || missing;
+    fn measure(&mut self, source: &str, length: u64, limited: bool, width: f32, top: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
+        self.visible = length > 0 || !source.is_empty();
         if !self.visible { return top; }
         let large = length > 1200 || source.bytes().filter(|b| *b == b'\n').count() >= 16;
         let open = !large || model.chats[session].local.expansion.get(&self.heading.key).copied().unwrap_or(false);
@@ -156,8 +155,7 @@ impl Section {
         self.top = top + self.heading.height(s);
         self.height = 0.;
         if open {
-            let mut text = if missing && source.is_empty() { "Loading…".into() } else { code(source) };
-            if missing && !source.is_empty() { text.push_str("\n\n[More output is loading.]"); }
+            let mut text = code(source);
             if limited { text.push_str("\n\n[Preview limited. Fetch the complete message with Copy.]"); }
             self.height = renderer.message_height(&format!("{session}/{}", self.key), &text, width, 12. / 0.9 * s) + 6. * s;
         }
@@ -206,14 +204,11 @@ impl ToolView {
         let mut top = 28. * s;
         if self.open {
             let output = results.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n");
-            let length = results.iter().map(|e| feed.bodies.get(&e.id).map_or(e.text.len() as u64, |b| b.length())).sum();
-            let missing = results.iter().any(|e| feed.bodies.get(&e.id).is_some_and(|b| b.missing()));
-            let limited = results.iter().any(|e| feed.bodies.get(&e.id).is_some_and(|b| b.limited));
+            let length = results.iter().map(|e| e.body_bytes.unwrap_or(e.text.len() as u64)).sum();
+            let limited = results.iter().any(|e| e.body_bytes.is_some());
             let input = if e.role == EventRole::Tool { String::new() } else { e.text.clone() };
-            let input_body = (e.role != EventRole::Tool).then(|| feed.bodies.get(id)).flatten();
-            let input_length = input_body.map_or(input.len() as u64, |b| b.length());
-            let input_missing = input_body.is_some_and(|b| b.missing());
-            let input_limited = input_body.is_some_and(|b| b.limited);
+            let input_length = if e.role == EventRole::Tool { 0 } else { e.body_bytes.unwrap_or(input.len() as u64) };
+            let input_limited = e.role != EventRole::Tool && e.body_bytes.is_some();
             self.input.heading.label = "Input".into();
             let label = if error { "Error" } else { "Output" };
             let key = format!("tool:{id}:{label}");
@@ -222,8 +217,8 @@ impl ToolView {
             }
             self.output.heading.label = label.into();
             self.output.heading.error = error;
-            top = self.input.measure(&input, input_length, input_missing, input_limited, width, top, session, model, renderer, s);
-            top = self.output.measure(&output, length, missing, limited, width, top, session, model, renderer, s);
+            top = self.input.measure(&input, input_length, input_limited, width, top, session, model, renderer, s);
+            top = self.output.measure(&output, length, limited, width, top, session, model, renderer, s);
         }
         top + 8. * s
     }
@@ -303,7 +298,6 @@ impl MessageRow {
         let header = event.is_none_or(|e| e.role == EventRole::System || e.is_error || e.error_message.is_some());
         let mut source = match &m.body {
             MessageBody::Remote(id) => display_body(chat, id, self.item.sender(chat) == EventRole::User),
-            MessageBody::Queue(id) if chat.feed.bodies.get(&format!("queued:{id}")).is_some_and(|b| b.missing()) => "Loading…".into(),
             _ => literal(m.text(&chat.feed, &chat.local)),
         };
         if m.event.is_none()
@@ -502,14 +496,7 @@ impl App {
 
 fn display_body(chat: &Chat, id: &str, user: bool) -> String {
     let e = chat.feed.event(id).unwrap();
-    let body = chat.feed.bodies.get(id);
-    let mut source = if e.attachment.is_none() && body.is_some_and(|b| b.missing()) {
-        "Loading…".into()
-    } else if user {
-        literal(&e.text)
-    } else {
-        e.text.clone()
-    };
+    let mut source = if user { literal(&e.text) } else { e.text.clone() };
     if let Some(error) = e.error_message.as_deref().filter(|s| !s.is_empty()) {
         if !source.is_empty() { source.push_str("\n\n"); }
         source.push_str(&literal(error));
@@ -517,7 +504,7 @@ fn display_body(chat: &Chat, id: &str, user: bool) -> String {
             source.push_str("\n\n[Sign in to Codex](tau:codex-login)");
         }
     }
-    if body.is_some_and(|b| b.limited) {
+    if e.body_bytes.is_some() {
         source.push_str("\n\n[Preview limited. Fetch the complete message with Copy.]");
     }
     source
@@ -583,7 +570,7 @@ fn message_actions(chat: &Chat, id: &MessageId, session: &str) -> Vec<(String, M
     }
     let mut actions = vec![("Copy text".into(), MenuChoice::Copy(copied))];
     if let Some(e) = m.event.as_deref().and_then(|id| feed.event(id)) {
-        if matches!(m.body, MessageBody::Remote(_)) && feed.incomplete.contains(&e.id) {
+        if matches!(m.body, MessageBody::Remote(_)) && e.body_bytes.is_some() {
             actions = vec![("Fetch complete message to copy".into(), MenuChoice::CopyDetails(session.into(), vec![e.id.clone()]))];
         }
         if e.error_message.as_deref().is_some_and(crate::feed::codex_sign_in_error) {
@@ -596,10 +583,8 @@ fn message_actions(chat: &Chat, id: &MessageId, session: &str) -> Vec<(String, M
         if m.intent.is_some() { return actions; }
         let state = &feed.queue;
         let (index, q) = state.requests.iter().enumerate().find(|(_, q)| &q.request_id == qid).unwrap();
-        let complete = !feed.incomplete.contains(&format!("queued:{qid}"));
-        if !complete { actions.clear(); }
         if state.available {
-            if complete { actions.push(("Edit".into(), MenuChoice::EditQueue(qid.clone(), q.revision, q.text.clone()))); }
+            actions.push(("Edit".into(), MenuChoice::EditQueue(qid.clone(), q.revision, q.text.clone())));
             actions.push(("Delete".into(), MenuChoice::Queue(QueueOperation::Delete { request_id: qid.clone(), revision: q.revision })));
             actions.push(("Run through here, then pause".into(), MenuChoice::Queue(QueueOperation::Prefix { run_id: state.run_id.clone(), requests: state.requests[..=index].iter().map(|q| QueueRef { request_id: q.request_id.clone(), revision: q.revision }).collect(), boundary: "turn".into() })));
         }

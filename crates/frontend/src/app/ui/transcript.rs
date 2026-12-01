@@ -162,17 +162,12 @@ impl App {
     pub(super) fn remember_scroll(&mut self) {
         let follow = !self.transcript.scroll.moving()
             && self.transcript.autoscroll.is_none()
-            && !self.controller.selected().is_some_and(|chat| chat.feed.after)
             && self.transcript.scroll.max - self.transcript.scroll.value < self.ui.scale;
         self.transcript.reading = Reading::Position(self.transcript.position(follow).unwrap_or_default());
         self.checkpoint_transcript();
     }
     pub(super) fn tail_transcript(&mut self) {
         self.transcript.cancel();
-        if self.controller.selected().is_some_and(|chat| chat.feed.after) {
-            let result = self.controller.latest();
-            self.report(result);
-        }
         self.transcript.reading = Reading::Position(Position { follow: true, ..Position::default() });
         self.transcript.scroll.value = self.transcript.scroll.max;
         self.checkpoint_transcript();

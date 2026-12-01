@@ -198,7 +198,7 @@ impl App {
                 let lw = self.services.renderer.label_width(label, 12. * s, false).min(width - 16. * s);
                 self.services.renderer.ellipsized_label(layer, label, Rect::new(x + (width - lw) / 2., pr.y + 118. * s, lw, 20. * s), 12. * s, color(0x9eaebd), false, false, pclip);
                 if !cached
-                    && self.controller.content_authorized()
+                    && self.controller.epoch.is_some()
                     && !self.controller.downloads.contains_key(&key)
                     && let Err(error) = self.controller.download(session, entry, 10_000_000)
                 {

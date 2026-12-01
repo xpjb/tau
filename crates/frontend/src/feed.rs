@@ -45,13 +45,10 @@ pub struct Feed {
     pub events: BTreeMap<u64, Event>,
     by_id: HashMap<String, u64>,
     pub queue: QueueState,
-    pub bodies: HashMap<String, crate::replica::Body>,
-    pub incomplete: HashSet<String>,
     pub block_states: HashMap<String, ToolState>,
     pub parents: HashMap<String, String>,
     pub children: HashMap<String, Vec<String>>,
     pub before: Option<u64>,
-    pub after: bool,
     pub synchronized: bool,
     pub loading: bool,
     pub opening: bool,
@@ -63,9 +60,6 @@ impl Feed {
     /// or executing anything. Receipt/content evidence remains in LocalChat.
     pub fn reconcile(&mut self, local: &crate::store::LocalChat) {
         use crate::store::Delivery;
-        let prompts = local.pending.iter().filter(|p|
-            matches!(p.request.command, ClientCommand::Prompt { .. }) && p.status != Delivery::Rejected)
-            .map(|p| (p.request.id.as_str(), p)).collect::<HashMap<_, _>>();
         let mut order = Vec::new();
         let mut messages = HashMap::new();
         let mut requests = HashSet::new();
@@ -73,15 +67,14 @@ impl Feed {
         for e in self.events.values() {
             if e.attachment.is_none() && e.error_message.is_none() && !e.is_error
                 && (e.kind == EventKind::Hidden || matches!(e.kind, EventKind::Thinking | EventKind::Text)
-                    && e.text.is_empty() && !self.incomplete.contains(&e.id)) { continue; }
+                    && e.text.is_empty() && e.body_bytes.is_none()) { continue; }
             if e.attachment.is_none() && e.role == EventRole::Tool && self.parents.contains_key(&e.id) { continue; }
             let request = e.origin.request_id.as_deref()
                 .filter(|_| e.role == EventRole::User && e.kind == EventKind::Text && e.attachment.is_none());
             if request.is_some_and(|id| !requests.insert(id.to_owned())) { continue; }
-            let intent = request.filter(|_| self.incomplete.contains(&e.id)).and_then(|id| prompts.get(id));
             insert(request.map_or_else(|| MessageId::Event(e.id.clone()), |id| MessageId::Request(id.into())), Message {
-                event: Some(e.id.clone()), queue: None, intent: intent.map(|p| p.request.id.clone()),
-                body: intent.map_or_else(|| MessageBody::Remote(e.id.clone()), |p| MessageBody::Local(p.request.id.clone())),
+                event: Some(e.id.clone()), queue: None, intent: None,
+                body: MessageBody::Remote(e.id.clone()),
             });
         }
         let represented = |id: &str| requests.contains(id) || self.queue.requests.iter().any(|q| q.request_id == id);
@@ -102,12 +95,10 @@ impl Feed {
             if requests.contains(&q.request_id) { continue; }
             let pending = local.pending.iter().rev().find(|p| targets(p, q)
                 && matches!(p.status, Delivery::Sending | Delivery::Unconfirmed | Delivery::Accepted));
-            let original = self.incomplete.contains(&format!("queued:{}", q.request_id))
-                .then(|| prompts.get(q.request_id.as_str())).flatten().copied();
             let editing = pending.filter(|p| matches!(p.request.command, ClientCommand::QueueControl { operation: QueueOperation::Edit { .. }, .. }));
             insert(MessageId::Request(q.request_id.clone()), Message {
-                event: None, queue: Some(q.request_id.clone()), intent: pending.or(original).map(|p| p.request.id.clone()),
-                body: editing.or(original).map_or_else(|| MessageBody::Queue(q.request_id.clone()), |p| MessageBody::Local(p.request.id.clone())),
+                event: None, queue: Some(q.request_id.clone()), intent: pending.map(|p| p.request.id.clone()),
+                body: editing.map_or_else(|| MessageBody::Queue(q.request_id.clone()), |p| MessageBody::Local(p.request.id.clone())),
             });
         }
         self.children.clear();
@@ -131,6 +122,47 @@ impl Feed {
         self.by_id.get(id).and_then(|n| self.events.get(n))
     }
 
+    pub fn copy_ready(&self, ids: &[String]) -> Result<std::result::Result<String, Vec<String>>> {
+        ensure!(ids.len() <= 4096, "Copy fewer than 4097 sections at a time");
+        let mut seen = HashSet::new();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect();
+        let mut missing = Vec::new();
+        for &id in &ids {
+            let Some(e) = self.event(id) else { continue; };
+            if e.body_bytes.is_some() { missing.push(e.id.clone()); }
+            for child_id in self.children.get(id).into_iter().flatten() {
+                if let Some(child) = self.event(child_id) && child.body_bytes.is_some() {
+                    missing.push(child.id.clone());
+                }
+            }
+        }
+        if !missing.is_empty() { return Ok(Err(missing)); }
+        let mut parts = Vec::new();
+        for &id in &ids {
+            let Some(e) = self.event(id) else { continue; };
+            if e.kind == EventKind::Text && e.role != EventRole::Tool {
+                parts.push(message_text(e));
+            } else if e.kind == EventKind::Thinking && e.role != EventRole::Tool {
+                if !e.text.is_empty() { parts.push(format!("Thinking\n{}", e.text)); }
+            } else {
+                let mut tool = format!("Tool · {}", e.tool_name.as_deref().unwrap_or("tool"));
+                if e.role != EventRole::Tool && !e.text.is_empty() { tool.push_str(&format!("\nInput\n{}", e.text)); }
+                let orphan = [e];
+                let child_events: Vec<&Event> = self.children.get(id).into_iter().flatten().filter_map(|c| self.event(c)).collect();
+                let results: &[&Event] = if !child_events.is_empty() { child_events.as_slice() } else if e.role == EventRole::Tool { &orphan } else { &[] };
+                for result in results {
+                    if result.kind == EventKind::Text && !result.text.is_empty() {
+                        tool.push_str(&format!("\n{}\n{}", if result.is_error { "Error" } else { "Output" }, result.text));
+                    }
+                }
+                parts.push(tool);
+            }
+        }
+        let text = parts.join("\n\n");
+        ensure!(text.len() <= 64 * 1024 * 1024, "Clipboard output exceeds 64 MiB; copy fewer sections");
+        Ok(Ok(text))
+    }
+
     pub(crate) fn native_view(&mut self, view: crate::replica::View) -> Result<Vec<String>> {
         let mut ids = HashSet::new();
         let mut orders = HashSet::new();
@@ -138,13 +170,14 @@ impl Feed {
             view.events.iter().all(|e| !e.id.is_empty() && ids.insert(e.id.as_str()) && orders.insert(e.order)),
             "Duplicate native event identity/order"
         );
-        let delivered = view.delivered.clone();
+        let delivered: Vec<String> = view.events.iter()
+            .filter(|e| e.role == EventRole::User && e.phase == EventPhase::Saved)
+            .filter_map(|e| e.origin.request_id.clone())
+            .collect();
         self.events.clear();
         self.by_id.clear();
         self.loading = false;
         self.synchronized = true;
-        self.bodies = view.bodies;
-        self.incomplete = view.incomplete;
         self.block_states = view.states;
         self.parents = view.parents;
         for event in view.events {
@@ -154,7 +187,6 @@ impl Feed {
         self.generation = view.generation;
         self.sequence = view.sequence;
         self.before = view.before;
-        self.after = view.after;
         self.queue = view.queue;
         self.revision += 1;
         Ok(delivered)

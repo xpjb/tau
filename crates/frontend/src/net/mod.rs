@@ -64,22 +64,15 @@ pub enum Event {
     Disconnected(String),
     Fatal(String),
     NotSent(String, String),
-    ContentFailed { detail: String, connection: bool },
     Prepared { epoch: u64, id: String, result: Result<String, String>, retryable: bool },
     Download { key: String, status: tau_net::TransferStatus, path: PathBuf },
-}
-
-enum SyncCmd {
-    Reset,
-    RefreshChat { scope: String },
-    History { scope: String, before_order: u64 },
-    FetchBody { scope: String, event_id: String },
 }
 
 pub struct Network {
     tx: mpsc::Sender<Command>,
     plan_tx: watch::Sender<SyncPlan>,
-    sync_tx: mpsc::Sender<SyncCmd>,
+    history_tx: mpsc::Sender<(String, u64)>,
+    sync_wake: Arc<tokio::sync::Notify>,
     files_tx: watch::Sender<Option<files::FileInterest>>,
     index_tx: watch::Sender<Option<files::IndexInterest>>,
     pub events: EventReceiver,
@@ -103,10 +96,12 @@ impl Network {
         let (index_updates, file_index) = watch::channel(None);
         let (tx, rx) = mpsc::channel(64);
         let (plan_tx, plan_rx) = watch::channel(SyncPlan::default());
-        let (sync_tx, sync_rx) = mpsc::channel(32);
+        let (history_tx, history_rx) = mpsc::channel(16);
+        let sync_wake = Arc::new(tokio::sync::Notify::new());
         let (files_tx, files_rx) = watch::channel(None);
         let (index_tx, index_rx) = watch::channel(None);
         let (sink, incoming) = mailbox::channel(wake);
+        let worker_wake = sync_wake.clone();
 
         std::thread::Builder::new()
             .name("tau-network".into())
@@ -118,7 +113,7 @@ impl Network {
                 {
                     Ok(rt) => rt.block_on(run(
                         settings, rx, sink, cache, replica_tx, file_updates, index_updates,
-                        plan_rx, sync_rx, files_rx, index_rx, crash_root,
+                        plan_rx, history_rx, worker_wake, files_rx, index_rx, crash_root,
                     )),
                     Err(_) => {
                         sink.send(Event::Fatal("Cannot start network runtime".into()));
@@ -127,7 +122,7 @@ impl Network {
             })
             .expect("start network thread");
 
-        Self { tx, plan_tx, sync_tx, files_tx, index_tx, events: incoming, replicas, files, file_index }
+        Self { tx, plan_tx, history_tx, sync_wake, files_tx, index_tx, events: incoming, replicas, files, file_index }
     }
 
     pub fn send(&self, command: Command) -> Result<()> {
@@ -138,6 +133,10 @@ impl Network {
         self.plan_tx.send(plan).map_err(|_| ConnectionUnavailable.into())
     }
 
+    pub fn wake_sync(&self) {
+        self.sync_wake.notify_one();
+    }
+
     pub fn view_files(&self, interest: Option<files::FileInterest>) -> Result<()> {
         self.files_tx.send(interest).map_err(|_| ConnectionUnavailable.into())
     }
@@ -146,24 +145,10 @@ impl Network {
         self.index_tx.send(interest).map_err(|_| ConnectionUnavailable.into())
     }
 
-    pub fn reset_replica(&self) -> Result<()> {
-        self.sync_tx.try_send(SyncCmd::Reset).map_err(|_| ConnectionUnavailable.into())
-    }
-
-    pub fn refresh_chat(&self, scope: String) -> Result<()> {
-        self.sync_tx.try_send(SyncCmd::RefreshChat { scope }).map_err(|_| ConnectionUnavailable.into())
-    }
-
     pub fn history(&self, scope: String, before_order: u64) -> Result<()> {
-        self.sync_tx
-            .try_send(SyncCmd::History { scope, before_order })
+        self.history_tx
+            .try_send((scope, before_order))
             .map_err(|_| anyhow::anyhow!("History queue is unavailable or busy; try again"))
-    }
-
-    pub fn fetch_body(&self, scope: String, event_id: String) -> Result<()> {
-        self.sync_tx
-            .try_send(SyncCmd::FetchBody { scope, event_id })
-            .map_err(|_| ConnectionUnavailable.into())
     }
 }
 
@@ -171,10 +156,10 @@ impl Network {
 pub(crate) mod test_mailbox {
     use super::*;
     pub(crate) struct Mailbox {
-        events: EventSender,
+        _events: EventSender,
         _commands: mpsc::Receiver<Command>,
         _plan: watch::Receiver<SyncPlan>,
-        _sync: mpsc::Receiver<SyncCmd>,
+        _history: mpsc::Receiver<(String, u64)>,
         _replicas: mpsc::Sender<ReplicaNotice>,
         _files: watch::Sender<Option<Arc<files::FileUpdate>>>,
         _index: watch::Sender<Option<Arc<files::IndexUpdate>>>,
@@ -183,21 +168,21 @@ pub(crate) mod test_mailbox {
     }
     impl Mailbox {
         pub fn new(wake: Wake) -> (Network, Self) {
-            let (events, incoming) = mailbox::channel(wake);
+            let (_events, incoming) = mailbox::channel(wake);
             let (tx, _commands) = mpsc::channel(64);
             let (plan_tx, _plan) = watch::channel(SyncPlan::default());
-            let (sync_tx, _sync) = mpsc::channel(32);
+            let (history_tx, _history) = mpsc::channel(16);
+            let sync_wake = Arc::new(tokio::sync::Notify::new());
             let (_replicas, replicas) = mpsc::channel(32);
             let (_files, files) = watch::channel(None);
             let (_index, file_index) = watch::channel(None);
             let (files_tx, _files_rx) = watch::channel(None);
             let (index_tx, _index_rx) = watch::channel(None);
             (
-                Network { tx, plan_tx, sync_tx, files_tx, index_tx, events: incoming, replicas, files, file_index },
-                Self { events, _commands, _plan, _sync, _replicas, _files, _index, _files_rx, _index_rx },
+                Network { tx, plan_tx, history_tx, sync_wake, files_tx, index_tx, events: incoming, replicas, files, file_index },
+                Self { _events, _commands, _plan, _history, _replicas, _files, _index, _files_rx, _index_rx },
             )
         }
-        pub fn send(&self, event: Event) -> bool { self.events.send(event) }
     }
 }
 
@@ -220,7 +205,8 @@ async fn run(
     file_updates: watch::Sender<Option<Arc<files::FileUpdate>>>,
     index_updates: watch::Sender<Option<Arc<files::IndexUpdate>>>,
     plan_rx: watch::Receiver<SyncPlan>,
-    sync_rx: mpsc::Receiver<SyncCmd>,
+    history_rx: mpsc::Receiver<(String, u64)>,
+    sync_wake: Arc<tokio::sync::Notify>,
     files_rx: watch::Receiver<Option<files::FileInterest>>,
     index_rx: watch::Receiver<Option<files::IndexInterest>>,
     crash_root: Option<PathBuf>,
@@ -241,13 +227,12 @@ async fn run(
     };
 
     let (ready_tx, ready_rx) = watch::channel::<Option<files::ActivePeer>>(None);
-    let gaps = Arc::new((std::sync::Mutex::new(HashMap::<String, u64>::new()), tokio::sync::Notify::new()));
 
     let mut bg = tokio::task::JoinSet::new();
     bg.spawn(files::watch_files(ready_rx.clone(), file_updates, events.wake.clone(), files_rx));
     bg.spawn(files::watch_index(ready_rx.clone(), index_updates, events.wake.clone(), index_rx));
     if let Some(cache) = cache.clone() {
-        bg.spawn(run_sync_worker(cache, ready_rx.clone(), plan_rx, sync_rx, gaps.clone(), replica_tx.clone(), events.wake.clone()));
+        bg.spawn(run_sync_worker(cache, ready_rx.clone(), plan_rx, history_rx, sync_wake.clone(), replica_tx.clone(), events.wake.clone()));
     }
 
     let mut epoch = 0u64;
@@ -302,7 +287,6 @@ async fn run(
                 cache.configure(&lineage)?;
                 cache.reset_connection();
             }
-            gaps.0.lock().unwrap().clear();
             let (out_tx, mut out_rx) = mpsc::channel::<ControlClient>(64);
             let (pri_tx, mut pri_rx) = mpsc::channel::<ControlClient>(16);
             let mut writer_task = tokio::task::JoinSet::new();
@@ -415,10 +399,7 @@ async fn run(
                                 if let Some(cache) = &cache {
                                     match cache.apply_live(&session_id, head_seq, live_events, removed) {
                                         DeltaOutcome::Applied => (events.wake)(),
-                                        DeltaOutcome::Gap => {
-                                            gaps.0.lock().unwrap().entry(session_id).and_modify(|s| *s = (*s).max(head_seq)).or_insert(head_seq);
-                                            gaps.1.notify_one();
-                                        }
+                                        DeltaOutcome::Gap => sync_wake.notify_one(),
                                     }
                                 }
                             }
@@ -428,10 +409,7 @@ async fn run(
                                     let sid = session_id.clone();
                                     match tokio::task::spawn_blocking(move || c.apply_delta(&sid, prev_seq, head_seq, delta_events, removed, queue)).await {
                                         Ok(Ok(DeltaOutcome::Applied)) => (events.wake)(),
-                                        Ok(Ok(DeltaOutcome::Gap)) => {
-                                            gaps.0.lock().unwrap().entry(session_id).and_modify(|s| *s = (*s).max(head_seq)).or_insert(head_seq);
-                                            gaps.1.notify_one();
-                                        }
+                                        Ok(Ok(DeltaOutcome::Gap)) => sync_wake.notify_one(),
                                         Ok(Err(error)) => {
                                             let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error });
                                             (events.wake)();
@@ -503,8 +481,8 @@ async fn run_sync_worker(
     cache: Cache,
     mut ready: watch::Receiver<Option<files::ActivePeer>>,
     mut plan_rx: watch::Receiver<SyncPlan>,
-    mut sync_rx: mpsc::Receiver<SyncCmd>,
-    gaps: Arc<(std::sync::Mutex<HashMap<String, u64>>, tokio::sync::Notify)>,
+    mut history_rx: mpsc::Receiver<(String, u64)>,
+    sync_wake: Arc<tokio::sync::Notify>,
     notices: mpsc::Sender<ReplicaNotice>,
     wake: Wake,
 ) {
@@ -518,45 +496,22 @@ async fn run_sync_worker(
     let mut in_flight = std::collections::HashSet::<String>::new();
     let mut bodies_in_flight = std::collections::HashSet::<(String, String)>::new();
     let mut resync_needed = std::collections::HashSet::<String>::new();
-    let mut synced_live = std::collections::HashSet::<String>::new();
-    let mut latest_seq = HashMap::<String, u64>::new();
-
-    let spawn_chat_sync = |tasks: &mut tokio::task::JoinSet<TaskDone>,
-                           in_flight: &mut std::collections::HashSet<String>,
-                           resync_needed: &mut std::collections::HashSet<String>,
-                           conn: Connection,
-                           cache: Cache,
-                           scope: String,
-                           notices: mpsc::Sender<ReplicaNotice>,
-                           wake: Wake| {
-        if !in_flight.insert(scope.clone()) {
-            resync_needed.insert(scope);
-            return;
-        }
-        tasks.spawn(async move {
-            let since = cache.head_seq(&scope);
-            let res = sync_one_chat(&conn, &cache, &scope, since).await;
-            match res {
-                Ok(()) => (wake)(),
-                Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
-            }
-            TaskDone::Chats(vec![scope])
-        });
-    };
 
     loop {
-        let mut trigger_plan = false;
-        let mut cmd: Option<SyncCmd> = None;
-        let mut finished: Vec<String> = Vec::new();
+        let mut check_plan = false;
+        let mut history: Option<(String, u64)> = None;
         tokio::select! {
-            r = ready.changed() => { if r.is_err() { break; } synced_live.clear(); in_flight.clear(); bodies_in_flight.clear(); resync_needed.clear(); latest_seq.clear(); active_tasks.abort_all(); trigger_plan = true; }
-            r = plan_rx.changed() => { if r.is_err() { break; } plan = plan_rx.borrow_and_update().clone(); trigger_plan = true; }
-            c = sync_rx.recv() => { match c { Some(c) => cmd = Some(c), None => break } }
-            _ = gaps.1.notified() => {}
+            r = ready.changed() => { if r.is_err() { break; } in_flight.clear(); bodies_in_flight.clear(); resync_needed.clear(); active_tasks.abort_all(); check_plan = true; }
+            r = plan_rx.changed() => { if r.is_err() { break; } plan = plan_rx.borrow_and_update().clone(); check_plan = true; }
+            h = history_rx.recv() => { match h { Some(h) => history = Some(h), None => break } }
+            _ = sync_wake.notified() => { check_plan = true; }
             res = active_tasks.join_next(), if !active_tasks.is_empty() => {
                 if let Some(Ok(done)) = res {
                     match done {
-                        TaskDone::Chats(scopes) => finished = scopes,
+                        TaskDone::Chats(scopes) => {
+                            for scope in scopes { in_flight.remove(&scope); }
+                            check_plan = true;
+                        }
                         TaskDone::Body(scope, event_id) => { bodies_in_flight.remove(&(scope, event_id)); }
                         TaskDone::None => {}
                     }
@@ -564,153 +519,88 @@ async fn run_sync_worker(
             }
         }
 
-        for scope in &finished {
-            in_flight.remove(scope);
-        }
-
-        let gap_batch: Vec<(String, u64)> = gaps.0.lock().unwrap().drain().collect();
-        for (scope, head_seq) in &gap_batch {
-            let entry = latest_seq.entry(scope.clone()).or_insert(0);
-            *entry = (*entry).max(*head_seq);
-        }
-
         let Some(peer) = ready.borrow().clone() else { continue; };
 
-        for scope in finished {
-            let needs_followup = resync_needed.remove(&scope)
-                || latest_seq.get(&scope).is_some_and(|&seq| seq > cache.head_seq(&scope));
-            let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
-                || plan.background.iter().any(|(id, _, _)| id == &scope);
-            if needs_followup && interested {
-                spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
-            }
+        if let Some((scope, before_order)) = history {
+            let (conn, cache, notices, wake) = (peer.conn.clone(), cache.clone(), notices.clone(), wake.clone());
+            active_tasks.spawn(async move {
+                let res = async {
+                    let mut stream = conn.open(StreamKind::Sync).await?;
+                    stream.send_json(&SyncRequest::History { session_id: scope.clone(), before_order, limit: MAX_HISTORY_PAGE }).await?;
+                    stream.finish()?;
+                    match stream.recv_json::<SyncReply>().await?.context("Empty history reply")? {
+                        SyncReply::History { events, before_order, .. } => {
+                            let (c, s) = (cache.clone(), scope.clone());
+                            tokio::task::spawn_blocking(move || c.apply_history(&s, events, before_order)).await??;
+                            Ok::<_, anyhow::Error>(())
+                        }
+                        SyncReply::Error { message } => bail!("{message}"),
+                        _ => bail!("Unexpected history reply"),
+                    }
+                }.await;
+                match res {
+                    Ok(()) => (wake)(),
+                    Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope, error }).await; (wake)(); }
+                }
+                TaskDone::None
+            });
         }
 
-        for (scope, head_seq) in gap_batch {
-            let interested = plan.active.as_ref().is_some_and(|(id, _, _, _)| id == &scope)
-                || plan.background.iter().any(|(id, _, _)| id == &scope);
-            if interested && (!cache.is_synced(&scope) || cache.head_seq(&scope) < head_seq) {
-                spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
-            }
-        }
-
-        if let Some(c) = cmd {
-            match c {
-                SyncCmd::Reset => {
-                    active_tasks.abort_all();
-                    in_flight.clear();
-                    bodies_in_flight.clear();
-                    resync_needed.clear();
-                    synced_live.clear();
-                    trigger_plan = true;
-                }
-                SyncCmd::RefreshChat { scope } => {
-                    spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), scope, notices.clone(), wake.clone());
-                }
-                SyncCmd::History { scope, before_order } => {
-                    let conn = peer.conn.clone();
-                    let cache = cache.clone();
-                    let notices = notices.clone();
-                    let wake = wake.clone();
+        if check_plan {
+            let needs_sync = |id: &str, server_seq: u64| !cache.is_synced(id) || server_seq > cache.head_seq(id);
+            if let Some((active_id, server_seq)) = &plan.active
+                && (resync_needed.remove(active_id) || needs_sync(active_id, *server_seq))
+            {
+                if !in_flight.insert(active_id.clone()) {
+                    resync_needed.insert(active_id.clone());
+                } else {
+                    let (conn, cache, scope, notices, wake) = (peer.conn.clone(), cache.clone(), active_id.clone(), notices.clone(), wake.clone());
                     active_tasks.spawn(async move {
+                        let since = cache.head_seq(&scope);
                         let res = async {
                             let mut stream = conn.open(StreamKind::Sync).await?;
-                            stream.send_json(&SyncRequest::History { session_id: scope.clone(), before_order, limit: MAX_HISTORY_PAGE }).await?;
+                            stream.send_json(&SyncRequest::Chat { session_id: scope.clone(), since_seq: since, limit: DEFAULT_TAIL_LIMIT }).await?;
                             stream.finish()?;
-                            match stream.recv_json::<SyncReply>().await?.context("Empty history reply")? {
-                                SyncReply::History { events, before_order, .. } => {
+                            match stream.recv_json::<SyncReply>().await?.context("Sync stream closed")? {
+                                SyncReply::Chat(chat) => {
                                     let c = cache.clone();
-                                    let s = scope.clone();
-                                    tokio::task::spawn_blocking(move || c.apply_history(&s, events, before_order)).await??;
+                                    tokio::task::spawn_blocking(move || c.apply_sync(chat)).await??;
                                     Ok::<_, anyhow::Error>(())
                                 }
                                 SyncReply::Error { message } => bail!("{message}"),
-                                _ => bail!("Unexpected history reply"),
+                                _ => bail!("Unexpected sync reply"),
                             }
                         }.await;
                         match res {
                             Ok(()) => (wake)(),
-                            Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope, error }).await; (wake)(); }
+                            Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
                         }
-                        TaskDone::None
+                        TaskDone::Chats(vec![scope])
                     });
-                }
-                SyncCmd::FetchBody { scope, event_id } => {
-                    if bodies_in_flight.insert((scope.clone(), event_id.clone())) {
-                        let conn = peer.conn.clone();
-                        let cache = cache.clone();
-                        let notices = notices.clone();
-                        let wake = wake.clone();
-                        active_tasks.spawn(async move {
-                            let res = fetch_event_body(&conn, &cache, &scope, &event_id).await;
-                            match res {
-                                Ok(()) => (wake)(),
-                                Err(error) => { let _ = notices.send(ReplicaNotice::Failed { scope: scope.clone(), error }).await; (wake)(); }
-                            }
-                            TaskDone::Body(scope, event_id)
-                        });
-                    }
-                }
-            }
-        }
-
-        if trigger_plan {
-            synced_live.retain(|id| {
-                plan.active.as_ref().is_some_and(|(a, _, live, _)| a == id && *live)
-                    || plan.background.iter().any(|(b, _, live)| b == id && *live)
-            });
-            if let Some((active_id, server_seq, is_live, needs_sync)) = &plan.active {
-                let want_seq = (*server_seq).max(latest_seq.get(active_id).copied().unwrap_or(0));
-                let local_seq = cache.head_seq(active_id);
-                if *needs_sync || !cache.is_synced(active_id) || local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(active_id)) {
-                    if *is_live { synced_live.insert(active_id.clone()); }
-                    spawn_chat_sync(&mut active_tasks, &mut in_flight, &mut resync_needed, peer.conn.clone(), cache.clone(), active_id.clone(), notices.clone(), wake.clone());
                 }
             }
             for (scope, event_id) in &plan.bodies {
-                if !bodies_in_flight.insert((scope.clone(), event_id.clone())) {
-                    continue;
-                }
-                let conn = peer.conn.clone();
-                let cache = cache.clone();
-                let scope = scope.clone();
-                let event_id = event_id.clone();
-                let wake = wake.clone();
+                if !bodies_in_flight.insert((scope.clone(), event_id.clone())) { continue; }
+                let (conn, cache, scope, event_id, wake) = (peer.conn.clone(), cache.clone(), scope.clone(), event_id.clone(), wake.clone());
                 active_tasks.spawn(async move {
-                    if fetch_event_body(&conn, &cache, &scope, &event_id).await.is_ok() {
-                        (wake)();
-                    }
+                    if fetch_event_body(&conn, &cache, &scope, &event_id).await.is_ok() { (wake)(); }
                     TaskDone::Body(scope, event_id)
                 });
             }
             let cursors: Vec<ChatCursor> = plan
                 .background
                 .iter()
-                .filter(|(id, server_seq, is_live)| {
-                    if plan.active.as_ref().is_some_and(|(a, _, _, _)| a == id) { return false; }
-                    if in_flight.contains(id) { return false; }
-                    let want_seq = (*server_seq).max(latest_seq.get(id).copied().unwrap_or(0));
-                    let local_seq = cache.head_seq(id);
-                    local_seq == 0 || want_seq > local_seq || (*is_live && !synced_live.contains(id))
+                .filter(|(id, server_seq)| {
+                    plan.active.as_ref().is_none_or(|(a, _)| a != id)
+                        && !in_flight.contains(id)
+                        && (resync_needed.remove(id) || needs_sync(id, *server_seq))
                 })
-                .map(|(id, _, _)| ChatCursor {
-                    session_id: id.clone(),
-                    since_seq: cache.head_seq(id),
-                    limit: DEFAULT_TAIL_LIMIT,
-                })
+                .map(|(id, _)| ChatCursor { session_id: id.clone(), since_seq: cache.head_seq(id), limit: DEFAULT_TAIL_LIMIT })
                 .collect();
             if !cursors.is_empty() {
                 let batch_scopes: Vec<String> = cursors.iter().map(|c| c.session_id.clone()).collect();
-                for cursor in &cursors {
-                    in_flight.insert(cursor.session_id.clone());
-                    if plan.background.iter().any(|(id, _, is_live)| id == &cursor.session_id && *is_live) {
-                        synced_live.insert(cursor.session_id.clone());
-                    }
-                }
-                let conn = peer.conn.clone();
-                let cache = cache.clone();
-                let notices = notices.clone();
-                let wake = wake.clone();
+                in_flight.extend(batch_scopes.iter().cloned());
+                let (conn, cache, notices, wake) = (peer.conn.clone(), cache.clone(), notices.clone(), wake.clone());
                 active_tasks.spawn(async move {
                     let res = async {
                         let mut stream = conn.open(StreamKind::Sync).await?;
@@ -735,21 +625,6 @@ async fn run_sync_worker(
         }
     }
     active_tasks.abort_all();
-}
-
-async fn sync_one_chat(conn: &Connection, cache: &Cache, scope: &str, since_seq: u64) -> Result<()> {
-    let mut stream = conn.open(StreamKind::Sync).await?;
-    stream.send_json(&SyncRequest::Chat { session_id: scope.into(), since_seq, limit: DEFAULT_TAIL_LIMIT }).await?;
-    stream.finish()?;
-    match stream.recv_json::<SyncReply>().await?.context("Sync stream closed")? {
-        SyncReply::Chat(chat) => {
-            let cache = cache.clone();
-            tokio::task::spawn_blocking(move || cache.apply_sync(chat)).await??;
-            Ok(())
-        }
-        SyncReply::Error { message } => bail!("{message}"),
-        _ => bail!("Unexpected sync reply"),
-    }
 }
 
 async fn fetch_event_body(conn: &Connection, cache: &Cache, scope: &str, event_id: &str) -> Result<()> {

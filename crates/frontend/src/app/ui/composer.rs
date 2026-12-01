@@ -127,8 +127,7 @@ fn layout_composer(app: &mut App, bounds: Rect, session: &str) -> ComposerLayout
 
     let in_code = app.code.view.is_some();
     let code_ready = app.code.view.as_ref().is_some_and(|v| v.selection.is_some() && v.error.is_none());
-    let away_from_tail = app.controller.chats[session].feed.after
-        || app.transcript.scroll.value + 24. * s < app.transcript.scroll.max;
+    let away_from_tail = app.transcript.scroll.value + 24. * s < app.transcript.scroll.max;
     let files = &app.controller.chats[session].local.files;
     let queue_ctrl = app.controller.chats[session]
         .feed

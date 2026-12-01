@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 use tau_net::*;
@@ -201,21 +201,18 @@ impl LocalChat {
         !self.draft.is_empty() || !self.files.is_empty() || !self.pending.is_empty()
     }
     pub fn reconcile(&mut self, queue: &QueueState, delivered: &[String]) {
-        self.reconcile_complete(queue,delivered,&HashSet::new());
-    }
-    pub fn reconcile_complete(&mut self, queue:&QueueState, delivered:&[String], incomplete:&HashSet<String>) {
         self.pending.retain(|p| {
-            if matches!(p.status,Delivery::Rejected) {return true;}
+            if matches!(p.status, Delivery::Rejected) { return true; }
             match &p.request.command {
-                ClientCommand::QueueControl {operation:QueueOperation::Edit {request_id,revision,text},..} if p.status==Delivery::Accepted => {
-                    if !queue.available {return true;}
-                    queue.requests.iter().find(|q|&q.request_id==request_id).is_some_and(|q|
-                        q.revision<=*revision || incomplete.contains(&format!("queued:{request_id}")) || q.revision==revision+1 && &q.text!=text)
+                ClientCommand::QueueControl { operation: QueueOperation::Edit { request_id, revision, text }, .. } if p.status == Delivery::Accepted => {
+                    if !queue.available { return true; }
+                    queue.requests.iter().find(|q| &q.request_id == request_id).is_some_and(|q|
+                        q.revision <= *revision || q.revision == revision + 1 && &q.text != text)
                 }
-                ClientCommand::QueueControl {operation:QueueOperation::Delete {request_id,..},..} if p.status==Delivery::Accepted =>
-                    !queue.available || queue.requests.iter().any(|q|&q.request_id==request_id),
-                _ => !delivered.contains(&p.request.id) && !queue.requests.iter().any(|q|q.request_id==p.request.id && queue.available && !incomplete.contains(&format!("queued:{}",q.request_id)))
-                    && !queue.control.as_ref().is_some_and(|c|c.command_id==p.request.id),
+                ClientCommand::QueueControl { operation: QueueOperation::Delete { request_id, .. }, .. } if p.status == Delivery::Accepted =>
+                    !queue.available || queue.requests.iter().any(|q| &q.request_id == request_id),
+                _ => !delivered.contains(&p.request.id) && !queue.requests.iter().any(|q| q.request_id == p.request.id && queue.available)
+                    && !queue.control.as_ref().is_some_and(|c| c.command_id == p.request.id),
             }
         });
     }

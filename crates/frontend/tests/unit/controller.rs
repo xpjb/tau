@@ -29,27 +29,20 @@ assert_eq!(c.sync_error.as_deref(),Some("Content sync: invalid decoder payload")
 }
 
 #[test]
-fn replica_clear_descriptor_failure_and_global_resync_restart_a_stuck_catalogue() {
+fn replica_clear_and_global_resync_restart_a_stuck_catalogue() {
 let root=tempfile::tempdir().unwrap();
 let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
-let mailbox=c.test_mailbox(Arc::new(||{}));c.epoch=Some(1);c.connection="Connected".into();
+let _mailbox=c.test_mailbox(Arc::new(||{}));c.epoch=Some(1);c.connection="Connected".into();
 let stuck=c.request(ClientCommand::ListSessions).unwrap();
 c.clear_replica().unwrap();
 let cleared=c.catalog.as_ref().unwrap().id.clone();assert_ne!(cleared,stuck,"Clear must abandon the request that failed before its descriptor arrived");
-c.message(ServerMessage::SessionPage {catalog_id:cleared.clone(),revision:1,after:None,next:None,sessions:vec![],states:Default::default()}).unwrap();
-c.message(ServerMessage::ProjectPage {catalog_id:cleared,revision:1,after:None,next:None,projects:vec![Project::general()]}).unwrap();
-let failed=c.request(ClientCommand::ListSessions).unwrap();
-mailbox.send(NetworkEvent::ContentFailed {detail:"Descriptor integrity check failed".into(),connection:false});
-assert!(c.poll());
-let recovered=c.catalog.as_ref().unwrap().id.clone();assert_ne!(recovered,failed,"An actual failed descriptor must abandon its incomplete walk");
-assert_eq!(c.sync_error.as_deref(),Some("Descriptor integrity check failed"));
 let new_chat=SessionSummary {id:"new-conversation".into(),project_id:GENERAL_PROJECT_ID.into(),title:"Visible after recovery".into(),status:SessionStatus::Idle,detail:None,context_usage:None,model:None,thinking_level:None,parent_id:None,created_at_ms:1,updated_at_ms:2,head_seq:0};
-c.message(ServerMessage::SessionPage {catalog_id:recovered.clone(),revision:2,after:None,next:None,sessions:vec![new_chat],states:Default::default()}).unwrap();
-c.message(ServerMessage::ProjectPage {catalog_id:recovered,revision:2,after:None,next:None,projects:vec![Project::general()]}).unwrap();
+c.message(ServerMessage::SessionPage {catalog_id:cleared.clone(),revision:1,after:None,next:None,sessions:vec![new_chat],states:Default::default()}).unwrap();
+c.message(ServerMessage::ProjectPage {catalog_id:cleared,revision:1,after:None,next:None,projects:vec![Project::general()]}).unwrap();
 assert!(c.account.sessions.iter().any(|session|session.id=="new-conversation"));assert!(c.sync_error.is_none());
 let complete=c.catalog.as_ref().unwrap().id.clone();
 c.message(ServerMessage::ResyncRequired {session_id:None}).unwrap();
-assert_ne!(c.catalog.as_ref().unwrap().id,complete,"A global resync must not coalesce into a completed or failed catalogue walk");
+assert_ne!(c.catalog.as_ref().unwrap().id,complete,"A global resync must not coalesce into a completed catalogue walk");
 }
 
 #[test]

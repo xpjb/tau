@@ -273,15 +273,14 @@ fn accepted_queue_edit_retains_optimistic_text_until_complete_replication_after_
     let mut c=Controller::new(Store::open(root.path().into()).unwrap(),Arc::new(||{})).unwrap();
     let chat=c.chats.get_mut("chat").unwrap();assert_eq!(chat.local.pending[0].status,Delivery::Accepted);
     chat.feed.queue=QueueState::native();chat.feed.queue.requests.push(QueuedRequest {request_id:"queued".into(),revision:1,text:"new".into(),timestamp_ms:None});
-    chat.feed.incomplete.insert("queued:queued".into());
-    chat.local.reconcile_complete(&chat.feed.queue,&[],&chat.feed.incomplete);assert_eq!(chat.local.pending.len(),1);
+    chat.local.reconcile(&chat.feed.queue,&[]);assert_eq!(chat.local.pending.len(),1);
     chat.reconcile();
     let id=tau_frontend::feed::MessageId::Request("queued".into());
     assert_eq!(chat.feed.order, [id.clone()]);
     assert_eq!(chat.feed.messages[&id].text(&chat.feed,&chat.local),"new complete text");
     assert_eq!(chat.feed.messages[&id].intent.as_deref(),Some("edit"));
-    chat.feed.queue.requests[0].text="new complete text".into();chat.feed.incomplete.clear();
-    chat.local.reconcile_complete(&chat.feed.queue,&[],&chat.feed.incomplete);assert!(chat.local.pending.is_empty());
+    chat.feed.queue.requests[0].text="new complete text".into();
+    chat.local.reconcile(&chat.feed.queue,&[]);assert!(chat.local.pending.is_empty());
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
