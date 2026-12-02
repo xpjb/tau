@@ -87,7 +87,7 @@ impl Transcript {
         self.scroll.stop();
         self.horizontal.stop();
         self.selecting = false;
-        self.minimap.drag = None;
+        self.minimap.cancel();
         self.autoscroll = None;
     }
     fn anchor<'a>(&self, key: &str, rows: impl IntoIterator<Item = &'a MessageRow>) -> Option<f32> {
@@ -176,6 +176,7 @@ impl App {
     }
     pub(super) fn remember_scroll(&mut self) {
         let follow = !self.transcript.scroll.moving()
+            && !self.transcript.minimap.active()
             && self.transcript.autoscroll.is_none()
             && self.transcript.scroll.max - self.transcript.scroll.value < self.ui.scale;
         self.transcript.reading = Reading::Position(self.transcript.position(follow).unwrap_or_default());
@@ -202,6 +203,7 @@ impl App {
     }
     pub(super) fn toggle_disclosure(&mut self, key: String, open: bool) {
         self.transcript.scroll.stop();
+        self.transcript.minimap.jump = None;
         if let Some(top) = self.transcript.anchor(&key, &self.transcript.rows) {
             let scale = f32::from_bits(self.transcript.measured.unwrap().2);
             self.transcript.reading = Reading::Disclosure(Position {
@@ -311,7 +313,7 @@ impl App {
     pub(super) fn update_transcript(&mut self, dt: f32, viewport: Rect) {
         let s = self.ui.scale;
         let old_scroll = self.transcript.scroll.value;
-        let was_scrolling = self.transcript.scroll.moving();
+        let was_scrolling = self.transcript.scroll.moving() || self.transcript.minimap.jump.is_some();
         if let Some(auto) = &self.transcript.autoscroll {
             self.transcript.scroll.set(self.transcript.scroll.value + auto.speed(s) * dt.min(0.05));
         }
@@ -329,6 +331,7 @@ impl App {
             };
             self.transcript.scroll.set(self.transcript.scroll.value + speed.clamp(-1800. * s, 1800. * s) * dt.min(0.05));
         }
+        self.ui.dirty |= minimap::update(&mut self.transcript, viewport, s, dt);
         self.ui.dirty |= self.transcript.scroll.update(dt, s);
         self.ui.dirty |= self.transcript.horizontal.update(dt, s);
         let rows = self.transcript.rows.clone();
@@ -337,8 +340,13 @@ impl App {
                 break;
             }
         }
-        if self.transcript.scroll.value != old_scroll || was_scrolling && !self.transcript.scroll.moving() {
+        let now_scrolling = self.transcript.scroll.moving() || self.transcript.minimap.jump.is_some();
+        if self.transcript.scroll.value != old_scroll || was_scrolling && !now_scrolling {
             self.remember_scroll();
+            if was_scrolling && !now_scrolling {
+                let result = self.save_transcript();
+                self.report(result);
+            }
             self.ui.dirty = true;
         }
     }
@@ -621,6 +629,11 @@ impl App {
             }
             return true;
         }
+        if let Event::Down { point, .. } = *event
+            && contains(viewport, point)
+        {
+            self.transcript.minimap.jump = None;
+        }
 
         let mut child = false;
         if self.controller.quick_start(&session) {
@@ -694,6 +707,7 @@ impl App {
             }
             Event::Wheel { horizontal, point, .. } if !child && contains(viewport, point) => {
                 self.transcript.autoscroll = None;
+                self.transcript.minimap.jump = None;
                 self.transcript.history_attempt = None;
                 let handled = if horizontal {
                     self.transcript.horizontal.event(viewport, s, Transcript::hscroll_key(), event, false, &mut self.ui.interact)

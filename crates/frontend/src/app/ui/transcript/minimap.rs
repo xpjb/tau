@@ -22,6 +22,7 @@ use tau_net::{AttachmentKind, ChatAttachment, EventRole};
 const BASE_SCALE: f32 = 0.10;
 const STRIP_WIDTH_DP: f32 = 76.;
 const TEX_W: u32 = 96;
+const JUMP_TAU_SECS: f32 = 0.035;
 
 fn rgba(hex: u32, alpha: f32) -> Color {
     let mut c = color(hex);
@@ -67,10 +68,33 @@ fn fill_rect(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32,
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Drag {
+    Slider { grab: f32 },
+    Offset { start_y: f32, start_scroll: f32, moved: bool },
+}
+
+pub(super) struct Jump {
+    key: Option<String>,
+    frac: f32,
+    fallback: f32,
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    pub drag: Option<f32>,
+    pub drag: Option<Drag>,
+    pub jump: Option<Jump>,
     rows: HashMap<String, CachedRow>,
+}
+
+impl State {
+    pub fn active(&self) -> bool {
+        self.drag.is_some() || self.jump.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.drag = None;
+        self.jump = None;
+    }
 }
 
 struct CachedRow {
@@ -112,24 +136,48 @@ impl Geometry {
         Some(Self { track, slider, scale_y, map_scroll, content_h })
     }
 
-    pub fn scroll_for_drag(&self, point_y: f32, grab: f32, scroll_max: f32) -> f32 {
-        let travel = if self.content_h <= self.track.height {
+    pub fn drag_travel(&self) -> f32 {
+        if self.content_h <= self.track.height {
             (self.content_h - self.slider.height).max(1.)
         } else {
             (self.track.height - self.slider.height).max(1.)
-        };
-        let ratio = ((point_y - self.track.y - grab * self.slider.height) / travel).clamp(0., 1.);
+        }
+    }
+
+    pub fn scroll_for_drag(&self, point_y: f32, grab: f32, scroll_max: f32) -> f32 {
+        let ratio = ((point_y - self.track.y - grab * self.slider.height) / self.drag_travel()).clamp(0., 1.);
         ratio * scroll_max
     }
 
-    pub fn scroll_for_jump(&self, point_y: f32, viewport_height: f32, scroll_max: f32) -> f32 {
-        if self.content_h <= self.track.height {
-            let doc_y = (point_y - self.track.y) / self.scale_y;
-            (doc_y - viewport_height * 0.5).clamp(0., scroll_max)
-        } else {
-            self.scroll_for_drag(point_y, 0.5, scroll_max)
-        }
+    pub fn doc_y_at(&self, point_y: f32) -> f32 {
+        ((point_y - self.track.y + self.map_scroll) / self.scale_y).max(0.)
     }
+
+    pub fn scroll_for_jump(&self, point_y: f32, viewport_height: f32, scroll_max: f32) -> f32 {
+        (self.doc_y_at(point_y) - viewport_height * 0.5).clamp(0., scroll_max)
+    }
+}
+
+pub(super) fn update(transcript: &mut Transcript, viewport: Rect, scale: f32, dt: f32) -> bool {
+    let Some(jump) = &transcript.minimap.jump else {
+        return false;
+    };
+    let target = jump
+        .key
+        .as_deref()
+        .and_then(|key| transcript.placed.iter().find(|p| p.key == key))
+        .map(|p| p.top + jump.frac * p.height - viewport.height * 0.5)
+        .unwrap_or(jump.fallback)
+        .clamp(0., transcript.scroll.max);
+    let diff = target - transcript.scroll.value;
+    if diff.abs() <= 0.75 * scale {
+        transcript.scroll.set(target);
+        transcript.minimap.jump = None;
+    } else {
+        let alpha = 1. - (-dt.clamp(0.001, 0.05) / JUMP_TAU_SECS).exp();
+        transcript.scroll.set(transcript.scroll.value + diff * alpha);
+    }
+    true
 }
 
 fn row_attachment<'a>(chat: &'a Chat, p: &Placed) -> Option<(&'a str, &'a ChatAttachment)> {
@@ -485,7 +533,7 @@ pub(super) fn paint(
     });
 
     // Draw real image thumbnails over their minimap bubble frames (at most 1 fresh decode per idle frame).
-    let scrolling = transcript.scroll.moving() || dragging;
+    let scrolling = transcript.scroll.moving() || dragging || transcript.minimap.jump.is_some();
     let mut decode_budget = usize::from(!scrolling);
     let mut pending_thumb = false;
     let sx = g.track.width / TEX_W as f32;
@@ -609,40 +657,72 @@ pub(super) fn route(
             transcript.scroll.stop();
             transcript.autoscroll = None;
             transcript.history_attempt = None;
-            let grab = if contains(g.slider, point) {
-                ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.)
+            let (drag, jumped) = if contains(g.slider, point) {
+                transcript.minimap.jump = None;
+                let grab = ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.);
+                (Drag::Slider { grab }, true)
             } else {
-                let target = g.scroll_for_jump(point.y, viewport.height, transcript.scroll.max);
-                transcript.scroll.set(target);
-                0.5
+                let doc_y = g.doc_y_at(point.y);
+                let fallback = g.scroll_for_jump(point.y, viewport.height, transcript.scroll.max);
+                let anchor = transcript
+                    .placed
+                    .iter()
+                    .find(|p| p.top + p.height >= doc_y)
+                    .or_else(|| transcript.placed.last());
+                transcript.minimap.jump = Some(Jump {
+                    key: anchor.map(|p| p.key.clone()),
+                    frac: anchor.map_or(0., |p| ((doc_y - p.top) / p.height.max(1.)).clamp(0., 1.)),
+                    fallback,
+                });
+                (Drag::Offset { start_y: point.y, start_scroll: fallback, moved: false }, false)
             };
-            transcript.minimap.drag = Some(grab);
+            transcript.minimap.drag = Some(drag);
             let mut p = PointerPress::new(key, pointer, point, touch, true, Instant::now());
             p.dragged = true;
             interact.pressed = Some(p);
             interact.dirty = true;
-            (true, true)
+            (true, jumped)
         }
         Event::Move { pointer, point }
             if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) =>
         {
-            if let Some(grab) = transcript.minimap.drag {
-                let target = g.scroll_for_drag(point.y, grab, transcript.scroll.max);
-                transcript.scroll.set(target);
+            let mut scrolled = false;
+            if let Some(drag) = transcript.minimap.drag.as_mut() {
+                match drag {
+                    Drag::Slider { grab } => {
+                        let target = g.scroll_for_drag(point.y, *grab, transcript.scroll.max);
+                        transcript.scroll.set(target);
+                        scrolled = true;
+                    }
+                    Drag::Offset { start_y, start_scroll, moved } => {
+                        if *moved || (point.y - *start_y).abs() > 4. * scale {
+                            *moved = true;
+                            transcript.minimap.jump = None;
+                            let target = (*start_scroll
+                                + ((point.y - *start_y) / g.drag_travel()) * transcript.scroll.max)
+                                .clamp(0., transcript.scroll.max);
+                            transcript.scroll.set(target);
+                            scrolled = true;
+                        }
+                    }
+                }
                 if let Some(p) = interact.pressed.as_mut() {
                     p.point = point;
                 }
                 interact.dirty = true;
             }
-            (true, true)
+            (true, scrolled)
         }
         Event::Up { pointer, .. }
             if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) =>
         {
             interact.pressed = None;
-            transcript.minimap.drag = None;
+            let dragged = matches!(
+                transcript.minimap.drag.take(),
+                Some(Drag::Slider { .. } | Drag::Offset { moved: true, .. })
+            );
             interact.dirty = true;
-            (true, true)
+            (true, dragged)
         }
         _ => (false, false),
     }
@@ -685,6 +765,47 @@ mod tests {
                 "ratio {ratio}: dragged={dragged}, scroll={scroll}"
             );
         }
+        // At bottom of a 20,800px transcript (map_scroll = 1280), clicking 40px from top of
+        // minimap must target the visual content painted there (doc_y = 13,200), not scroll 0.
+        let at_bottom = Geometry::compute(viewport, scroll_max, scroll_max, 1.).unwrap();
+        let jumped = at_bottom.scroll_for_jump(viewport.y + 40., viewport.height, scroll_max);
+        assert!(
+            (jumped - 12_800.).abs() < 1.0,
+            "expected jump to visual doc position 12800, got {jumped}"
+        );
+    }
+
+    #[test]
+    fn one_pole_jump_filter_converges_onto_repositioned_row_anchor() {
+        let viewport = Rect::new(0., 0., 1000., 800.);
+        let mut t = Transcript::new();
+        t.scroll.max = 20_000.;
+        t.scroll.value = 18_000.;
+        t.placed.push(Placed {
+            key: "target".into(),
+            item: ItemId::Details { key: "target".into(), first: "1".into() },
+            stamp: 1,
+            exact: true,
+            top: 10_000.,
+            height: 400.,
+            sender: EventRole::Assistant,
+            error: false,
+            text_keys: vec![],
+            overflow: 0.,
+        });
+        t.minimap.jump = Some(Jump { key: Some("target".into()), frac: 0.75, fallback: 9_900. });
+        assert!(update(&mut t, viewport, 1., 0.016));
+        assert!(t.scroll.value < 18_000. && t.scroll.value > 9_900.);
+        // Simulate rows above expanding by +1000px while gliding.
+        t.placed[0].top = 11_000.;
+        for _ in 0..40 {
+            if !update(&mut t, viewport, 1., 0.016) {
+                break;
+            }
+        }
+        assert!(t.minimap.jump.is_none());
+        // Target center: 11000 + 0.75 * 400 - 400 = 10900.
+        assert!((t.scroll.value - 10_900.).abs() < 1.0, "got {}", t.scroll.value);
     }
 
     #[test]
