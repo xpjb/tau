@@ -320,6 +320,9 @@ impl ChadApp for Android {
             _ => {}
         }
         self.actions(ctx);
+        if self.app.needs_redraw() {
+            ctx.request_redraw();
+        }
     }
     fn viewport_changed(&mut self, ctx: &mut Ctx, _viewport: MobileViewport) {
         self.layout(ctx);
@@ -374,6 +377,9 @@ impl ChadApp for Android {
         if std::mem::take(&mut self.input_menu) && self.input.is_some() {
             let result = ctx.show_text_menu();
             self.app.report(result.map_err(anyhow::Error::msg));
+        }
+        if self.app.needs_redraw() {
+            ctx.request_redraw();
         }
     }
 }

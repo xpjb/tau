@@ -17,11 +17,9 @@ mod cache;
 mod minimap;
 
 fn transcript_columns(viewport: Rect, s: f32, mobile: bool) -> (f32, f32) {
-    let map_w = minimap::strip_width(viewport.width, s, mobile);
-    let avail = (viewport.width - map_w).max(160. * s);
     let pad = if mobile { 12. } else { 28. } * s;
-    let width = (avail - pad).min(900. * s).max(160. * s);
-    let x = viewport.x + (avail - width) / 2.;
+    let width = (viewport.width - pad).min(900. * s).max(160. * s);
+    let x = viewport.x + (viewport.width - width) / 2.;
     (x, width)
 }
 
@@ -56,7 +54,7 @@ pub(in crate::app) struct Transcript {
     pub autoscroll: Option<Autoscroll>,
     pub hints: Vec<(Rect, Info)>,
     pub selecting: bool,
-    minimap_drag: Option<f32>,
+    minimap: minimap::State,
     binding: Option<(String, Option<String>, Option<String>)>,
 }
 impl Transcript {
@@ -75,7 +73,7 @@ impl Transcript {
             autoscroll: None,
             hints: vec![],
             selecting: false,
-            minimap_drag: None,
+            minimap: minimap::State::default(),
             binding: None,
         }
     }
@@ -89,7 +87,7 @@ impl Transcript {
         self.scroll.stop();
         self.horizontal.stop();
         self.selecting = false;
-        self.minimap_drag = None;
+        self.minimap.drag = None;
         self.autoscroll = None;
     }
     fn anchor<'a>(&self, key: &str, rows: impl IntoIterator<Item = &'a MessageRow>) -> Option<f32> {
@@ -409,7 +407,18 @@ impl App {
                     self.transcript.placed.push(old);
                     continue;
                 }
-                let height = match item { ItemId::Details { .. } => 62., ItemId::Tool(_) => 36., _ => 80. } * s;
+                let height = match &item {
+                    ItemId::Details { .. } => 62.,
+                    ItemId::Tool(_) => 36.,
+                    ItemId::Message(_) => {
+                        let attach = item
+                            .root(chat)
+                            .and_then(|id| chat.feed.event(id))
+                            .and_then(|e| e.attachment.as_ref())
+                            .map_or(0., attachments::card_height);
+                        80. + attach
+                    }
+                } * s;
                 let text_keys = if matches!(item, ItemId::Message(_)) { vec![key.clone()] } else { vec![] };
                 self.transcript.placed.push(Placed { key, item, stamp, exact: false, top: 0., height, sender, error, text_keys, overflow: 0. });
             }
@@ -506,7 +515,17 @@ impl App {
         {
             self.ui.dirty |= self.services.renderer.extend_selection(caret);
         }
-        minimap::paint(&self.transcript, layer, viewport, s, self.ui.mobile, &self.ui.interact);
+        minimap::paint(
+            &mut self.transcript,
+            &session,
+            &self.controller,
+            &mut self.services.renderer,
+            layer,
+            viewport,
+            s,
+            &self.ui.interact,
+            &mut self.ui.dirty,
+        );
         if let Some(auto) = &self.transcript.autoscroll {
             let a = auto.anchor;
             layer.above();
@@ -589,7 +608,6 @@ impl App {
             &mut self.transcript,
             viewport,
             s,
-            self.ui.mobile,
             event,
             &mut self.ui.interact,
         );

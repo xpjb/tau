@@ -781,9 +781,14 @@ impl App {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn needs_redraw(&self) -> bool {
-        self.ui.dirty || self.ui.interact.dirty
+        self.ui.dirty
+            || self.ui.interact.dirty
+            || self
+                .ui
+                .interact
+                .pressed
+                .is_some_and(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() < 450)
     }
 
     pub fn actions(&mut self) -> Vec<PlatformAction> {

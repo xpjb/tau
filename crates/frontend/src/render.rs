@@ -212,9 +212,16 @@ impl MessageView {
     }
 }
 struct Image {
+    texture: wgpu::Texture,
     bind: wgpu::BindGroup,
     width: u32,
     height: u32,
+    used: u64,
+}
+pub enum MinimapThumb {
+    Ready(PathBuf, u32, u32, bool),
+    Pending,
+    Unavailable,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct TextPoint {
@@ -235,12 +242,15 @@ pub struct Renderer {
     pub messages: HashMap<String, MessageView>,
     next_namespace: u32,
     message_clock: u64,
+    image_clock: u64,
     pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     images: HashMap<PathBuf, Image>,
+    thumbs: HashMap<PathBuf, Option<Image>>,
     icons: HashMap<PathBuf, (u64, Image)>,
+    rgba_scratch: Vec<u8>,
     scenes: HashMap<String, (barkdown::Scene, Rect)>,
     pub selection: Option<Selection>,
     message_order: Vec<String>,
@@ -368,13 +378,16 @@ impl Renderer {
             faces,
             messages: HashMap::new(),
             message_clock: 0,
+            image_clock: 0,
             next_namespace: 1,
             pipeline,
             image_pipeline,
             image_layout,
             sampler,
             images: HashMap::new(),
+            thumbs: HashMap::new(),
             icons: HashMap::new(),
+            rgba_scratch: vec![],
             scenes: HashMap::new(),
             selection: None,
             message_order: vec![],
@@ -687,44 +700,97 @@ impl Renderer {
             }
         });
     }
-    pub fn image_size(
-        &mut self,
-        path: &Path,
-    ) -> Result<(u32, u32), String> {
-        if let Some(image) = self.images.get(path) {
-            return Ok((image.width, image.height));
-        }
-        let reader = image::ImageReader::open(path)
+    fn decode_image(path: &Path, max_dim: u32) -> Result<(Vec<u8>, u32, u32), String> {
+        let mut reader = image::ImageReader::open(path)
             .map_err(|e| e.to_string())?
             .with_guessed_format()
             .map_err(|e| e.to_string())?;
-        let mut reader = reader;
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(64 * 1024 * 1024);
         limits.max_image_width = Some(16384);
         limits.max_image_height = Some(16384);
         reader.limits(limits);
         let decoded = reader.decode().map_err(|e| e.to_string())?;
-        let decoded = if decoded.width() > 2048 || decoded.height() > 2048 {
-            decoded.thumbnail(2048, 2048)
+        let decoded = if decoded.width() > max_dim || decoded.height() > max_dim {
+            decoded.thumbnail(max_dim, max_dim)
         } else {
             decoded
         };
         let rgba = decoded.to_rgba8();
         let (width, height) = rgba.dimensions();
-        let image = self.upload_image(&rgba, width, height);
-        // Bound decoded GPU images, not the verified originals on disk.
-        if self.images.len() >= 16 {
-            self.images.clear();
+        Ok((rgba.into_raw(), width, height))
+    }
+    pub fn image_size(
+        &mut self,
+        path: &Path,
+    ) -> Result<(u32, u32), String> {
+        self.image_clock += 1;
+        let clock = self.image_clock;
+        if let Some(image) = self.images.get_mut(path) {
+            image.used = clock;
+            return Ok((image.width, image.height));
+        }
+        let (rgba, width, height) = Self::decode_image(path, 2048)?;
+        let image = self.upload_image(&rgba, width, height, clock);
+        // Bound decoded GPU images with LRU eviction, not the verified originals on disk.
+        if self.images.len() >= 16
+            && let Some(oldest) = self.images.iter().min_by_key(|(_, img)| img.used).map(|(k, _)| k.clone())
+        {
+            self.images.remove(&oldest);
         }
         self.images.insert(path.to_owned(), image);
         Ok((width, height))
+    }
+    pub fn minimap_image(&mut self, path: &Path, allow_decode: bool) -> MinimapThumb {
+        self.image_clock += 1;
+        let clock = self.image_clock;
+        if let Some(image) = self.images.get_mut(path) {
+            image.used = clock;
+            return MinimapThumb::Ready(path.to_owned(), image.width, image.height, false);
+        }
+        let thumb_key = PathBuf::from(format!("tau-thumb/{}", path.display()));
+        if let Some(entry) = self.thumbs.get_mut(&thumb_key) {
+            return match entry {
+                Some(image) => {
+                    image.used = clock;
+                    MinimapThumb::Ready(thumb_key, image.width, image.height, false)
+                }
+                None => MinimapThumb::Unavailable,
+            };
+        }
+        if !path.is_file() {
+            return MinimapThumb::Unavailable;
+        }
+        if !allow_decode {
+            return MinimapThumb::Pending;
+        }
+        if self.thumbs.len() >= 64
+            && let Some(oldest) = self
+                .thumbs
+                .iter()
+                .min_by_key(|(_, img)| img.as_ref().map_or(0, |i| i.used))
+                .map(|(k, _)| k.clone())
+        {
+            self.thumbs.remove(&oldest);
+        }
+        match Self::decode_image(path, 96) {
+            Ok((rgba, width, height)) => {
+                let image = self.upload_image(&rgba, width, height, clock);
+                self.thumbs.insert(thumb_key.clone(), Some(image));
+                MinimapThumb::Ready(thumb_key, width, height, true)
+            }
+            Err(_) => {
+                self.thumbs.insert(thumb_key, None);
+                MinimapThumb::Unavailable
+            }
+        }
     }
     fn upload_image(
         &self,
         rgba: &[u8],
         width: u32,
         height: u32,
+        used: u64,
     ) -> Image {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Tau preview"),
@@ -767,10 +833,58 @@ impl Renderer {
             ],
         });
         Image {
+            texture,
             bind,
             width,
             height,
+            used,
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rgba(
+        &mut self,
+        layer: &mut Layer,
+        key: &str,
+        width: u32,
+        height: u32,
+        stamp: u64,
+        rect: Rect,
+        clip: Rect,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let path = PathBuf::from(key);
+        let cached = self
+            .icons
+            .get(&path)
+            .is_some_and(|(old, image)| *old == stamp && image.width == width && image.height == height);
+        if !cached {
+            self.rgba_scratch.clear();
+            self.rgba_scratch.resize((width * height * 4) as usize, 0);
+            fill(&mut self.rgba_scratch);
+            if let Some((old, image)) = self.icons.get_mut(&path)
+                && image.width == width
+                && image.height == height
+            {
+                self.queue.write_texture(
+                    image.texture.as_image_copy(),
+                    &self.rgba_scratch,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    image.texture.size(),
+                );
+                *old = stamp;
+            } else {
+                let image = self.upload_image(&self.rgba_scratch, width, height, 0);
+                self.icons.insert(path.clone(), (stamp, image));
+            }
+        }
+        layer.images.push((path, rect, intersect(rect, clip)));
     }
     pub fn icon(
         &mut self,
@@ -799,7 +913,7 @@ impl Renderer {
         let key = PathBuf::from(format!("tau-icon/{}/{size}/{variant}", icon.name()));
         if self.icons.get(&key).is_none_or(|(old, _)| *old != stamp) {
             let rgba = icon.pixels(size, color);
-            let image = self.upload_image(&rgba, size, size);
+            let image = self.upload_image(&rgba, size, size, 0);
             self.icons.insert(key.clone(), (stamp, image));
         }
         layer.images.push((key, rect, intersect(rect, clip)));
@@ -926,6 +1040,7 @@ impl Renderer {
                         .images
                         .get(path)
                         .or_else(|| self.icons.get(path).map(|(_, image)| image))
+                        .or_else(|| self.thumbs.get(path).and_then(Option::as_ref))
                         && let Some([x, y, w, h]) = scissor(*clip, width, height)
                     {
                         pass.set_scissor_rect(x, y, w, h);

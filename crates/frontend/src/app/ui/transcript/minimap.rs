@@ -1,17 +1,27 @@
-use super::Transcript;
+use super::{Placed, Transcript};
 use crate::{
-    app::ui::{
-        Event,
-        kit::{Cursor, PointerPress, UiInteract},
-        message_row::ItemId,
+    app::{
+        attachments,
+        ui::{
+            Event,
+            kit::{Cursor, PointerPress, UiInteract},
+            message_row::ItemId,
+        },
     },
-    render::{Layer, color, contains, intersect},
+    controller::{Chat, Controller},
+    render::{Layer, MinimapThumb, Renderer, color, contains, intersect},
 };
 use sanscale::{Color, Rect};
-use std::time::Instant;
-use tau_net::EventRole;
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    time::Instant,
+};
+use tau_net::{AttachmentKind, ChatAttachment, EventRole};
 
-const BASE_SCALE: f32 = 0.08;
+const BASE_SCALE: f32 = 0.10;
+const STRIP_WIDTH_DP: f32 = 76.;
+const TEX_W: u32 = 96;
 
 fn rgba(hex: u32, alpha: f32) -> Color {
     let mut c = color(hex);
@@ -19,12 +29,54 @@ fn rgba(hex: u32, alpha: f32) -> Color {
     c
 }
 
-pub(super) fn strip_width(viewport_width: f32, scale: f32, mobile: bool) -> f32 {
-    if mobile || viewport_width < 520. * scale {
-        32. * scale
-    } else {
-        76. * scale
+fn srgb(hex: u32, alpha: u8) -> [u8; 4] {
+    [((hex >> 16) & 0xff) as u8, ((hex >> 8) & 0xff) as u8, (hex & 0xff) as u8, alpha]
+}
+
+fn blend_pixel(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
     }
+    if sa == 255 || dst[3] == 0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let da = dst[3] as u32;
+    let inv = 255 - sa;
+    let out_a = sa + (da * inv + 127) / 255;
+    if out_a == 0 {
+        return;
+    }
+    for c in 0..3 {
+        let num = src[c] as u32 * sa + dst[c] as u32 * da * inv / 255;
+        dst[c] = ((num + out_a / 2) / out_a).min(255) as u8;
+    }
+    dst[3] = out_a.min(255) as u8;
+}
+
+fn fill_rect(buf: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, rw: u32, rh: u32, col: [u8; 4]) {
+    let x1 = x0.saturating_add(rw).min(w);
+    let y1 = y0.saturating_add(rh).min(h);
+    for y in y0.min(h)..y1 {
+        let row = (y * w) as usize;
+        for x in x0.min(w)..x1 {
+            let i = (row + x as usize) * 4;
+            blend_pixel(&mut buf[i..i + 4], col);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub drag: Option<f32>,
+    rows: HashMap<String, CachedRow>,
+}
+
+struct CachedRow {
+    stamp: u64,
+    height_px: u32,
+    pixels: Vec<u8>,
 }
 
 pub(super) struct Geometry {
@@ -33,16 +85,14 @@ pub(super) struct Geometry {
     pub scale_y: f32,
     pub map_scroll: f32,
     pub content_h: f32,
-    pub slim: bool,
 }
 
 impl Geometry {
-    pub fn compute(viewport: Rect, scroll_value: f32, scroll_max: f32, scale: f32, mobile: bool) -> Option<Self> {
+    pub fn compute(viewport: Rect, scroll_value: f32, scroll_max: f32, scale: f32) -> Option<Self> {
         if scroll_max <= 0. || viewport.height <= 0. || viewport.width <= 0. {
             return None;
         }
-        let slim = mobile || viewport.width < 520. * scale;
-        let width = strip_width(viewport.width, scale, mobile);
+        let width = (STRIP_WIDTH_DP * scale).min(viewport.width * 0.22).max(24. * scale);
         let track = Rect::new(viewport.x + viewport.width - width, viewport.y, width, viewport.height);
         let total_h = viewport.height + scroll_max;
         let scale_y = BASE_SCALE;
@@ -59,7 +109,7 @@ impl Geometry {
             )
         };
         let slider = Rect::new(track.x, slider_y, track.width, slider_h);
-        Some(Self { track, slider, scale_y, map_scroll, content_h, slim })
+        Some(Self { track, slider, scale_y, map_scroll, content_h })
     }
 
     pub fn scroll_for_drag(&self, point_y: f32, grab: f32, scroll_max: f32) -> f32 {
@@ -82,105 +132,438 @@ impl Geometry {
     }
 }
 
+fn row_attachment<'a>(chat: &'a Chat, p: &Placed) -> Option<(&'a str, &'a ChatAttachment)> {
+    let ItemId::Message(id) = &p.item else {
+        return None;
+    };
+    let eid = chat.feed.messages.get(id)?.event.as_deref()?;
+    let ev = chat.feed.event(eid)?;
+    ev.attachment.as_ref().map(|a| (ev.entry_id.as_str(), a))
+}
+
+fn bubble_columns(p: &Placed) -> (u32, u32) {
+    let is_detail = matches!(p.item, ItemId::Details { .. } | ItemId::Tool(_));
+    if p.sender == EventRole::User {
+        (15, 78)
+    } else if is_detail {
+        (3, 58)
+    } else if p.sender == EventRole::System {
+        (3, 72)
+    } else {
+        (3, 81)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LineKind {
+    Blank,
+    Prose,
+    Heading(u8),
+    Code,
+    Quote,
+    List,
+}
+
+struct MiniLine<'a> {
+    kind: LineKind,
+    indent: usize,
+    text: &'a str,
+}
+
+fn collect_lines(text: &str, max_cols: usize, force_code: bool) -> Vec<MiniLine<'_>> {
+    let max_cols = max_cols.max(8);
+    let mut out = Vec::new();
+    let mut in_fence = force_code;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if !force_code && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_fence = !in_fence;
+            out.push(MiniLine { kind: LineKind::Blank, indent: 0, text: "" });
+            continue;
+        }
+        if raw.trim().is_empty() {
+            out.push(MiniLine { kind: LineKind::Blank, indent: 0, text: "" });
+            continue;
+        }
+        let leading = raw.bytes().take_while(|b| *b == b' ' || *b == b'\t').map(|b| if b == b'\t' { 2 } else { 1 }).sum::<usize>();
+        let (kind, body, base_indent) = if in_fence {
+            (LineKind::Code, trimmed, (leading / 2).min(max_cols / 3))
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+            (LineKind::Heading(3), rest, 0)
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            (LineKind::Heading(2), rest, 0)
+        } else if let Some(rest) = trimmed.strip_prefix("# ") {
+            (LineKind::Heading(1), rest, 0)
+        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+            (LineKind::Quote, rest, 2)
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            (LineKind::List, &trimmed[2..], (leading / 2 + 2).min(max_cols / 3))
+        } else {
+            (LineKind::Prose, trimmed, (leading / 2).min(max_cols / 4))
+        };
+        let cols = max_cols.saturating_sub(base_indent).max(6);
+        let mut start = 0usize;
+        let mut count = 0usize;
+        let mut last_space = None;
+        for (i, ch) in body.char_indices() {
+            if ch.is_whitespace() {
+                last_space = Some(i);
+            }
+            count += 1;
+            if count >= cols {
+                let cut = last_space.filter(|&sp| sp > start).unwrap_or(i + ch.len_utf8());
+                out.push(MiniLine { kind, indent: base_indent, text: body[start..cut].trim_end() });
+                start = cut;
+                while let Some(next) = body[start..].chars().next() {
+                    if next.is_whitespace() {
+                        start += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                count = 0;
+                last_space = None;
+                if out.len() >= 1024 {
+                    return out;
+                }
+            }
+        }
+        if start < body.len() {
+            out.push(MiniLine { kind, indent: base_indent, text: &body[start..] });
+        }
+        if out.len() >= 1024 {
+            return out;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    transcript: &Transcript,
+    transcript: &mut Transcript,
+    session: &str,
+    controller: &Controller,
+    renderer: &mut Renderer,
     layer: &mut Layer,
     viewport: Rect,
     scale: f32,
-    mobile: bool,
     interact: &UiInteract,
+    dirty: &mut bool,
 ) {
-    let Some(g) = Geometry::compute(viewport, transcript.scroll.value, transcript.scroll.max, scale, mobile) else {
+    let Some(g) = Geometry::compute(viewport, transcript.scroll.value, transcript.scroll.max, scale) else {
+        return;
+    };
+    let Some(chat) = controller.chats.get(session) else {
         return;
     };
     let key = Transcript::minimap_key();
     let dragging = interact.pressed.is_some_and(|p| p.key == key);
     let hovered = interact.hovered.is_some_and(|(k, _)| k == key);
-
-    layer.above();
-    layer.clipped_rect(g.track, rgba(0x0b1118, 0.72), viewport);
-    layer.clipped_rect(
-        Rect::new(g.track.x, g.track.y, scale.max(1.), g.track.height),
-        rgba(0x283544, 0.7),
-        viewport,
-    );
-
-    let pad = (if g.slim { 4. } else { 7. }) * scale;
-    let inner_w = (g.track.width - 2. * pad).max(4. * scale);
     let clip = intersect(viewport, g.track);
-
-    for (index, p) in transcript.placed.iter().enumerate() {
-        let by = g.track.y + p.top * g.scale_y - g.map_scroll;
-        let raw_h = p.height * g.scale_y;
-        let gap = if raw_h >= 4. * scale { scale } else { 0. };
-        let bh = (raw_h - gap).max(2. * scale);
-        if by + bh < clip.y || by > clip.y + clip.height {
-            continue;
-        }
-        let radius = (1.5 * scale).min(bh * 0.5);
-        let is_detail = matches!(p.item, ItemId::Details { .. } | ItemId::Tool(_));
-        if p.sender == EventRole::User {
-            let w = inner_w * 0.72;
-            let bx = g.track.x + pad + (inner_w - w);
-            layer.clipped_rounded_rect(Rect::new(bx, by, w, bh), radius, rgba(0x38bdf8, 0.45), clip);
-            let bar = (2. * scale).min(w);
-            layer.clipped_rect(Rect::new(bx + w - bar, by, bar, bh), rgba(0x67d4ff, 0.85), clip);
-        } else if is_detail {
-            let inset = if g.slim { 2. } else { 4. } * scale;
-            let w = (inner_w * 0.48).max(4. * scale);
-            layer.clipped_rounded_rect(
-                Rect::new(g.track.x + pad + inset, by, w, bh),
-                radius,
-                rgba(0x64748b, 0.30),
-                clip,
-            );
-        } else if p.error {
-            let w = inner_w * 0.80;
-            layer.clipped_rounded_rect(Rect::new(g.track.x + pad, by, w, bh), radius, rgba(0xff7b72, 0.55), clip);
-        } else if p.sender == EventRole::System {
-            let w = inner_w * 0.65;
-            layer.clipped_rounded_rect(Rect::new(g.track.x + pad, by, w, bh), radius, rgba(0xa5b4fc, 0.42), clip);
-        } else {
-            let w = inner_w * 0.82;
-            let bx = g.track.x + pad;
-            if !g.slim && bh >= 9. * scale {
-                layer.clipped_rounded_rect(Rect::new(bx, by, w, bh), radius, rgba(0x94a3b8, 0.14), clip);
-                let stripe_step = 3. * scale;
-                let stripe_h = (1.5 * scale).max(1.);
-                let mut sy = by + 2. * scale;
-                let mut line = 0u64;
-                while sy + stripe_h <= by + bh - 1.5 * scale {
-                    let mix = p
-                        .stamp
-                        .wrapping_add(index as u64)
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(line.wrapping_mul(1442695040888963407));
-                    let frac = 0.45 + ((mix >> 56) as f32 / 255.) * 0.48;
-                    layer.clipped_rect(
-                        Rect::new(bx + 2. * scale, sy, ((w - 4. * scale) * frac).max(2. * scale), stripe_h),
-                        rgba(0x94a3b8, 0.28),
-                        clip,
-                    );
-                    sy += stripe_step;
-                    line += 1;
-                }
-            } else {
-                layer.clipped_rounded_rect(Rect::new(bx, by, w, bh), radius, rgba(0x94a3b8, 0.32), clip);
-            }
-        }
+    if clip.width <= 0. || clip.height <= 0. {
+        return;
     }
 
+    let tex_h = ((g.track.height / scale).ceil() as u32).clamp(1, 2048);
+    let map_scroll_dp = g.map_scroll / scale;
+    let map_scroll_px = map_scroll_dp.floor() as i32;
+    let subpixel_y = (map_scroll_px as f32 - map_scroll_dp) * scale;
+
+    if transcript.minimap.rows.len() > transcript.placed.len() + 64 {
+        let live: std::collections::HashSet<&str> = transcript.placed.iter().map(|p| p.key.as_str()).collect();
+        transcript.minimap.rows.retain(|k, _| live.contains(k.as_str()));
+    }
+
+    let mut visible_indices = Vec::new();
+    let mut hash = DefaultHasher::new();
+    session.hash(&mut hash);
+    tex_h.hash(&mut hash);
+    map_scroll_px.hash(&mut hash);
+
+    for (index, p) in transcript.placed.iter().enumerate() {
+        let y0 = ((p.top * g.scale_y) / scale).round() as i32 - map_scroll_px;
+        let raw_h = (p.height * g.scale_y) / scale;
+        let gap = if raw_h >= 4. { 1. } else { 0. };
+        let h_px = ((raw_h - gap).max(2.)).round() as u32;
+        if y0 + h_px as i32 <= 0 || y0 >= tex_h as i32 {
+            continue;
+        }
+        p.key.hash(&mut hash);
+        p.stamp.hash(&mut hash);
+        y0.hash(&mut hash);
+        h_px.hash(&mut hash);
+        let needs_raster = transcript
+            .minimap
+            .rows
+            .get(&p.key)
+            .is_none_or(|c| c.stamp != p.stamp || c.height_px != h_px);
+        if needs_raster {
+            let height_px = h_px;
+            let mut buf = vec![0u8; (TEX_W * height_px * 4) as usize];
+            let (bx, bw) = bubble_columns(p);
+            let is_detail = matches!(p.item, ItemId::Details { .. } | ItemId::Tool(_));
+            let (bg, accent, ink) = if p.sender == EventRole::User {
+                (srgb(0x164e63, 195), Some((bx + bw - 2, 2, srgb(0x38bdf8, 220))), srgb(0xdcf4ff, 185))
+            } else if p.error {
+                (srgb(0x3b1c22, 205), Some((bx, 2, srgb(0xff7b72, 230))), srgb(0xffb4ab, 185))
+            } else if is_detail {
+                (srgb(0x1e2937, 155), Some((bx, 2, srgb(0x64748b, 180))), srgb(0x94a3b8, 150))
+            } else if p.sender == EventRole::System {
+                (srgb(0x212744, 185), Some((bx, 2, srgb(0xa5b4fc, 215))), srgb(0xc7d2fe, 175))
+            } else {
+                (srgb(0x18212b, 185), None, srgb(0xcbd5e1, 155))
+            };
+
+            fill_rect(&mut buf, TEX_W, height_px, bx, 0, bw, height_px, bg);
+            if let Some((ax, aw, acol)) = accent {
+                fill_rect(&mut buf, TEX_W, height_px, ax, 0, aw, height_px, acol);
+            }
+
+            let attachment = row_attachment(chat, p);
+            let attach_h = attachment.map_or(0u32, |(_, a)| (attachments::card_height(a) * BASE_SCALE).round() as u32);
+            let inner_x = bx + 4;
+            let inner_w = bw.saturating_sub(8).max(4);
+
+            if let Some((_, file)) = attachment {
+                let panel_h = (6.8_f32).round() as u32;
+                let panel_y = height_px.saturating_sub(panel_h + 1);
+                fill_rect(&mut buf, TEX_W, height_px, inner_x, panel_y, inner_w, panel_h.min(height_px), srgb(0x223041, 210));
+                fill_rect(&mut buf, TEX_W, height_px, inner_x + inner_w.saturating_sub(8), panel_y + 2, 6, 2, srgb(0x67d4ff, 190));
+                if file.kind == AttachmentKind::Image {
+                    let cap_gap = if file.caption.as_ref().is_some_and(|s| !s.is_empty()) { 2 } else { 0 };
+                    let img_h = (21.6_f32).round() as u32;
+                    let img_y = panel_y.saturating_sub(img_h + 1 + cap_gap);
+                    let actual_h = img_h.min(panel_y.saturating_sub(img_y));
+                    if actual_h >= 4 {
+                        fill_rect(&mut buf, TEX_W, height_px, inner_x, img_y, inner_w, actual_h, srgb(0x0b1118, 220));
+                        fill_rect(&mut buf, TEX_W, height_px, inner_x, img_y, inner_w, 1, srgb(0x38bdf8, 95));
+                        fill_rect(&mut buf, TEX_W, height_px, inner_x, img_y + actual_h - 1, inner_w, 1, srgb(0x38bdf8, 95));
+                    }
+                }
+            }
+
+            let mut owned_text = String::new();
+            let text_source = match &p.item {
+                ItemId::Details { .. } => {
+                    if height_px >= 3 {
+                        fill_rect(&mut buf, TEX_W, height_px, inner_x, height_px / 2, (inner_w / 2).max(6), 1, ink);
+                    }
+                    None
+                }
+                ItemId::Tool(id) => chat.feed.event(id).and_then(|ev| {
+                    let name = ev.tool_name.as_deref().unwrap_or("tool");
+                    if height_px <= 5 {
+                        let w = (name.chars().count() as u32 + 4).min(inner_w);
+                        fill_rect(&mut buf, TEX_W, height_px, inner_x, height_px / 2, w, 1, ink);
+                        return None;
+                    }
+                    owned_text.push_str(name);
+                    if !ev.text.is_empty() {
+                        owned_text.push('\n');
+                        owned_text.push_str(&ev.text);
+                    }
+                    Some((owned_text.as_str(), true))
+                }),
+                ItemId::Message(id) => chat.feed.messages.get(id).map(|m| {
+                    let text = m.text(&chat.feed, &chat.local);
+                    let err = m
+                        .event
+                        .as_deref()
+                        .and_then(|eid| chat.feed.event(eid))
+                        .and_then(|e| e.error_message.as_deref())
+                        .filter(|s| !s.is_empty());
+                    if let Some(err) = err {
+                        if !text.is_empty() {
+                            owned_text.push_str(text);
+                            owned_text.push_str("\n\n");
+                        }
+                        owned_text.push_str(err);
+                        (owned_text.as_str(), false)
+                    } else {
+                        (text, false)
+                    }
+                }),
+            };
+
+            let text_top = if height_px > 6 { 3 } else { 1 };
+            let text_bottom = height_px.saturating_sub(attach_h + 1);
+            if let Some((raw_text, force_code)) = text_source
+                && text_bottom > text_top
+                && !raw_text.is_empty()
+            {
+                let avail_h = text_bottom - text_top;
+                let lines = collect_lines(raw_text, inner_w as usize, force_code);
+                if !lines.is_empty() {
+                    let natural_h = (lines.len() as u32) * 2;
+                    for (idx, line) in lines.iter().enumerate() {
+                        let y = if natural_h <= avail_h {
+                            text_top + (idx as u32) * 2
+                        } else {
+                            text_top + ((idx as u64 * avail_h as u64) / lines.len() as u64) as u32
+                        };
+                        if y >= text_bottom {
+                            break;
+                        }
+                        match line.kind {
+                            LineKind::Blank => continue,
+                            LineKind::Code => {
+                                let row_h = if y + 1 < text_bottom { 2 } else { 1 };
+                                fill_rect(&mut buf, TEX_W, height_px, inner_x, y, inner_w, row_h, srgb(0x0b121b, 200));
+                            }
+                            LineKind::Quote => {
+                                fill_rect(&mut buf, TEX_W, height_px, inner_x, y, 1, 1, srgb(0x67d4ff, 200));
+                            }
+                            LineKind::List => {
+                                let dot_x = inner_x + (line.indent.saturating_sub(2) as u32).min(inner_w - 1);
+                                fill_rect(&mut buf, TEX_W, height_px, dot_x, y, 1, 1, srgb(0x67d4ff, 210));
+                            }
+                            LineKind::Heading(_) | LineKind::Prose => {}
+                        }
+                        let mut x = inner_x + (line.indent as u32);
+                        let max_x = inner_x + inner_w;
+                        for ch in line.text.chars() {
+                            if x >= max_x {
+                                break;
+                            }
+                            if !ch.is_whitespace() {
+                                let col = match line.kind {
+                                    LineKind::Heading(1) => srgb(0x67d4ff, 235),
+                                    LineKind::Heading(_) => srgb(0xe5eaf0, 220),
+                                    LineKind::Code => {
+                                        if ch.is_ascii_punctuation() {
+                                            srgb(0x7dd3fc, 170)
+                                        } else if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                                            srgb(0x93c5fd, 185)
+                                        } else {
+                                            srgb(0xa8c5da, 155)
+                                        }
+                                    }
+                                    _ => {
+                                        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+                                            [ink[0], ink[1], ink[2], ink[3].saturating_add(35)]
+                                        } else {
+                                            ink
+                                        }
+                                    }
+                                };
+                                let i = (y * TEX_W + x) as usize * 4;
+                                blend_pixel(&mut buf[i..i + 4], col);
+                                if matches!(line.kind, LineKind::Heading(1 | 2)) && y + 1 < text_bottom {
+                                    let i2 = ((y + 1) * TEX_W + x) as usize * 4;
+                                    blend_pixel(&mut buf[i2..i2 + 4], [col[0], col[1], col[2], col[3] / 2]);
+                                }
+                            }
+                            x += 1;
+                        }
+                    }
+                }
+            }
+            transcript.minimap.rows.insert(p.key.clone(), CachedRow { stamp: p.stamp, height_px: h_px, pixels: buf });
+        }
+        visible_indices.push((index, y0, h_px));
+    }
+    let strip_stamp = hash.finish();
+
+    let tex_rect = Rect::new(g.track.x, g.track.y + subpixel_y, g.track.width, tex_h as f32 * scale);
+    layer.above();
+    renderer.draw_rgba(layer, "tau-minimap/strip", TEX_W, tex_h, strip_stamp, tex_rect, clip, |buf| {
+        for &(index, y0, h_px) in &visible_indices {
+            let p = &transcript.placed[index];
+            let Some(cached) = transcript.minimap.rows.get(&p.key) else {
+                continue;
+            };
+            let src_start = (-y0).max(0) as u32;
+            let dst_start = y0.max(0) as u32;
+            let copy_rows = h_px.saturating_sub(src_start).min(tex_h.saturating_sub(dst_start));
+            let row_bytes = (TEX_W * 4) as usize;
+            for r in 0..copy_rows {
+                let s0 = (src_start + r) as usize * row_bytes;
+                let d0 = (dst_start + r) as usize * row_bytes;
+                buf[d0..d0 + row_bytes].copy_from_slice(&cached.pixels[s0..s0 + row_bytes]);
+            }
+        }
+    });
+
+    // Draw real image thumbnails over their minimap bubble frames (at most 1 fresh decode per idle frame).
+    let scrolling = transcript.scroll.moving() || dragging;
+    let mut decode_budget = usize::from(!scrolling);
+    let mut pending_thumb = false;
+    let sx = g.track.width / TEX_W as f32;
+    for &(index, y0, h_px) in &visible_indices {
+        let p = &transcript.placed[index];
+        let Some((entry_id, file)) = row_attachment(chat, p) else {
+            continue;
+        };
+        if file.kind != AttachmentKind::Image {
+            continue;
+        }
+        let path = controller.attachment_path(session, entry_id);
+        let dl_key = Controller::download_key(session, entry_id);
+        let cached_on_disk = path.is_file()
+            && controller.downloads.get(&dl_key).is_none_or(|d| d.status.done && d.status.failure.is_none());
+        if !cached_on_disk {
+            continue;
+        }
+        let (bx, bw) = bubble_columns(p);
+        let inner_x = (bx + 4) as f32;
+        let inner_w = bw.saturating_sub(8).max(4) as f32;
+        let panel_h = 7_u32;
+        let panel_y = h_px.saturating_sub(panel_h + 1);
+        let cap_gap = if file.caption.as_ref().is_some_and(|s| !s.is_empty()) { 2 } else { 0 };
+        let img_h = 22_u32;
+        let img_y = panel_y.saturating_sub(img_h + 1 + cap_gap);
+        let actual_h = img_h.min(panel_y.saturating_sub(img_y));
+        if actual_h < 4 {
+            continue;
+        }
+        let frame = Rect::new(
+            g.track.x + inner_x * sx,
+            g.track.y + subpixel_y + (y0 + img_y as i32) as f32 * scale,
+            inner_w * sx,
+            actual_h as f32 * scale,
+        );
+        let frame_clip = intersect(frame, clip);
+        if frame_clip.width <= 0. || frame_clip.height <= 0. {
+            continue;
+        }
+        match renderer.minimap_image(&path, decode_budget > 0) {
+            MinimapThumb::Ready(thumb_key, tw, th, decoded_now) => {
+                if decoded_now {
+                    decode_budget = decode_budget.saturating_sub(1);
+                }
+                let fit = (frame.width / tw.max(1) as f32).min(frame.height / th.max(1) as f32);
+                let rw = tw as f32 * fit;
+                let rh = th as f32 * fit;
+                let fit_rect = Rect::new(
+                    frame.x + (frame.width - rw) / 2.,
+                    frame.y + (frame.height - rh) / 2.,
+                    rw,
+                    rh,
+                );
+                layer.images.push((thumb_key, fit_rect, frame_clip));
+            }
+            MinimapThumb::Pending => {
+                pending_thumb = true;
+            }
+            MinimapThumb::Unavailable => {}
+        }
+    }
+    if pending_thumb && !scrolling {
+        *dirty = true;
+    }
+
+    layer.above();
     let slider_fill = if dragging {
         rgba(0x67d4ff, 0.24)
     } else if hovered {
         rgba(0x94a3b8, 0.22)
     } else {
-        rgba(0x94a3b8, 0.14)
+        rgba(0x94a3b8, 0.13)
     };
     let edge_color = if dragging {
-        rgba(0x67d4ff, 0.90)
+        rgba(0x67d4ff, 0.92)
     } else if hovered {
-        rgba(0x67d4ff, 0.65)
+        rgba(0x67d4ff, 0.68)
     } else {
         rgba(0x94a3b8, 0.42)
     };
@@ -191,10 +574,10 @@ pub(super) fn paint(
         clip,
     );
     let hairline = scale.max(1.);
-    layer.clipped_rect(Rect::new(g.slider.x, g.slider.y, g.slider.width, hairline), rgba(0x94a3b8, 0.25), clip);
+    layer.clipped_rect(Rect::new(g.slider.x, g.slider.y, g.slider.width, hairline), rgba(0x94a3b8, 0.28), clip);
     layer.clipped_rect(
         Rect::new(g.slider.x, g.slider.y + g.slider.height - hairline, g.slider.width, hairline),
-        rgba(0x94a3b8, 0.25),
+        rgba(0x94a3b8, 0.28),
         clip,
     );
 }
@@ -203,17 +586,16 @@ pub(super) fn route(
     transcript: &mut Transcript,
     viewport: Rect,
     scale: f32,
-    mobile: bool,
     event: &Event<'_>,
     interact: &mut UiInteract,
 ) -> (bool, bool) {
     let key = Transcript::minimap_key();
-    let Some(g) = Geometry::compute(viewport, transcript.scroll.value, transcript.scroll.max, scale, mobile) else {
+    let Some(g) = Geometry::compute(viewport, transcript.scroll.value, transcript.scroll.max, scale) else {
         if let Event::Up { pointer, .. } = *event
             && interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer)
         {
             interact.pressed = None;
-            transcript.minimap_drag = None;
+            transcript.minimap.drag = None;
         }
         return (false, false);
     };
@@ -234,7 +616,7 @@ pub(super) fn route(
                 transcript.scroll.set(target);
                 0.5
             };
-            transcript.minimap_drag = Some(grab);
+            transcript.minimap.drag = Some(grab);
             let mut p = PointerPress::new(key, pointer, point, touch, true, Instant::now());
             p.dragged = true;
             interact.pressed = Some(p);
@@ -244,7 +626,7 @@ pub(super) fn route(
         Event::Move { pointer, point }
             if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) =>
         {
-            if let Some(grab) = transcript.minimap_drag {
+            if let Some(grab) = transcript.minimap.drag {
                 let target = g.scroll_for_drag(point.y, grab, transcript.scroll.max);
                 transcript.scroll.set(target);
                 if let Some(p) = interact.pressed.as_mut() {
@@ -258,7 +640,7 @@ pub(super) fn route(
             if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) =>
         {
             interact.pressed = None;
-            transcript.minimap_drag = None;
+            transcript.minimap.drag = None;
             interact.dirty = true;
             (true, true)
         }
@@ -273,15 +655,14 @@ mod tests {
     #[test]
     fn short_transcript_uses_direct_scale_and_jumps_to_clicked_document_position() {
         let viewport = Rect::new(0., 0., 1000., 800.);
-        // Total height = 2400px -> content_h = 192px <= 800px track.
-        let g = Geometry::compute(viewport, 0., 1600., 1., false).unwrap();
-        assert!(!g.slim);
+        // Total height = 2400px -> content_h = 240px <= 800px track.
+        let g = Geometry::compute(viewport, 0., 1600., 1.).unwrap();
         assert_eq!(g.track.width, 76.);
         assert_eq!(g.map_scroll, 0.);
-        assert!((g.slider.height - 64.).abs() < 0.01);
+        assert!((g.slider.height - 80.).abs() < 0.01);
         assert_eq!(g.slider.y, 0.);
-        // Clicking at y = 96px -> doc_y = 1200px -> centered viewport at 1200 - 400 = 800px.
-        let jumped = g.scroll_for_jump(96., viewport.height, 1600.);
+        // Clicking at y = 120px -> doc_y = 1200px -> centered viewport at 1200 - 400 = 800px.
+        let jumped = g.scroll_for_jump(120., viewport.height, 1600.);
         assert!((jumped - 800.).abs() < 0.01);
     }
 
@@ -291,30 +672,28 @@ mod tests {
         let scroll_max = 20_000.;
         for ratio in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
             let scroll = ratio * scroll_max;
-            let g = Geometry::compute(viewport, scroll, scroll_max, 1., false).unwrap();
+            let g = Geometry::compute(viewport, scroll, scroll_max, 1.).unwrap();
             let doc_top_screen_y = g.track.y + scroll * g.scale_y - g.map_scroll;
             assert!(
                 (doc_top_screen_y - g.slider.y).abs() < 0.05,
                 "ratio {ratio}: doc_top={doc_top_screen_y}, slider_y={}",
                 g.slider.y
             );
+            let dragged = g.scroll_for_drag(g.slider.y + 0.3 * g.slider.height, 0.3, scroll_max);
+            assert!(
+                (dragged - scroll).abs() < 0.5,
+                "ratio {ratio}: dragged={dragged}, scroll={scroll}"
+            );
         }
-        let mid = Geometry::compute(viewport, 10_000., scroll_max, 1., false).unwrap();
-        let dragged = mid.scroll_for_drag(mid.track.y + mid.track.height, 1., scroll_max);
-        assert!((dragged - scroll_max).abs() < 0.01);
-        let top = mid.scroll_for_drag(mid.track.y, 0., scroll_max);
-        assert!(top.abs() < 0.01);
     }
 
     #[test]
-    fn mobile_and_narrow_viewports_use_slim_strip() {
-        let mobile_vp = Rect::new(0., 0., 390., 700.);
-        let g = Geometry::compute(mobile_vp, 100., 2000., 1., true).unwrap();
-        assert!(g.slim);
-        assert_eq!(g.track.width, 32.);
-        let narrow_desktop = Rect::new(0., 0., 480., 700.);
-        let g2 = Geometry::compute(narrow_desktop, 100., 2000., 1., false).unwrap();
-        assert!(g2.slim);
-        assert_eq!(g2.track.width, 32.);
+    fn markdown_lines_preserve_headings_code_blocks_and_wrapping() {
+        let sample = "# Heading\n\nSome prose that is long enough to wrap cleanly\n\n```rust\n    let x = 1;\n```\n- item";
+        let lines = collect_lines(sample, 24, false);
+        assert!(matches!(lines[0].kind, LineKind::Heading(1)));
+        assert!(matches!(lines[1].kind, LineKind::Blank));
+        assert!(lines.iter().any(|l| matches!(l.kind, LineKind::Code) && l.indent == 2));
+        assert!(lines.iter().any(|l| matches!(l.kind, LineKind::List)));
     }
 }
