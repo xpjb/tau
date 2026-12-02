@@ -30,8 +30,8 @@ fn rgba(hex: u32, alpha: f32) -> Color {
 }
 
 pub(super) enum Drag {
-    Slider { grab: f32, start: Vec2, moved: bool },
-    Offset { start: Vec2, start_scroll: f32, moved: bool, pending: Option<Jump> },
+    Slider { grab: f32, start: Vec2, moved: bool, pending: Option<Jump> },
+    Offset { start: Vec2, moved: bool, pending: Option<Jump> },
 }
 
 pub(super) struct Jump { key: Option<String>, frac: f32, fallback: f32 }
@@ -94,9 +94,14 @@ pub(super) fn update(transcript: &mut Transcript, viewport: Rect, scale: f32, dt
         .unwrap_or(jump.fallback)
         .clamp(0., transcript.scroll.max);
     let diff = target - transcript.scroll.value;
+    let target_measured = transcript.placed.iter()
+        .filter(|p| p.top + p.height >= target - viewport.height && p.top <= target + viewport.height)
+        .all(|p| p.exact);
     if diff.abs() <= 0.75 * scale {
         transcript.scroll.set(target);
-        transcript.minimap.jump = None;
+        if target_measured {
+            transcript.minimap.jump = None;
+        }
     } else {
         let alpha = 1. - (-dt.clamp(0.001, 0.05) / JUMP_TAU_SECS).exp();
         transcript.scroll.set(transcript.scroll.value + diff * alpha);
@@ -236,42 +241,45 @@ pub(super) fn route(
                 transcript.autoscroll = None;
                 transcript.history_attempt = None;
             }
-            let (drag, jumped) = if contains(g.slider, point) {
+            let doc_y = g.doc_y_at(point.y);
+            let fallback = g.scroll_for_jump(point.y, viewport.height, transcript.scroll.max);
+            let anchor = transcript.placed.iter().find(|p| p.top + p.height >= doc_y).or_else(|| transcript.placed.last());
+            let jump = Jump {
+                key: anchor.map(|p| p.key.clone()),
+                frac: anchor.map_or(0., |p| ((doc_y - p.top) / p.height.max(1.)).clamp(0., 1.)),
+                fallback,
+            };
+            let drag = if contains(g.slider, point) {
                 if !touch { transcript.minimap.jump = None; }
-                (Drag::Slider { grab: ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.), start: point, moved: !touch }, !touch)
+                Drag::Slider { grab: ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.), start: point, moved: false, pending: Some(jump) }
             } else {
-                let doc_y = g.doc_y_at(point.y);
-                let fallback = g.scroll_for_jump(point.y, viewport.height, transcript.scroll.max);
-                let anchor = transcript.placed.iter().find(|p| p.top + p.height >= doc_y).or_else(|| transcript.placed.last());
-                let jump = Jump {
-                    key: anchor.map(|p| p.key.clone()),
-                    frac: anchor.map_or(0., |p| ((doc_y - p.top) / p.height.max(1.)).clamp(0., 1.)),
-                    fallback,
-                };
                 // Defer touch jumps until release/vertical drag so right-edge Android back swipes never move scroll.
                 let pending = if touch { Some(jump) } else { transcript.minimap.jump = Some(jump); None };
-                (Drag::Offset { start: point, start_scroll: fallback, moved: false, pending }, false)
+                Drag::Offset { start: point, moved: false, pending }
             };
             transcript.minimap.drag = Some(drag);
             let mut p = PointerPress::new(key, pointer, point, touch, true, Instant::now());
             p.dragged = !touch;
             interact.pressed = Some(p);
             interact.dirty = true;
-            (true, jumped)
+            (true, false)
         }
         Event::Move { pointer, point } if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) => {
+            let touch = interact.pressed.is_some_and(|p| p.touch);
+            let threshold = if touch { 8. * scale } else { 4. * scale };
             let mut scrolled = false;
             let mut cancelled = false;
             if let Some(drag) = transcript.minimap.drag.as_mut() {
                 match drag {
-                    Drag::Slider { grab, start, moved } => {
+                    Drag::Slider { grab, start, moved, pending } => {
                         let dx = (point.x - start.x).abs();
                         let dy = (point.y - start.y).abs();
-                        if !*moved && dx > 7. * scale && dx > dy {
+                        if !*moved && touch && dx > 7. * scale && dx > dy {
                             cancelled = true;
-                        } else if *moved || (dy > 4. * scale && dy >= dx) {
+                        } else if *moved || (dy > threshold && (!touch || dy >= dx)) {
                             if !*moved {
                                 *moved = true;
+                                *pending = None;
                                 transcript.scroll.stop();
                                 transcript.autoscroll = None;
                                 transcript.history_attempt = None;
@@ -281,12 +289,12 @@ pub(super) fn route(
                             scrolled = true;
                         }
                     }
-                    Drag::Offset { start, start_scroll, moved, pending } => {
+                    Drag::Offset { start, moved, pending } => {
                         let dx = (point.x - start.x).abs();
                         let dy = (point.y - start.y).abs();
-                        if !*moved && pending.is_some() && dx > 7. * scale && dx > dy {
+                        if !*moved && touch && dx > 7. * scale && dx > dy {
                             cancelled = true;
-                        } else if *moved || (dy > 4. * scale && (pending.is_none() || dy >= dx)) {
+                        } else if *moved || (dy > threshold && (!touch || dy >= dx)) {
                             if !*moved {
                                 *moved = true;
                                 *pending = None;
@@ -295,7 +303,7 @@ pub(super) fn route(
                                 transcript.history_attempt = None;
                                 transcript.minimap.jump = None;
                             }
-                            transcript.scroll.set((*start_scroll + ((point.y - start.y) / g.drag_travel()) * transcript.scroll.max).clamp(0., transcript.scroll.max));
+                            transcript.scroll.set(g.scroll_for_drag(point.y, 0.5, transcript.scroll.max));
                             scrolled = true;
                         }
                     }
@@ -317,9 +325,8 @@ pub(super) fn route(
         Event::Up { pointer, .. } if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) => {
             interact.pressed = None;
             let dragged = match transcript.minimap.drag.take() {
-                Some(Drag::Slider { moved, .. }) => moved,
-                Some(Drag::Offset { moved: true, .. }) => true,
-                Some(Drag::Offset { moved: false, pending: Some(jump), .. }) => {
+                Some(Drag::Slider { moved: true, .. } | Drag::Offset { moved: true, .. }) => true,
+                Some(Drag::Slider { moved: false, pending: Some(jump), .. } | Drag::Offset { moved: false, pending: Some(jump), .. }) => {
                     transcript.scroll.stop();
                     transcript.autoscroll = None;
                     transcript.history_attempt = None;
@@ -414,5 +421,41 @@ mod tests {
         assert!(t.minimap.jump.is_none());
         assert_eq!(route(&mut t, viewport, 1., &Event::Up { pointer: 2, point: edge }, &mut interact), (true, false));
         assert!(t.minimap.jump.is_some());
+    }
+
+    #[test]
+    fn jump_waits_for_unmeasured_rows_in_target_viewport_and_lands_centered_in_slider() {
+        let viewport = Rect::new(0., 0., 1000., 800.);
+        let mut t = Transcript::new();
+        t.scroll.max = 20_000.;
+        t.scroll.value = 18_000.;
+        t.placed.push(Placed {
+            key: "above".into(), item: ItemId::Details { key: "above".into(), first: "1".into() },
+            stamp: 1, exact: false, top: 9_600., height: 80., sender: EventRole::Assistant,
+            error: false, text_keys: vec![], overflow: 0.,
+        });
+        t.placed.push(Placed {
+            key: "target".into(), item: ItemId::Details { key: "target".into(), first: "2".into() },
+            stamp: 1, exact: true, top: 10_000., height: 400., sender: EventRole::Assistant,
+            error: false, text_keys: vec![], overflow: 0.,
+        });
+        t.minimap.jump = Some(Jump { key: Some("target".into()), frac: 0.5, fallback: 9_800. });
+        for _ in 0..40 { update(&mut t, viewport, 1., 0.016); }
+        // Must still hold jump while "above" in the target viewport is unmeasured.
+        assert!(t.minimap.jump.is_some());
+        assert!((t.scroll.value - 9_800.).abs() < 1.0);
+
+        // Simulate paint_transcript measuring "above" (+420 px), pushing "target" down.
+        t.placed[0].height = 500.;
+        t.placed[0].exact = true;
+        t.placed[1].top = 10_420.;
+        for _ in 0..40 { if !update(&mut t, viewport, 1., 0.016) { break; } }
+        assert!(t.minimap.jump.is_none());
+        let expected_scroll = 10_420. + 200. - 400.;
+        assert!((t.scroll.value - expected_scroll).abs() < 1.0, "got {}, expected {expected_scroll}", t.scroll.value);
+        let g = Geometry::compute(viewport, t.scroll.value, t.scroll.max, 1.).unwrap();
+        let target_center_y = g.track.y + (10_420. + 200.) * g.scale_y - g.map_scroll;
+        let slider_center_y = g.slider.y + g.slider.height * 0.5;
+        assert!((target_center_y - slider_center_y).abs() < 1.0, "target_y={target_center_y}, slider_center={slider_center_y}");
     }
 }
