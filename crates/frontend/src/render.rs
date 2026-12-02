@@ -221,16 +221,12 @@ impl MessageView {
     }
 }
 struct Image {
+    #[allow(dead_code)]
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
     width: u32,
     height: u32,
     used: u64,
-}
-pub enum MinimapThumb {
-    Ready(PathBuf, u32, u32, bool),
-    Pending,
-    Unavailable,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct TextPoint {
@@ -246,6 +242,7 @@ pub struct Renderer {
     pub(crate) trace: Option<trace::Trace>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    surface_format: wgpu::TextureFormat,
     pub text: TextService,
     pub faces: Faces,
     pub messages: HashMap<String, MessageView>,
@@ -257,9 +254,9 @@ pub struct Renderer {
     image_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     images: HashMap<PathBuf, Image>,
-    thumbs: HashMap<PathBuf, Option<Image>>,
+    minimap: HashMap<PathBuf, Image>,
+    minimap_bytes: usize,
     icons: HashMap<PathBuf, (u64, Image)>,
-    rgba_scratch: Vec<u8>,
     scenes: HashMap<String, (barkdown::Scene, Rect)>,
     pub selection: Option<Selection>,
     message_order: Vec<String>,
@@ -383,6 +380,7 @@ impl Renderer {
             trace: trace::Trace::from_env(&ctx.device, ctx.surface_format),
             device: ctx.device.clone(),
             queue: ctx.queue.clone(),
+            surface_format: ctx.surface_format,
             text,
             faces,
             messages: HashMap::new(),
@@ -394,9 +392,9 @@ impl Renderer {
             image_layout,
             sampler,
             images: HashMap::new(),
-            thumbs: HashMap::new(),
+            minimap: HashMap::new(),
+            minimap_bytes: 0,
             icons: HashMap::new(),
-            rgba_scratch: vec![],
             scenes: HashMap::new(),
             selection: None,
             message_order: vec![],
@@ -530,6 +528,7 @@ impl Renderer {
         );
         message.view.height
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn message(
         &mut self,
         layer: &mut Layer,
@@ -537,8 +536,9 @@ impl Renderer {
         at: Vec2,
         viewport: Rect,
         horizontal: f32,
+        offscreen: bool,
     ) {
-        let selection = self.selection_range(key);
+        let selection = (!offscreen).then(|| self.selection_range(key)).flatten();
         let Some(message) = self.messages.get_mut(key) else {
             return;
         };
@@ -562,7 +562,9 @@ impl Renderer {
             }
         }
         layer.draws.append(&mut scene.draws);
-        self.scenes.insert(key.into(), (scene, viewport));
+        if !offscreen {
+            self.scenes.insert(key.into(), (scene, viewport));
+        }
     }
     pub fn clear_scenes(&mut self) {
         self.scenes.clear();
@@ -692,6 +694,8 @@ impl Renderer {
         for (_, mut m) in self.messages.drain() {
             m.view.release(&mut self.text);
         }
+        self.minimap.clear();
+        self.minimap_bytes = 0;
     }
     fn decode_image(path: &Path, max_dim: u32) -> Result<(Vec<u8>, u32, u32), String> {
         let mut reader = image::ImageReader::open(path)
@@ -734,64 +738,26 @@ impl Renderer {
         self.images.insert(path.to_owned(), image);
         Ok((width, height))
     }
-    pub fn minimap_image(&mut self, path: &Path, allow_decode: bool) -> MinimapThumb {
-        self.image_clock += 1;
-        let clock = self.image_clock;
-        if let Some(image) = self.images.get_mut(path) {
-            image.used = clock;
-            return MinimapThumb::Ready(path.to_owned(), image.width, image.height, false);
-        }
-        let thumb_key = PathBuf::from(format!("tau-thumb/{}", path.display()));
-        if let Some(entry) = self.thumbs.get_mut(&thumb_key) {
-            return match entry {
-                Some(image) => {
-                    image.used = clock;
-                    MinimapThumb::Ready(thumb_key, image.width, image.height, false)
-                }
-                None => MinimapThumb::Unavailable,
-            };
-        }
-        if !path.is_file() {
-            return MinimapThumb::Unavailable;
-        }
-        if !allow_decode {
-            return MinimapThumb::Pending;
-        }
-        if self.thumbs.len() >= 64
-            && let Some(oldest) = self
-                .thumbs
-                .iter()
-                .min_by_key(|(_, img)| img.as_ref().map_or(0, |i| i.used))
-                .map(|(k, _)| k.clone())
-        {
-            self.thumbs.remove(&oldest);
-        }
-        match Self::decode_image(path, 96) {
-            Ok((rgba, width, height)) => {
-                let image = self.upload_image(&rgba, width, height, clock);
-                self.thumbs.insert(thumb_key.clone(), Some(image));
-                MinimapThumb::Ready(thumb_key, width, height, true)
-            }
-            Err(_) => {
-                self.thumbs.insert(thumb_key, None);
-                MinimapThumb::Unavailable
-            }
-        }
+    fn make_bind_group(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
     }
-    fn upload_image(
-        &self,
-        rgba: &[u8],
-        width: u32,
-        height: u32,
-        used: u64,
-    ) -> Image {
+    fn upload_image(&self, rgba: &[u8], width: u32, height: u32, used: u64) -> Image {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Tau preview"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -802,82 +768,55 @@ impl Renderer {
         self.queue.write_texture(
             texture.as_image_copy(),
             rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
             texture.size(),
         );
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.image_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(
-                        &texture.create_view(&Default::default()),
-                    ),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-        Image {
-            texture,
-            bind,
-            width,
-            height,
-            used,
-        }
+        let bind = self.make_bind_group(&texture);
+        Image { texture, bind, width, height, used }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_rgba(
+    pub fn touch_minimap(&mut self, key: &Path) -> bool {
+        let Some(img) = self.minimap.get_mut(key) else { return false; };
+        self.image_clock += 1;
+        img.used = self.image_clock;
+        true
+    }
+    pub fn render_to_minimap(
         &mut self,
-        layer: &mut Layer,
-        key: &str,
-        width: u32,
-        height: u32,
-        stamp: u64,
-        rect: Rect,
-        clip: Rect,
-        fill: impl FnOnce(&mut [u8]),
+        key: PathBuf,
+        logical_w: f32,
+        logical_h: f32,
+        tex_w: u32,
+        tex_h: u32,
+        layer: &Layer,
     ) {
-        if width == 0 || height == 0 {
-            return;
+        let (tex_w, tex_h) = (tex_w.max(1), tex_h.max(1));
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Tau minimap"),
+            size: wgpu::Extent3d { width: tex_w, height: tex_h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.surface_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        self.encode_layer(&view, (tex_w, tex_h), (logical_w.max(1.), logical_h.max(1.)), wgpu::Color::TRANSPARENT, layer, false);
+        let bind = self.make_bind_group(&texture);
+        self.image_clock += 1;
+        let bytes = (tex_w as usize) * (tex_h as usize) * 4;
+        if let Some(old) = self.minimap.remove(&key) {
+            self.minimap_bytes = self.minimap_bytes.saturating_sub((old.width as usize) * (old.height as usize) * 4);
         }
-        let path = PathBuf::from(key);
-        let cached = self
-            .icons
-            .get(&path)
-            .is_some_and(|(old, image)| *old == stamp && image.width == width && image.height == height);
-        if !cached {
-            self.rgba_scratch.clear();
-            self.rgba_scratch.resize((width * height * 4) as usize, 0);
-            fill(&mut self.rgba_scratch);
-            if let Some((old, image)) = self.icons.get_mut(&path)
-                && image.width == width
-                && image.height == height
-            {
-                self.queue.write_texture(
-                    image.texture.as_image_copy(),
-                    &self.rgba_scratch,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(width * 4),
-                        rows_per_image: None,
-                    },
-                    image.texture.size(),
-                );
-                *old = stamp;
-            } else {
-                let image = self.upload_image(&self.rgba_scratch, width, height, 0);
-                self.icons.insert(path.clone(), (stamp, image));
+        const MINIMAP_VRAM_LIMIT: usize = 24 * 1024 * 1024;
+        while self.minimap_bytes + bytes > MINIMAP_VRAM_LIMIT && !self.minimap.is_empty() {
+            let Some(oldest) = self.minimap.iter().min_by_key(|(_, img)| img.used).map(|(k, _)| k.clone()) else { break; };
+            if let Some(old) = self.minimap.remove(&oldest) {
+                self.minimap_bytes = self.minimap_bytes.saturating_sub((old.width as usize) * (old.height as usize) * 4);
             }
         }
-        layer.images.push((path, rect, intersect(rect, clip)));
+        self.minimap_bytes += bytes;
+        self.minimap.insert(key, Image { texture, bind, width: tex_w, height: tex_h, used: self.image_clock });
     }
     pub fn icon(
         &mut self,
@@ -911,22 +850,33 @@ impl Renderer {
         }
         layer.images.push((key, rect, intersect(rect, clip)));
     }
-    pub fn draw(&mut self, ctx: &Ctx, target: &wgpu::TextureView, layer: &Layer) {
-        #[cfg(not(target_os = "android"))]
-        let prepare_scope = living_telemetry::scope!("renderer", "prepare");
-        let trace_started = self.trace.as_ref().map(|_| std::time::Instant::now());
+    fn encode_layer(
+        &mut self,
+        target: &wgpu::TextureView,
+        (width, height): (u32, u32),
+        (lw, lh): (f32, f32),
+        clear: wgpu::Color,
+        layer: &Layer,
+        traced: bool,
+    ) -> (Vec<sanscale::Batch>, trace::Commands) {
         let mut commands = trace::Commands::default();
-        let text_before = trace_started.and_then(|_| trace::text_commands());
-        let (width, height) = ctx.size();
-        self.text
-            .set_transform(TextService::pixel_ortho(width, height));
-        let ndc = |x: f32, y: f32| [x / width as f32 * 2. - 1., 1. - y / height as f32 * 2.];
+        let text_before = traced.then(trace::text_commands).flatten();
+        let (sx, sy) = (width as f32 / lw, height as f32 / lh);
+        self.text.set_pixel_scale(sx.min(sy));
+        self.text.set_transform([
+            2. / lw, 0., 0., 0.,
+            0., -2. / lh, 0., 0.,
+            0., 0., -1., 0.,
+            -1., 1., 0., 1.,
+        ]);
+        let ndc = |x: f32, y: f32| [x / lw * 2. - 1., 1. - y / lh * 2.];
+        let scale_clip = |r: Rect| Rect::new(r.x * sx, r.y * sy, r.width * sx, r.height * sy);
         let layers = layer.batches().collect::<Vec<_>>();
         let mut batches = vec![];
         let mut shapes = vec![];
         let mut image_buffers = vec![];
         for layer in &layers {
-            batches.push(self.text.prepare(&ctx.device, &ctx.queue, layer.draws));
+            batches.push(self.text.prepare(&self.device, &self.queue, layer.draws));
             let mut vertices = vec![];
             for shape in layer.rects {
                 let r = shape.clip;
@@ -942,10 +892,7 @@ impl Renderer {
                     vertices.push(Vertex {
                         position: ndc(x, y),
                         color: shape.color.0,
-                        local: [
-                            x - full.x - full.width * 0.5,
-                            y - full.y - full.height * 0.5,
-                        ],
+                        local: [x - full.x - full.width * 0.5, y - full.y - full.height * 0.5],
                         half_size: [full.width * 0.5, full.height * 0.5],
                         corners: shape.corners,
                         ripple: shape.ripple.map_or([0.; 4], |(center, radius)| [
@@ -959,12 +906,11 @@ impl Renderer {
             }
             shapes.push((
                 vertices.len() as u32,
-                ctx.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: None,
-                        contents: bytemuck::cast_slice(&vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
             ));
             let buffers = layer
                 .images
@@ -982,21 +928,16 @@ impl Renderer {
                         let p = ndc(x, y);
                         [p[0], p[1], u, v]
                     });
-                    ctx.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: None,
-                            contents: bytemuck::cast_slice(&verts),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        })
+                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: None,
+                        contents: bytemuck::cast_slice(&verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    })
                 })
                 .collect::<Vec<_>>();
             image_buffers.push(buffers);
         }
-        #[cfg(not(target_os = "android"))]
-        drop(prepare_scope);
-        #[cfg(not(target_os = "android"))]
-        let encode_scope = living_telemetry::scope!("renderer", "encode");
-        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Tau"),
@@ -1004,15 +945,7 @@ impl Renderer {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.0027,
-                            g: 0.004,
-                            b: 0.006,
-                            a: 1.,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1032,9 +965,9 @@ impl Renderer {
                     if let Some(image) = self
                         .images
                         .get(path)
+                        .or_else(|| self.minimap.get(path))
                         .or_else(|| self.icons.get(path).map(|(_, image)| image))
-                        .or_else(|| self.thumbs.get(path).and_then(Option::as_ref))
-                        && let Some([x, y, w, h]) = scissor(*clip, width, height)
+                        && let Some([x, y, w, h]) = scissor(scale_clip(*clip), width, height)
                     {
                         pass.set_scissor_rect(x, y, w, h);
                         pass.set_pipeline(&self.image_pipeline);
@@ -1045,11 +978,8 @@ impl Renderer {
                     }
                 }
                 for (index, segment) in batches[i].segments().iter().enumerate() {
-                    let clip =
-                        segment
-                            .clip
-                            .unwrap_or(Rect::new(0., 0., width as f32, height as f32));
-                    if let Some([x, y, w, h]) = scissor(clip, width, height) {
+                    let clip = segment.clip.unwrap_or(Rect::new(0., 0., lw, lh));
+                    if let Some([x, y, w, h]) = scissor(scale_clip(clip), width, height) {
                         pass.set_scissor_rect(x, y, w, h);
                         self.text.draw_segment(&mut pass, &batches[i], index);
                     } else {
@@ -1058,18 +988,22 @@ impl Renderer {
                 }
             }
         }
-        if trace_started.is_some() { commands.finish_text(text_before); }
-        #[cfg(not(target_os = "android"))]
-        drop(encode_scope);
-        #[cfg(not(target_os = "android"))]
-        let submit_scope = living_telemetry::scope!("renderer", "submit");
-        ctx.queue.submit([encoder.finish()]);
-        #[cfg(not(target_os = "android"))]
-        drop(submit_scope);
+        if traced { commands.finish_text(text_before); }
+        self.queue.submit([encoder.finish()]);
         commands.submitted = true;
+        (batches, commands)
+    }
+    pub fn draw(&mut self, ctx: &Ctx, target: &wgpu::TextureView, layer: &Layer) {
+        #[cfg(not(target_os = "android"))]
+        let _scope = living_telemetry::scope!("renderer", "draw");
+        let trace_started = self.trace.as_ref().map(|_| std::time::Instant::now());
+        let (width, height) = ctx.size();
+        let clear = wgpu::Color { r: 0.0027, g: 0.004, b: 0.006, a: 1. };
+        let (batches, commands) = self.encode_layer(target, (width, height), (width as f32, height as f32), clear, layer, trace_started.is_some());
         if let (Some(trace), Some(started)) = (&mut self.trace, trace_started) {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("renderer", "diagnostics");
+            let layers = layer.batches().collect::<Vec<_>>();
             trace.frame(ctx, &self.text, &layers, &batches, commands, started);
         }
     }

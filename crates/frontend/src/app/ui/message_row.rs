@@ -1,4 +1,5 @@
-use super::kit::{ButtonHit, Cursor, held_hit, key_pair, route_buttons};
+//! Immediate-mode transcript row measurement, painting, and event routing directly over Feed + Placed.
+use super::kit::{ButtonHit, Cursor, context_hit, held_hit, key_pair, route_buttons};
 use super::{Event, Menu, MenuChoice, ModalSpec, Operation};
 use crate::{
     app::{App, Info, attachments, code, literal},
@@ -48,11 +49,7 @@ impl ItemId {
             chat.local.pending.iter().any(|p| {
                 &p.request.id == id && matches!(p.request.command, ClientCommand::QueueControl { .. } | ClientCommand::Abort { .. })
             })
-        }) {
-            EventRole::System
-        } else {
-            EventRole::User
-        }
+        }) { EventRole::System } else { EventRole::User }
     }
     pub fn stamp(&self, chat: &Chat) -> u64 {
         let mut hash = std::hash::DefaultHasher::new();
@@ -90,391 +87,369 @@ impl ItemId {
         hash.finish()
     }
 }
+
 pub(in crate::app) fn is_detail(chat: &Chat, id: &MessageId) -> bool {
     chat.feed.messages[id].event.as_deref().and_then(|id| chat.feed.event(id)).is_some_and(crate::feed::is_detail_event)
 }
 
-#[derive(Clone)]
-pub(super) struct Disclosure {
-    pub key: String,
-    pub open: Option<bool>,
-    pub label: String,
-    pub error: bool,
-    pub top: f32,
+pub(super) fn row_attachment<'a>(chat: &'a Chat, item: &ItemId) -> Option<(&'a str, &'a ChatAttachment)> {
+    let ItemId::Message(id) = item else { return None; };
+    let ev = chat.feed.event(chat.feed.messages.get(id)?.event.as_deref()?)?;
+    ev.attachment.as_ref().map(|a| (ev.entry_id.as_str(), a))
 }
-impl Disclosure {
-    fn new(key: String) -> Self {
-        Self { key, open: None, label: String::new(), error: false, top: 0. }
-    }
-    fn height(&self, s: f32) -> f32 {
-        if self.open.is_some() { 28. * s } else { 18. * s }
-    }
-    fn rect(&self, x: f32, top: f32, width: f32, s: f32) -> Rect {
-        Rect::new(x - 4. * s, top + self.top, width + 8. * s, self.height(s))
-    }
-    fn hit(&self, row_key: &str, x: f32, top: f32, width: f32, clip: Rect, s: f32) -> Option<ButtonHit<(String, bool)>> {
-        let open = self.open?;
-        let r = self.rect(x, top, width, s);
-        Some(ButtonHit::rounded((self.key.clone(), !open), key_pair(&("disc", row_key), &self.key), r, clip, 4. * s, true))
-    }
-    fn paint(&self, row_key: &str, layer: &mut Layer, renderer: &mut Renderer, interact: &mut super::UiInteract, x: f32, top: f32, width: f32, clip: Rect, s: f32) {
-        let r = self.rect(x, top, width, s);
-        let ink = if self.error { 0xffb4ab } else { 0xb7c2ce };
-        let inset = if let Some(open) = self.open {
-            renderer.clipped_icon(layer, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(x, r.y + 6. * s, 14. * s, 14. * s), ink, clip);
-            18. * s
-        } else {
-            0.
-        };
-        renderer.clipped_label(layer, &self.label, Rect::new(x + inset, r.y + 5. * s, width - inset, 20. * s), if self.open.is_some() { 12. * s } else { 11. * s }, color(ink), false, clip);
-        if self.open.is_some() {
-            interact.highlight(layer, key_pair(&("disc", row_key), &self.key), r, [4. * s; 4], clip, true, false);
-        }
+
+fn disclosure_rect(x: f32, top: f32, y_off: f32, width: f32, open: Option<bool>, s: f32) -> Rect {
+    Rect::new(x - 4. * s, top + y_off, width + 8. * s, if open.is_some() { 28. } else { 18. } * s)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_disclosure(
+    row_key: &str,
+    key: &str,
+    label: &str,
+    open: Option<bool>,
+    error: bool,
+    x: f32,
+    top: f32,
+    y_off: f32,
+    width: f32,
+    clip: Rect,
+    s: f32,
+    offscreen: bool,
+    layer: &mut Layer,
+    renderer: &mut Renderer,
+    interact: &mut super::UiInteract,
+) {
+    let r = disclosure_rect(x, top, y_off, width, open, s);
+    let ink = if error { 0xffb4ab } else { 0xb7c2ce };
+    let inset = if let Some(open) = open {
+        renderer.clipped_icon(layer, if open { Icon::ChevronDown } else { Icon::ChevronRight }, Rect::new(x, r.y + 6. * s, 14. * s, 14. * s), ink, clip);
+        18. * s
+    } else { 0. };
+    renderer.clipped_label(layer, label, Rect::new(x + inset, r.y + 5. * s, width - inset, 20. * s), if open.is_some() { 12. * s } else { 11. * s }, color(ink), false, clip);
+    if !offscreen && open.is_some() {
+        interact.highlight(layer, key_pair(&("disc", row_key), &key), r, [4. * s; 4], clip, true, false);
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Section {
-    pub heading: Disclosure,
-    pub key: String,
-    pub top: f32,
-    pub height: f32,
-    pub visible: bool,
-}
-impl Section {
-    fn new(key: String) -> Self {
-        Self { key: format!("{key}:text"), heading: Disclosure::new(key), top: 0., height: 0., visible: false }
-    }
-    fn measure(&mut self, source: &str, length: u64, limited: bool, width: f32, top: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
-        self.visible = length > 0 || !source.is_empty();
-        if !self.visible { return top; }
-        let large = length > 1200 || source.bytes().filter(|b| *b == b'\n').count() >= 16;
-        let open = !large || model.chats[session].local.expansion.get(&self.heading.key).copied().unwrap_or(false);
-        self.heading.open = large.then_some(open);
-        self.heading.top = top;
-        self.top = top + self.heading.height(s);
-        self.height = 0.;
-        if open {
-            let mut text = code(source);
-            if limited { text.push_str("\n\n[Preview limited. Fetch the complete message with Copy.]"); }
-            self.height = renderer.message_height(&format!("{session}/{}", self.key), &text, width, 12. / 0.9 * s) + 6. * s;
-        }
-        self.top + self.height
-    }
-    fn paint(&self, row_key: &str, layer: &mut Layer, renderer: &mut Renderer, interact: &mut super::UiInteract, x: f32, top: f32, width: f32, session: &str, horizontal: f32, clip: Rect, s: f32) {
-        if !self.visible { return; }
-        self.heading.paint(row_key, layer, renderer, interact, x, top, width, clip, s);
-        if self.height > 0. {
-            let r = Rect::new(x, top + self.top, width, self.height);
-            renderer.message(layer, &format!("{session}/{}", self.key), Vec2::new(x, r.y), intersect(clip, Rect::new(x, clip.y, width, clip.height)), horizontal);
-        }
-    }
+struct ToolSection {
+    key: String,
+    label: &'static str,
+    error: bool,
+    open: Option<bool>,
+    heading_top: f32,
+    text_key: String,
+    text_top: f32,
+    text_height: f32,
 }
 
-#[derive(Clone)]
-pub(super) struct ToolView {
-    pub heading: Disclosure,
-    pub input: Section,
-    pub output: Section,
-    pub open: bool,
+struct ToolLayout {
+    heading_key: String,
+    heading_label: String,
+    open: bool,
+    error: bool,
+    sections: Vec<ToolSection>,
+    height: f32,
 }
-impl ToolView {
-    fn new(id: &str) -> Self {
-        Self {
-            heading: Disclosure::new(format!("tool:{id}")),
-            input: Section::new(format!("tool:{id}:Input")),
-            output: Section::new(format!("tool:{id}:Output")),
-            open: false,
-        }
-    }
-    fn measure(&mut self, id: &str, width: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
-        let chat = &model.chats[session];
-        let feed = &chat.feed;
-        let e = feed.event(id).unwrap();
-        self.open = chat.local.expansion.get(&self.heading.key).copied().unwrap_or(false);
-        self.heading.open = Some(self.open);
-        self.heading.label = format!("Tool · {}{}", e.tool_name.as_deref().unwrap_or("tool"), feed.block_states.get(id).map(|s| format!(" · {}", s.as_str())).unwrap_or_default());
-        let results: Vec<_> = if e.role == EventRole::Tool {
-            vec![e]
-        } else {
-            feed.children.get(id).into_iter().flatten().filter_map(|id| feed.event(id)).filter(|e| e.kind == EventKind::Text && e.attachment.is_none()).collect()
-        };
-        let error = e.is_error || results.last().is_some_and(|e| e.is_error);
-        self.heading.error = error;
-        let mut top = 28. * s;
-        if self.open {
-            let output = results.iter().map(|e| e.text.as_str()).collect::<Vec<_>>().join("\n\n");
-            let length = results.iter().map(|e| e.body_bytes.unwrap_or(e.text.len() as u64)).sum();
-            let limited = results.iter().any(|e| e.body_bytes.is_some());
-            let input = if e.role == EventRole::Tool { String::new() } else { e.text.clone() };
-            let input_length = if e.role == EventRole::Tool { 0 } else { e.body_bytes.unwrap_or(input.len() as u64) };
-            let input_limited = e.role != EventRole::Tool && e.body_bytes.is_some();
-            self.input.heading.label = "Input".into();
-            let label = if error { "Error" } else { "Output" };
+
+fn tool_layout(id: &str, width: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32, force_measure: bool) -> ToolLayout {
+    let chat = &model.chats[session];
+    let feed = &chat.feed;
+    let e = feed.event(id).unwrap();
+    let heading_key = format!("tool:{id}");
+    let open = chat.local.expansion.get(&heading_key).copied().unwrap_or(false);
+    let heading_label = format!("Tool · {}{}", e.tool_name.as_deref().unwrap_or("tool"), feed.block_states.get(id).map(|st| format!(" · {}", st.as_str())).unwrap_or_default());
+    let results: Vec<_> = if e.role == EventRole::Tool { vec![e] } else {
+        feed.children.get(id).into_iter().flatten().filter_map(|c| feed.event(c)).filter(|c| c.kind == EventKind::Text && c.attachment.is_none()).collect()
+    };
+    let error = e.is_error || results.last().is_some_and(|c| c.is_error);
+    let mut top = 28. * s;
+    let mut sections = Vec::new();
+    if open {
+        let input = if e.role == EventRole::Tool { String::new() } else { e.text.clone() };
+        let input_len = if e.role == EventRole::Tool { 0 } else { e.body_bytes.unwrap_or(input.len() as u64) };
+        let input_lim = e.role != EventRole::Tool && e.body_bytes.is_some();
+        let output = results.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let output_len: u64 = results.iter().map(|c| c.body_bytes.unwrap_or(c.text.len() as u64)).sum();
+        let output_lim = results.iter().any(|c| c.body_bytes.is_some());
+        let out_label = if error { "Error" } else { "Output" };
+        for (label, sec_err, source, len, lim) in [
+            ("Input", false, input.as_str(), input_len, input_lim),
+            (out_label, error, output.as_str(), output_len, output_lim),
+        ] {
+            if len == 0 && source.is_empty() { continue; }
             let key = format!("tool:{id}:{label}");
-            if self.output.heading.key != key {
-                self.output = Section::new(key);
-            }
-            self.output.heading.label = label.into();
-            self.output.heading.error = error;
-            top = self.input.measure(&input, input_length, input_limited, width, top, session, model, renderer, s);
-            top = self.output.measure(&output, length, limited, width, top, session, model, renderer, s);
+            let large = len > 1200 || source.bytes().filter(|&b| b == b'\n').count() >= 16;
+            let sec_open = !large || chat.local.expansion.get(&key).copied().unwrap_or(false);
+            let heading_open = large.then_some(sec_open);
+            let heading_top = top;
+            let text_top = top + if heading_open.is_some() { 28. } else { 18. } * s;
+            let text_key = format!("{session}/{key}:text");
+            let text_height = if sec_open {
+                let h = if !force_measure && let Some(m) = renderer.messages.get(&text_key) {
+                    m.view.height
+                } else {
+                    let mut text = code(source);
+                    if lim { text.push_str("\n\n[Preview limited. Fetch the complete message with Copy.]"); }
+                    renderer.message_height(&text_key, &text, width, 12. / 0.9 * s)
+                };
+                h + 6. * s
+            } else { 0. };
+            top = text_top + text_height;
+            sections.push(ToolSection { key, label, error: sec_err, open: heading_open, heading_top, text_key, text_top, text_height });
         }
-        top + 8. * s
     }
+    ToolLayout { heading_key, heading_label, open, error, sections, height: top + 8. * s }
 }
 
-/// Measured presentation metadata for one visible transcript row.
-/// Zero retained controls, IDs, or hitboxes.
-#[derive(Clone)]
-pub(super) struct MessageRow {
-    pub item: ItemId,
-    pub key: String,
-    pub disclosure: Option<Disclosure>,
-    pub tool: Option<ToolView>,
-    pub attachment: Option<(String, ChatAttachment)>,
-    pub corners: [f32; 4],
-    pub horizontal: f32,
-    pub rect: Rect,
-    timestamp: String,
+fn message_source(chat: &Chat, id: &MessageId, user: bool) -> String {
+    let m = &chat.feed.messages[id];
+    let mut source = match &m.body {
+        MessageBody::Remote(eid) => display_body(chat, eid, user),
+        _ => literal(m.text(&chat.feed, &chat.local)),
+    };
+    if m.event.is_none() && m.queue.is_none()
+        && let Some(p) = m.intent.as_ref().and_then(|pid| chat.local.pending.iter().find(|p| &p.request.id == pid))
+        && let Some(detail) = &p.detail
+    {
+        source = literal(&format!("{}\n{detail}", m.text(&chat.feed, &chat.local)));
+    }
+    source
 }
-impl MessageRow {
-    pub fn new(item: ItemId, session: &str) -> Self {
-        let disclosure = if let ItemId::Details { key, .. } = &item { Some(Disclosure::new(key.clone())) } else { None };
-        let tool = if let ItemId::Tool(id) = &item { Some(ToolView::new(id)) } else { None };
-        Self {
-            key: item.key(session),
-            item,
-            disclosure,
-            tool,
-            attachment: None,
-            corners: [0.; 4],
-            horizontal: 0.,
-            rect: Rect::new(0., 0., 0., 0.),
-            timestamp: String::new(),
-        }
-    }
-    pub fn text_keys(&self, session: &str) -> Vec<String> {
-        if let Some(tool) = &self.tool {
-            if !tool.open { return vec![]; }
-            [&tool.input, &tool.output].into_iter().filter(|s| s.visible && s.height > 0.).map(|s| format!("{session}/{}", s.key)).collect()
-        } else if self.disclosure.is_some() {
-            vec![]
-        } else {
-            vec![self.key.clone()]
-        }
-    }
-    pub fn anchor(&self, key: &str) -> Option<f32> {
-        if let Some(d) = &self.disclosure {
-            return (d.key == key).then_some(d.top);
-        }
-        let t = self.tool.as_ref()?;
-        if t.heading.key == key { return Some(0.); }
-        [&t.input, &t.output]
-            .into_iter()
-            .find(|s| t.open && s.visible && s.heading.open.is_some() && s.heading.key == key)
-            .map(|s| s.heading.top)
-    }
-    pub fn measure(&mut self, width: f32, session: &str, model: &Controller, renderer: &mut Renderer, s: f32) -> f32 {
-        let text_width = width - 28. * s;
-        if let ItemId::Tool(id) = &self.item {
-            return self.tool.as_mut().unwrap().measure(id, text_width - 16. * s, session, model, renderer, s);
-        }
-        if let Some(d) = &mut self.disclosure {
-            let ItemId::Details { first, .. } = &self.item else { unreachable!() };
-            let chat = &model.chats[session];
-            let group = detail_group(chat, first);
-            self.timestamp = clock::label(group.iter().find_map(|e| clock::event_ms(e)));
-            d.open = Some(crate::feed::detail_group_state(&group, &chat.local).1);
-            d.label = "Details".into();
-            d.top = 26. * s;
-            return 62. * s;
-        }
-        let chat = &model.chats[session];
-        let ItemId::Message(id) = &self.item else { unreachable!() };
-        let m = &chat.feed.messages[id];
-        let event = m.event.as_deref().and_then(|id| chat.feed.event(id));
-        let thinking = self.item.thinking(chat);
-        let header = event.is_none_or(|e| e.role == EventRole::System || e.is_error || e.error_message.is_some());
-        let mut source = match &m.body {
-            MessageBody::Remote(id) => display_body(chat, id, self.item.sender(chat) == EventRole::User),
-            _ => literal(m.text(&chat.feed, &chat.local)),
-        };
-        if m.event.is_none()
-            && m.queue.is_none()
-            && let Some(p) = m.intent.as_ref().and_then(|id| chat.local.pending.iter().find(|p| &p.request.id == id))
-            && let Some(detail) = &p.detail
-        {
-            source = literal(&format!("{}\n{detail}", m.text(&chat.feed, &chat.local)));
-        }
-        self.attachment = event.and_then(|e| e.attachment.as_ref().map(|a| (e.entry_id.clone(), a.clone())));
-        let height = renderer.message_height(&self.key, &source, text_width, if thinking { 12. * s } else { 16. * s });
-        (if thinking { 6. } else if header { 62. } else { 40. }) * s
-            + if source.is_empty() { 0. } else { height }
-            + self.attachment.as_ref().map_or(0., |(_, f)| attachments::card_height(f) * s)
-    }
-    fn row_hit(&self, clip: Rect) -> ButtonHit<()> {
-        ButtonHit {
-            action: (),
-            key: key_pair(&"row", &self.key),
-            rect: self.rect,
-            clip,
-            corners: self.corners,
-            enabled: true,
-            info: None,
-        }
-    }
-    fn disclosure_hits(&self, clip: Rect, s: f32) -> Vec<ButtonHit<(String, bool)>> {
-        let x = self.rect.x + 14. * s;
-        let width = self.rect.width - 28. * s;
-        let mut hits = vec![];
-        if let Some(d) = &self.disclosure
-            && let Some(h) = d.hit(&self.key, x, self.rect.y, width, clip, s)
-        {
-            hits.push(h);
-        }
-        if let Some(t) = &self.tool {
-            if let Some(h) = t.heading.hit(&self.key, x + 8. * s, self.rect.y, width - 8. * s, clip, s) {
-                hits.push(h);
-            }
-            if t.open {
-                for sec in [&t.input, &t.output] {
-                    if sec.visible && let Some(h) = sec.heading.hit(&self.key, x + 16. * s, self.rect.y, width - 16. * s, clip, s) {
-                        hits.push(h);
+
+pub(super) fn measure_item(
+    item: &ItemId,
+    row_key: &str,
+    width: f32,
+    session: &str,
+    model: &Controller,
+    renderer: &mut Renderer,
+    s: f32,
+) -> (f32, Vec<String>, f32) {
+    let text_width = width - 28. * s;
+    match item {
+        ItemId::Tool(id) => {
+            let tool_w = text_width - 16. * s;
+            let tl = tool_layout(id, tool_w, session, model, renderer, s, true);
+            let mut keys = Vec::new();
+            let mut overflow = 0.0f32;
+            for sec in &tl.sections {
+                if sec.text_height > 0. {
+                    if let Some(m) = renderer.messages.get(&sec.text_key) {
+                        overflow = overflow.max(m.view.width - tool_w);
                     }
+                    keys.push(sec.text_key.clone());
                 }
             }
+            (tl.height, keys, overflow)
         }
-        hits
+        ItemId::Details { .. } => (62. * s, vec![], 0.),
+        ItemId::Message(id) => {
+            let chat = &model.chats[session];
+            let m = &chat.feed.messages[id];
+            let event = m.event.as_deref().and_then(|eid| chat.feed.event(eid));
+            let thinking = item.thinking(chat);
+            let header = event.is_none_or(|e| e.role == EventRole::System || e.is_error || e.error_message.is_some());
+            let source = message_source(chat, id, item.sender(chat) == EventRole::User);
+            let height = renderer.message_height(row_key, &source, text_width, if thinking { 12. * s } else { 16. * s });
+            let overflow = renderer.messages.get(row_key).map_or(0., |mv| (mv.view.width - text_width).max(0.));
+            let total = (if thinking { 6. } else if header { 62. } else { 40. }) * s
+                + if source.is_empty() { 0. } else { height }
+                + event.and_then(|e| e.attachment.as_ref()).map_or(0., |f| attachments::card_height(f) * s);
+            (total, vec![row_key.to_owned()], overflow)
+        }
     }
+}
+
+pub(super) fn item_anchor(
+    item: &ItemId,
+    key: &str,
+    width: f32,
+    session: &str,
+    model: &Controller,
+    renderer: &mut Renderer,
+    s: f32,
+) -> Option<f32> {
+    match item {
+        ItemId::Details { key: k, .. } => (k == key).then_some(26. * s),
+        ItemId::Tool(id) => {
+            if key == format!("tool:{id}") { return Some(0.); }
+            let tl = tool_layout(id, width - 44. * s, session, model, renderer, s, false);
+            tl.sections.iter().find(|sec| sec.open.is_some() && sec.key == key).map(|sec| sec.heading_top)
+        }
+        ItemId::Message(_) => None,
+    }
+}
+
+fn row_hit(row_key: &str, rect: Rect, corners: [f32; 4], clip: Rect) -> ButtonHit<()> {
+    ButtonHit { action: (), key: key_pair(&"row", &row_key), rect, clip, corners, enabled: true, info: None }
 }
 
 impl App {
-    pub(super) fn open_row_menu(&mut self, row: &MessageRow, point: Vec2) {
+    pub(super) fn open_row_menu(&mut self, item: &ItemId, row_key: &str, point: Vec2) {
         let Some(session) = self.controller.account.selected.as_deref() else { return; };
         let chat = &self.controller.chats[session];
         let mut options = if self.services.renderer.selected_text().is_some_and(|s| !s.is_empty()) {
             vec![("Copy selection".into(), MenuChoice::CopySelection)]
-        } else {
-            vec![]
-        };
-        if let ItemId::Message(id) = &row.item {
+        } else { vec![] };
+        if let ItemId::Message(id) = item {
             options.extend(message_actions(chat, id, session));
-        } else if let Some(id) = row.item.root(chat) {
-            options.push((
-                "Copy message".into(),
-                MenuChoice::CopyDetails(session.into(), detail_group(chat, id).iter().map(|e| e.id.clone()).collect()),
-            ));
+        } else if let Some(id) = item.root(chat) {
+            options.push(("Copy message".into(), MenuChoice::CopyDetails(session.into(), detail_group(chat, id).iter().map(|e| e.id.clone()).collect())));
         }
-        let menu = Menu::new(point, Some(row.key.clone()), None, options, &self.controller);
+        let menu = Menu::new(point, Some(row_key.to_owned()), None, options, &self.controller);
         let _ = self.open_modal(ModalSpec::Menu(menu));
     }
 
-    pub(super) fn check_row_long_press(&mut self, row: &MessageRow, clip: Rect) -> bool {
-        let hits = [row.row_hit(clip)];
+    pub(super) fn check_placed_long_press(&mut self, item: &ItemId, row_key: &str, rect: Rect, corners: [f32; 4], clip: Rect) -> bool {
+        let hits = [row_hit(row_key, rect, corners, clip)];
         if let Some(((), point)) = held_hit(&hits, &self.ui.interact) {
             self.ui.interact.pressed = None;
-            self.open_row_menu(row, point);
+            self.open_row_menu(item, row_key, point);
             return true;
         }
         false
     }
 
-    pub(super) fn paint_row(&mut self, row: &MessageRow, layer: &mut Layer, clip: Rect, hints: &mut Vec<(Rect, Info)>) {
-        let Some(session) = self.controller.account.selected.clone() else { return; };
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_placed(
+        &mut self,
+        item: &ItemId,
+        row_key: &str,
+        session: &str,
+        rect: Rect,
+        corners: [f32; 4],
+        clip: Rect,
+        horizontal: f32,
+        offscreen: bool,
+        layer: &mut Layer,
+        hints: Option<&mut Vec<(Rect, Info)>>,
+    ) {
         let s = self.ui.scale;
-        let r = row.rect;
-        let user = row.item.sender(&self.controller.chats[&session]) == EventRole::User;
-        layer.clipped_corners(r, row.corners, color(if user { 0x164e63 } else { 0x18212b }), clip);
-        let pinned = self.modal.as_ref().and_then(super::Modal::menu_section) == Some(row.key.as_str());
-        self.ui.interact.highlight(layer, key_pair(&"row", &row.key), r, row.corners, clip, true, pinned);
-        let x = r.x + 14. * s;
-        let width = r.width - 28. * s;
-        if let Some(t) = &row.tool {
-            layer.clipped_rect(Rect::new(x + 4. * s, r.y, width - 4. * s, r.height), color(0x111922), clip);
-            t.heading.paint(&row.key, layer, &mut self.services.renderer, &mut self.ui.interact, x + 8. * s, r.y, width - 8. * s, clip, s);
-            if t.open {
-                t.input.paint(&row.key, layer, &mut self.services.renderer, &mut self.ui.interact, x + 16. * s, r.y, width - 16. * s, &session, row.horizontal, clip, s);
-                t.output.paint(&row.key, layer, &mut self.services.renderer, &mut self.ui.interact, x + 16. * s, r.y, width - 16. * s, &session, row.horizontal, clip, s);
-            }
-            return;
+        let user = item.sender(&self.controller.chats[session]) == EventRole::User;
+        layer.clipped_corners(rect, corners, color(if user { 0x164e63 } else { 0x18212b }), clip);
+        if !offscreen {
+            let pinned = self.modal.as_ref().and_then(super::Modal::menu_section) == Some(row_key);
+            self.ui.interact.highlight(layer, key_pair(&"row", &row_key), rect, corners, clip, true, pinned);
         }
-        let chat = &self.controller.chats[&session];
-        let thinking = row.item.thinking(chat);
-        let (timestamp, title, error) = match &row.item {
-            ItemId::Message(id) => message_heading(chat, id),
-            ItemId::Details { .. } => (row.timestamp.clone(), None, false),
-            ItemId::Tool(_) => unreachable!(),
-        };
-        if !thinking {
-            self.services.renderer.clipped_label(layer, &timestamp, Rect::new(x, r.y + 8. * s, width, 16. * s), 11. * s, color(if user { 0xa7bdc9 } else { 0x82909f }), false, clip);
-        }
-        if let Some(d) = &row.disclosure {
-            d.paint(&row.key, layer, &mut self.services.renderer, &mut self.ui.interact, x, r.y, width, clip, s);
-            return;
-        }
-        let text_top = r.y + if thinking { 0. } else if title.is_some() { 50. * s } else { 28. * s };
-        if let Some(title) = title {
-            self.services.renderer.clipped_label(layer, &title, Rect::new(x, r.y + 28. * s, width, 20. * s), 12. * s, color(if error { 0xffb4ab } else if user { 0x67d4ff } else { 0xa5b4fc }), true, clip);
-        }
-        self.services.renderer.message(layer, &row.key, Vec2::new(x, text_top), intersect(clip, Rect::new(x, clip.y, width, clip.height)), row.horizontal);
-        if let Some((entry, file)) = &row.attachment {
-            self.paint_attachment_card(layer, &session, entry, file, "chat", r, clip, hints);
-        }
-    }
-
-    pub(super) fn route_row(&mut self, row: &MessageRow, clip: Rect, event: &Event<'_>) -> (bool, Option<(String, bool)>) {
-        if row.rect.width <= 0. || row.rect.height <= 0. {
-            return (false, None);
-        }
-        let Some(session) = self.controller.account.selected.clone() else { return (false, None); };
-        if let Some((entry, file)) = &row.attachment
-            && self.route_attachment_card(&session, entry, file, "chat", row.rect, clip, event)
-        {
-            return (true, None);
-        }
-        let s = self.ui.scale;
-        // Hover over tool text sections gives Text cursor
-        if let Event::Hover(Some(point)) = *event
-            && let Some(t) = &row.tool
-            && t.open
-        {
-            let x = row.rect.x + 14. * s + 16. * s;
-            let width = row.rect.width - 28. * s - 16. * s;
-            for sec in [&t.output, &t.input] {
-                if sec.visible && sec.height > 0. {
-                    let r = Rect::new(x, row.rect.y + sec.top, width, sec.height);
-                    if contains(clip, point) && contains(r, point) {
-                        self.ui.interact.hovered = Some((key_pair(&("sec", &row.key), &sec.key), Cursor::Text));
-                        return (true, None);
+        let x = rect.x + 14. * s;
+        let width = rect.width - 28. * s;
+        match item {
+            ItemId::Tool(id) => {
+                let tl = tool_layout(id, width - 16. * s, session, &self.controller, &mut self.services.renderer, s, false);
+                layer.clipped_rect(Rect::new(x + 4. * s, rect.y, width - 4. * s, rect.height), color(0x111922), clip);
+                paint_disclosure(row_key, &tl.heading_key, &tl.heading_label, Some(tl.open), tl.error, x + 8. * s, rect.y, 0., width - 8. * s, clip, s, offscreen, layer, &mut self.services.renderer, &mut self.ui.interact);
+                for sec in &tl.sections {
+                    paint_disclosure(row_key, &sec.key, sec.label, sec.open, sec.error, x + 16. * s, rect.y, sec.heading_top, width - 16. * s, clip, s, offscreen, layer, &mut self.services.renderer, &mut self.ui.interact);
+                    if sec.text_height > 0. {
+                        let sx = x + 16. * s;
+                        let sw = width - 16. * s;
+                        self.services.renderer.message(layer, &sec.text_key, Vec2::new(sx, rect.y + sec.text_top), intersect(clip, Rect::new(sx, clip.y, sw, clip.height)), horizontal, offscreen);
                     }
                 }
             }
-        }
-        let disc_hits = row.disclosure_hits(clip, s);
-        if !disc_hits.is_empty() {
-            let (handled, toggled, _) = route_buttons(&disc_hits, event, s, &mut self.ui.interact);
-            if toggled.is_some() || handled {
-                return (true, toggled);
+            ItemId::Details { key, first } => {
+                let chat = &self.controller.chats[session];
+                let group = detail_group(chat, first);
+                let timestamp = clock::label(group.iter().find_map(|e| clock::event_ms(e)));
+                let open = crate::feed::detail_group_state(&group, &chat.local).1;
+                self.services.renderer.clipped_label(layer, &timestamp, Rect::new(x, rect.y + 8. * s, width, 16. * s), 11. * s, color(0x82909f), false, clip);
+                paint_disclosure(row_key, key, "Details", Some(open), false, x, rect.y, 26. * s, width, clip, s, offscreen, layer, &mut self.services.renderer, &mut self.ui.interact);
+            }
+            ItemId::Message(id) => {
+                if !self.services.renderer.messages.contains_key(row_key) {
+                    let chat = &self.controller.chats[session];
+                    let thinking = item.thinking(chat);
+                    let source = message_source(chat, id, user);
+                    self.services.renderer.message_height(row_key, &source, width, if thinking { 12. * s } else { 16. * s });
+                }
+                let chat = &self.controller.chats[session];
+                let thinking = item.thinking(chat);
+                let (timestamp, title, error) = message_heading(chat, id);
+                let attachment = row_attachment(chat, item).map(|(e, f)| (e.to_owned(), f.clone()));
+                if !thinking {
+                    self.services.renderer.clipped_label(layer, &timestamp, Rect::new(x, rect.y + 8. * s, width, 16. * s), 11. * s, color(if user { 0xa7bdc9 } else { 0x82909f }), false, clip);
+                }
+                let text_top = rect.y + if thinking { 0. } else if title.is_some() { 50. * s } else { 28. * s };
+                if let Some(title) = title {
+                    self.services.renderer.clipped_label(layer, &title, Rect::new(x, rect.y + 28. * s, width, 20. * s), 12. * s, color(if error { 0xffb4ab } else if user { 0x67d4ff } else { 0xa5b4fc }), true, clip);
+                }
+                self.services.renderer.message(layer, row_key, Vec2::new(x, text_top), intersect(clip, Rect::new(x, clip.y, width, clip.height)), horizontal, offscreen);
+                if let Some((entry, file)) = attachment {
+                    self.paint_attachment_card(layer, session, &entry, &file, "chat", rect, clip, hints);
+                }
             }
         }
-        let row_hit = row.row_hit(clip);
-        if let Some((_, point)) = super::kit::context_hit(&[row_hit.clone()], event, &self.ui.interact) {
-            if matches!(event, Event::Up { .. }) { self.ui.interact.pressed = None; }
-            self.open_row_menu(row, point);
-            return (true, None);
-        }
-        if let Event::Hover(Some(point)) = *event
-            && row_hit.contains(point)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_placed(
+        &mut self,
+        item: &ItemId,
+        row_key: &str,
+        session: &str,
+        rect: Rect,
+        corners: [f32; 4],
+        clip: Rect,
+        event: &Event<'_>,
+    ) -> (bool, Option<(String, bool)>) {
+        if rect.width <= 0. || rect.height <= 0. { return (false, None); }
+        let attachment = row_attachment(&self.controller.chats[session], item).map(|(e, f)| (e.to_owned(), f.clone()));
+        if let Some((entry, file)) = attachment
+            && self.route_attachment_card(session, &entry, &file, "chat", rect, clip, event)
         {
-            let text = row.disclosure.is_none() && row.tool.is_none() && self.services.renderer.hit_link(point).is_none();
-            self.ui.interact.hovered = Some((row_hit.key, if text { Cursor::Text } else { Cursor::Pointer }));
             return (true, None);
         }
-        if matches!(event, Event::Down { touch: false, .. }) {
-            return (false, None);
+        let s = self.ui.scale;
+        let x = rect.x + 14. * s;
+        let width = rect.width - 28. * s;
+        let mut disc_hits = Vec::new();
+        match item {
+            ItemId::Details { key, first } => {
+                let chat = &self.controller.chats[session];
+                let open = crate::feed::detail_group_state(&detail_group(chat, first), &chat.local).1;
+                let r = disclosure_rect(x, rect.y, 26. * s, width, Some(open), s);
+                disc_hits.push(ButtonHit::rounded((key.clone(), !open), key_pair(&("disc", row_key), key), r, clip, 4. * s, true));
+            }
+            ItemId::Tool(id) => {
+                let tl = tool_layout(id, width - 16. * s, session, &self.controller, &mut self.services.renderer, s, false);
+                if let Event::Hover(Some(point)) = *event && tl.open {
+                    let (sx, sw) = (x + 16. * s, width - 16. * s);
+                    for sec in tl.sections.iter().rev() {
+                        if sec.text_height > 0. && contains(clip, point) && contains(Rect::new(sx, rect.y + sec.text_top, sw, sec.text_height), point) {
+                            self.ui.interact.hovered = Some((key_pair(&("sec", row_key), &sec.text_key), Cursor::Text));
+                            return (true, None);
+                        }
+                    }
+                }
+                let hr = disclosure_rect(x + 8. * s, rect.y, 0., width - 8. * s, Some(tl.open), s);
+                disc_hits.push(ButtonHit::rounded((tl.heading_key.clone(), !tl.open), key_pair(&("disc", row_key), &tl.heading_key), hr, clip, 4. * s, true));
+                for sec in &tl.sections {
+                    if let Some(open) = sec.open {
+                        let sr = disclosure_rect(x + 16. * s, rect.y, sec.heading_top, width - 16. * s, Some(open), s);
+                        disc_hits.push(ButtonHit::rounded((sec.key.clone(), !open), key_pair(&("disc", row_key), &sec.key), sr, clip, 4. * s, true));
+                    }
+                }
+            }
+            ItemId::Message(_) => {}
         }
-        let (handled, clicked, _) = route_buttons(&[row_hit], event, s, &mut self.ui.interact);
+        if !disc_hits.is_empty() {
+            let (handled, toggled, _) = route_buttons(&disc_hits, event, s, &mut self.ui.interact);
+            if toggled.is_some() || handled { return (true, toggled); }
+        }
+        let hit = row_hit(row_key, rect, corners, clip);
+        if let Some((_, point)) = context_hit(&[hit.clone()], event, &self.ui.interact) {
+            if matches!(event, Event::Up { .. }) { self.ui.interact.pressed = None; }
+            self.open_row_menu(item, row_key, point);
+            return (true, None);
+        }
+        if let Event::Hover(Some(point)) = *event && hit.contains(point) {
+            let text = matches!(item, ItemId::Message(_)) && self.services.renderer.hit_link(point).is_none();
+            self.ui.interact.hovered = Some((hit.key, if text { Cursor::Text } else { Cursor::Pointer }));
+            return (true, None);
+        }
+        if matches!(event, Event::Down { touch: false, .. }) { return (false, None); }
+        let (handled, clicked, _) = route_buttons(&[hit], event, s, &mut self.ui.interact);
         if clicked.is_some()
             && let Event::Up { point, .. } = *event
             && let Some(link) = self.services.renderer.hit_link(point)
@@ -501,12 +476,14 @@ fn display_body(chat: &Chat, id: &str, user: bool) -> String {
     }
     source
 }
+
 fn detail_group<'a>(chat: &'a Chat, root: &str) -> Vec<&'a tau_net::Event> {
     let order = &chat.feed.order;
     let Some(index) = order.iter().position(|id| chat.feed.messages[id].event.as_deref() == Some(root)) else { return vec![]; };
     let start = order[..index].iter().rposition(|id| !is_detail(chat, id)).map_or(0, |i| i + 1);
     order[start..].iter().take_while(|id| is_detail(chat, id)).filter_map(|id| chat.feed.messages[id].event.as_deref().and_then(|id| chat.feed.event(id))).collect()
 }
+
 fn message_heading(chat: &Chat, id: &MessageId) -> (String, Option<String>, bool) {
     let m = &chat.feed.messages[id];
     let pending = m.intent.as_ref().and_then(|id| chat.local.pending.iter().find(|p| &p.request.id == id));
@@ -549,6 +526,7 @@ fn message_heading(chat: &Chat, id: &MessageId) -> (String, Option<String>, bool
     };
     (clock::label(p.started_at_ms), Some(format!("{prefix}{}", p.status.label())), matches!(p.status, crate::store::Delivery::Rejected | crate::store::Delivery::Unconfirmed))
 }
+
 fn message_actions(chat: &Chat, id: &MessageId, session: &str) -> Vec<(String, MenuChoice)> {
     let feed = &chat.feed;
     let m = &feed.messages[id];

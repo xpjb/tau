@@ -161,6 +161,7 @@ fn layout_card(
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_attachment_card(
         &mut self,
         layer: &mut Layer,
@@ -170,8 +171,9 @@ impl App {
         surface: &'static str,
         rect: Rect,
         viewport: Rect,
-        hints: &mut Vec<(Rect, Info)>,
+        mut hints: Option<&mut Vec<(Rect, Info)>>,
     ) {
+        let offscreen = hints.is_none();
         let s = self.ui.scale;
         let layout = layout_card(self, session, entry, file, surface, rect, viewport);
         let x = rect.x + 14. * s;
@@ -197,7 +199,8 @@ impl App {
                 self.services.renderer.clipped_icon(layer, Icon::Image, Rect::new(x + width / 2. - 16. * s, pr.y + 74. * s, 32. * s, 32. * s), 0x687e8f, pclip);
                 let lw = self.services.renderer.label_width(label, 12. * s, false).min(width - 16. * s);
                 self.services.renderer.ellipsized_label(layer, label, Rect::new(x + (width - lw) / 2., pr.y + 118. * s, lw, 20. * s), 12. * s, color(0x9eaebd), false, false, pclip);
-                if !cached
+                if !offscreen
+                    && !cached
                     && self.controller.epoch.is_some()
                     && !self.controller.downloads.contains_key(&key)
                     && let Err(error) = self.controller.download(session, entry, 10_000_000)
@@ -242,7 +245,9 @@ impl App {
             if !label.is_empty() {
                 paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, None, ButtonStyle::Quiet, s);
             }
-            if let Some(info) = &hit.info {
+            if let Some(hints) = hints.as_deref_mut()
+                && let Some(info) = &hit.info
+            {
                 let r = intersect(hit.rect, viewport);
                 if r.width > 0. && r.height > 0. {
                     hints.push((r, info.clone()));
@@ -423,7 +428,7 @@ impl App {
         for (_, entry, file, rect) in &layout.files {
             if rect.y + rect.height >= layout.viewport.y && rect.y <= layout.viewport.y + layout.viewport.height {
                 layer.clipped_corners(*rect, [12. * s; 4], color(0x18212b), layout.viewport);
-                self.paint_attachment_card(layer, &session, entry, file, "attachments", *rect, layout.viewport, &mut card_hints);
+                self.paint_attachment_card(layer, &session, entry, file, "attachments", *rect, layout.viewport, Some(&mut card_hints));
             }
         }
         self.attachments.hints = card_hints;
