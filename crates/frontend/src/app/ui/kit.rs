@@ -510,16 +510,6 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
             if enabled { interact.hovered = Some((key, Cursor::Text)); }
             return (true, false);
         }
-        super::Event::Down { pointer, point, touch: true } if mobile && focused && enabled && inside(point) && interact.pressed.is_none() => {
-            if let Some(offset) = editor.grab_selection_handle(&renderer.text, point) {
-                interact.selection_drag = Some((editor.native_id(), offset));
-                let mut p = PointerPress::new(key, pointer, point, true, true, now);
-                p.dragged = true;
-                interact.pressed = Some(p);
-                interact.dirty = true;
-                return (true, false);
-            }
-        }
         super::Event::Up { pointer, .. } if press.is_some_and(|p| p.pointer == pointer) && interact.selection_drag.is_some() => {
             interact.selection_drag = None;
             interact.pressed = None;
@@ -529,6 +519,16 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
         }
         super::Event::Down { pointer, point, touch } if inside(point) => {
             if enabled && interact.pressed.is_none() {
+                if touch && mobile && focused
+                    && let Some(offset) = editor.grab_selection_handle(&renderer.text, point)
+                {
+                    interact.selection_drag = Some((editor.native_id(), offset));
+                    let mut p = PointerPress::new(key, pointer, point, true, true, now);
+                    p.dragged = true;
+                    interact.pressed = Some(p);
+                    interact.dirty = true;
+                    return (true, false);
+                }
                 if !touch {
                     let clicks = if pointer_shift { interact.clicks.last = None; 1 }
                         else { interact.clicks.press(editor.native_id(), input_serial, point, scale, now) };

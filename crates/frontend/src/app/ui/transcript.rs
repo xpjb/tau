@@ -16,10 +16,19 @@ use std::{
 mod cache;
 mod minimap;
 
-fn transcript_columns(viewport: Rect, s: f32, mobile: bool) -> (f32, f32) {
-    let pad = if mobile { 12. } else { 28. } * s;
-    let width = (viewport.width - pad).min(900. * s).max(160. * s);
-    let x = viewport.x + (viewport.width - width) / 2.;
+pub(super) fn minimap_strip_width(viewport_width: f32, scale: f32) -> f32 {
+    minimap::strip_width(viewport_width, scale)
+}
+
+fn transcript_columns(viewport: Rect, s: f32) -> (f32, f32) {
+    let map_w = minimap::strip_width(viewport.width, s);
+    let gap = 8. * s;
+    let left_pad = 12. * s;
+    let right_limit = viewport.x + viewport.width - map_w - gap;
+    let max_w = (right_limit - (viewport.x + left_pad)).max(160. * s);
+    let width = max_w.min(900. * s);
+    let centered_x = viewport.x + (viewport.width - width) / 2.;
+    let x = centered_x.min(right_limit - width).max(viewport.x + left_pad);
     (x, width)
 }
 
@@ -359,7 +368,7 @@ impl App {
         self.bind_transcript();
         self.transcript.hints.clear();
         let s = self.ui.scale;
-        let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
+        let (x, width) = transcript_columns(viewport, s);
         let bubble_width = width * 0.9;
         let quick_models = self.controller.quick_start(&session);
         let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
@@ -637,7 +646,7 @@ impl App {
 
         let mut child = false;
         if self.controller.quick_start(&session) {
-            let (x, width) = transcript_columns(viewport, s, self.ui.mobile);
+            let (x, width) = transcript_columns(viewport, s);
             let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
             let quick_h = quick_models_height(&self.controller, &self.composer, cwd_focused, s, width);
             let quick_top = if self.controller.chats[&session].feed.order.is_empty() {
@@ -759,5 +768,195 @@ impl App {
             }
         }
         handled
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod headless_layout_tests {
+    use super::*;
+    use crate::store::Store;
+    use chad::{ChadApp, Config, Ctx, wgpu, winit::event::WindowEvent};
+    use sanscale::Vec2;
+    use std::{path::PathBuf, sync::Arc};
+    use tau_net::*;
+
+    struct Harness(App);
+    impl ChadApp for Harness {
+        fn event(&mut self, _: &mut Ctx, _: &WindowEvent) {}
+        fn update(&mut self, ctx: &mut Ctx) {
+            self.0.resize(ctx.size(), ctx.scale_factor() as f32, Vec2::new(0., 0.));
+            self.0.tick(ctx.dt);
+        }
+        fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
+            self.0.frame(ctx, view);
+        }
+    }
+
+    fn write_png(path: &std::path::Path, size: (u32, u32), rgba: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = png::Encoder::new(file, size.0, size.1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(rgba).unwrap();
+    }
+
+    #[test]
+    fn headless_mobile_composer_tap_and_minimap_clearance() {
+        let root = std::env::temp_dir().join(format!("tau-mobile-test-{}", uuid::Uuid::new_v4()));
+        let mut headless = chad::Headless::new(
+            Config {
+                size: (1080, 2160),
+                device_limits: wgpu::Limits { max_texture_dimension_2d: 4096, ..wgpu::Limits::downlevel_defaults() },
+                ..Default::default()
+            },
+            |ctx| {
+                let store = Store::open(root.clone()).map_err(|e| e.to_string())?;
+                Ok(Harness(App::new(ctx, store, Arc::new(|| {}), true).map_err(|e| e.to_string())?))
+            },
+        )
+        .expect("headless mobile init");
+        headless.set_scale_factor(2.5);
+        headless.app.0.back();
+        crate::demo::populate(&mut headless.app.0.controller).expect("populate demo");
+        headless.app.0.show_chats = false;
+
+        let mut events = headless.app.0.controller.chats["demo"].feed.events.values().cloned().collect::<Vec<_>>();
+        let img_order = events.len() as u64;
+        let img_entry = format!("entry-{img_order}");
+        events.push(tau_net::Event {
+            id: format!("event-{img_order}"),
+            order: img_order,
+            entry_id: img_entry.clone(),
+            phase: EventPhase::Saved,
+            origin: Origin::default(),
+            role: EventRole::Assistant,
+            kind: EventKind::Text,
+            text: "Here is a rendered chart preview.".into(),
+            body_bytes: None,
+            timestamp: None,
+            timestamp_ms: None,
+            tool_call_id: None,
+            tool_name: None,
+            tool_state: None,
+            stop_reason: None,
+            error_message: None,
+            is_error: false,
+            attachment: Some(ChatAttachment {
+                source_path: None,
+                kind: AttachmentKind::Image,
+                file_name: "chart.png".into(),
+                caption: Some("Rendered preview".into()),
+                size: Some(4096),
+            }),
+        });
+        let img_path = headless.app.0.controller.attachment_path("demo", &img_entry);
+        let mut img_rgba = vec![0u8; 64 * 40 * 4];
+        for y in 0..40usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 4;
+                img_rgba[i] = (40 + x * 3) as u8;
+                img_rgba[i + 1] = (120 + y * 3) as u8;
+                img_rgba[i + 2] = 220;
+                img_rgba[i + 3] = 255;
+            }
+        }
+        write_png(&img_path, (64, 40), &img_rgba);
+        for turn in 0..6u64 {
+            let base = events.len() as u64;
+            events.push(tau_net::Event {
+                id: format!("event-{base}"),
+                order: base,
+                entry_id: format!("entry-{base}"),
+                phase: EventPhase::Saved,
+                origin: Origin::default(),
+                role: EventRole::User,
+                kind: EventKind::Text,
+                text: format!("User question {turn}: verify the minimap does not overlap this right-aligned bubble."),
+                body_bytes: None,
+                timestamp: None,
+                timestamp_ms: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_state: None,
+                stop_reason: None,
+                error_message: None,
+                is_error: false,
+                attachment: None,
+            });
+            events.push(tau_net::Event {
+                id: format!("event-{}", base + 1),
+                order: base + 1,
+                entry_id: format!("entry-{}", base + 1),
+                phase: EventPhase::Saved,
+                origin: Origin::default(),
+                role: EventRole::Assistant,
+                kind: EventKind::Text,
+                text: format!("### Section {turn}\n\nAssistant reply explaining layout geometry and markdown rendering.\n\n```rust\nlet width = max_w.min(900. * s);\n```\n- first bullet\n- second bullet"),
+                body_bytes: None,
+                timestamp: None,
+                timestamp_ms: None,
+                tool_call_id: None,
+                tool_name: None,
+                tool_state: None,
+                stop_reason: None,
+                error_message: None,
+                is_error: false,
+                attachment: None,
+            });
+        }
+        headless.app.0.controller.preview("demo", events, QueueState::default(), None).expect("preview");
+        headless.step(0.016);
+        headless.step(0.016);
+
+        // Mobile touch tap on already-focused composer must activate native IME focus.
+        let s = headless.app.0.ui.scale;
+        let bounds = headless.app.0.ui.bounds();
+        let (_, _, editor_h, _, composer_top) = headless.app.0.composer.geometry(
+            &headless.app.0.controller,
+            &mut headless.app.0.services.renderer,
+            true,
+            s,
+            bounds,
+            "demo",
+        );
+        let tap = Vec2::new(bounds.x + bounds.width * 0.5, composer_top + 32. * s + editor_h * 0.5);
+        headless.app.0.ui.interact.focus = Some(crate::app::ui::Field::Composer);
+        headless.app.0.ui.native = None;
+        headless.app.0.press(1, tap, true);
+        headless.app.0.release(1, tap);
+        assert!(headless.app.0.ui.native.is_some(), "touch tap on focused composer must set native input");
+        assert!(headless.app.0.needs_redraw(), "touch tap must request a redraw");
+
+        // Verify mobile layout has zero overlap between transcript rows and minimap strip.
+        let map_left = bounds.x + bounds.width - minimap_strip_width(bounds.width, s);
+        assert!(headless.app.0.transcript.scroll.max > 0., "fixture should scroll");
+        for row in &headless.app.0.transcript.rows {
+            if row.rect.width > 0. {
+                assert!(
+                    row.rect.x + row.rect.width < map_left,
+                    "mobile row right {} overlapped minimap left {}",
+                    row.rect.x + row.rect.width,
+                    map_left
+                );
+            }
+        }
+        if let Ok(dir) = std::env::var("TAU_DUMP_MINIMAP_DIR") {
+            let dir = PathBuf::from(dir);
+            write_png(&dir.join("mobile-1080.png"), (1080, 2160), &headless.read_rgba8().unwrap());
+            headless.app.0.ui.mobile = false;
+            headless.set_scale_factor(1.0);
+            for (name, w, h) in [("desktop-1280.png", 1280, 900), ("desktop-1920.png", 1920, 1080)] {
+                headless.resize(w, h);
+                headless.step(0.016);
+                headless.step(0.016);
+                write_png(&dir.join(name), (w, h), &headless.read_rgba8().unwrap());
+            }
+        }
+
+        drop(headless);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

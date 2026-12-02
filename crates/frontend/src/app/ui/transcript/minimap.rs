@@ -20,9 +20,13 @@ use std::{
 use tau_net::{AttachmentKind, ChatAttachment, EventRole};
 
 const BASE_SCALE: f32 = 0.10;
-const STRIP_WIDTH_DP: f32 = 76.;
-const TEX_W: u32 = 96;
+const STRIP_WIDTH_DP: f32 = 58.;
+const TEX_W: u32 = 84;
 const JUMP_TAU_SECS: f32 = 0.035;
+
+pub(super) fn strip_width(viewport_width: f32, scale: f32) -> f32 {
+    (STRIP_WIDTH_DP * scale).min(viewport_width * 0.15).max(32. * scale)
+}
 
 fn rgba(hex: u32, alpha: f32) -> Color {
     let mut c = color(hex);
@@ -116,7 +120,7 @@ impl Geometry {
         if scroll_max <= 0. || viewport.height <= 0. || viewport.width <= 0. {
             return None;
         }
-        let width = (STRIP_WIDTH_DP * scale).min(viewport.width * 0.22).max(24. * scale);
+        let width = strip_width(viewport.width, scale);
         let track = Rect::new(viewport.x + viewport.width - width, viewport.y, width, viewport.height);
         let total_h = viewport.height + scroll_max;
         let scale_y = BASE_SCALE;
@@ -192,13 +196,13 @@ fn row_attachment<'a>(chat: &'a Chat, p: &Placed) -> Option<(&'a str, &'a ChatAt
 fn bubble_columns(p: &Placed) -> (u32, u32) {
     let is_detail = matches!(p.item, ItemId::Details { .. } | ItemId::Tool(_));
     if p.sender == EventRole::User {
-        (15, 78)
+        (12, 69)
     } else if is_detail {
-        (3, 58)
+        (3, 50)
     } else if p.sender == EventRole::System {
-        (3, 72)
+        (3, 62)
     } else {
-        (3, 81)
+        (3, 71)
     }
 }
 
@@ -737,7 +741,7 @@ mod tests {
         let viewport = Rect::new(0., 0., 1000., 800.);
         // Total height = 2400px -> content_h = 240px <= 800px track.
         let g = Geometry::compute(viewport, 0., 1600., 1.).unwrap();
-        assert_eq!(g.track.width, 76.);
+        assert_eq!(g.track.width, 58.);
         assert_eq!(g.map_scroll, 0.);
         assert!((g.slider.height - 80.).abs() < 0.01);
         assert_eq!(g.slider.y, 0.);

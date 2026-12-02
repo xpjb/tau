@@ -192,7 +192,8 @@ fn layout_composer(app: &mut App, bounds: Rect, session: &str) -> ComposerLayout
     push(Choice::Usage, String::new(), Some((Icon::Context(ratio), 20.)), usage_rect, ButtonStyle::Quiet, true);
     push(Choice::Send, String::new(), Some((Icon::Send, 20.)), Rect::new(field_box.x + field_box.width - 44. * s, iy, 40. * s, 40. * s), ButtonStyle::Primary, can_send);
     if !in_code && away_from_tail {
-        push(Choice::Tail, String::new(), Some((Icon::ChevronDown, 20.)), Rect::new(x + width - 40. * s, composer_top - 48. * s, 40. * s, 40. * s), ButtonStyle::Primary, true);
+        let tail_right = (x + width).min(bounds.x + bounds.width - super::transcript::minimap_strip_width(bounds.width, s) - 8. * s);
+        push(Choice::Tail, String::new(), Some((Icon::ChevronDown, 20.)), Rect::new(tail_right - 40. * s, composer_top - 48. * s, 40. * s, 40. * s), ButtonStyle::Primary, true);
     }
     let controls_y = field_box.y + field_box.height + 4. * s;
     if let Some(ctrl) = queue_ctrl {
