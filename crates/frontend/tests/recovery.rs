@@ -543,3 +543,72 @@ fn cache_deltas_and_live_updates_preserve_strict_order_and_gate_gaps() {
         DeltaOutcome::Gap
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_zero_multi_packet_frames_survive_concurrent_commands_without_disconnect() {
+    let payload = "x".repeat(64 * 1024);
+    let server_payload = payload.clone();
+    let (address, server) = spawn_control_peer(move |_conn, stream| {
+        let payload = server_payload.clone();
+        async move {
+            let (mut send, mut recv) = stream.split();
+            let _ = send.send_json(&ControlServer::Message(Box::new(ServerMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: "fixture".into(),
+                lineage: Some("fixture".into()),
+                default_cwd: None,
+            }))).await;
+            let writer = tokio::spawn(async move {
+                for i in 0..40 {
+                    let msg = ServerMessage::success(format!("srv-{i}"), None, Some(payload.clone()));
+                    if send.send_json(&ControlServer::Message(Box::new(msg))).await.is_err() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut seen = 0;
+            while let Ok(Some(ControlClient::Request(_))) = recv.recv_json::<ControlClient>().await {
+                seen += 1;
+                if seen == 40 { break; }
+            }
+            let _ = writer.await;
+        }
+    });
+
+    let mut n = Network::start(Settings { server_url: format!("http://{address}") }, Arc::new(|| {}));
+    let epoch = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(e) = n.events.recv().await {
+            if let NetworkEvent::Ready { epoch, .. } = e { return epoch; }
+        }
+        panic!("Never connected");
+    }).await.unwrap();
+
+    for i in 0..40 {
+        n.send(Command::Request {
+            epoch,
+            request: ClientRequest { id: format!("cli-{i}"), command: ClientCommand::ListSessions },
+        }).unwrap();
+        tokio::task::yield_now().await;
+    }
+
+    let mut received = 0usize;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while received < 40 {
+            match n.events.recv().await.expect("network stream ended early") {
+                NetworkEvent::Disconnected(reason) => panic!("Unexpected QUIC disconnect: {reason}"),
+                NetworkEvent::Message(_, msg) => {
+                    if let ServerMessage::Response { request_id, draft, .. } = *msg {
+                        assert_eq!(request_id, format!("srv-{received}"));
+                        assert_eq!(draft.as_deref(), Some(payload.as_str()));
+                        received += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+
+    drop(n);
+    server.abort();
+}

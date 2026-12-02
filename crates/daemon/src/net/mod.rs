@@ -110,28 +110,21 @@ pub async fn serve(config: Config, manager: AgentManager, server: Server) -> Res
 
 async fn serve_connection(conn: Connection, state: ServerState) {
     let mut streams = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            _ = streams.join_next(), if !streams.is_empty() => {}
-            accepted = conn.accept() => match accepted {
-                Ok((kind, stream)) => {
-                    let state = state.clone();
-                    streams.spawn(async move {
-                        let result = match kind {
-                            StreamKind::Control => handle_control(stream, state).await,
-                            StreamKind::Sync => handle_sync(stream, state).await,
-                            StreamKind::Blob => handle_blob(stream, state).await,
-                            StreamKind::Upload => handle_upload(stream, state).await,
-                            StreamKind::Files => handle_files(stream, state).await,
-                        };
-                        if let Err(error) = result && !tau_net::quic::is_connection_error(&error) {
-                            warn!(?kind, %error, "QUIC stream ended with error");
-                        }
-                    });
-                }
-                Err(_) => break,
+    while let Ok((kind, stream)) = conn.accept().await {
+        while streams.try_join_next().is_some() {}
+        let state = state.clone();
+        streams.spawn(async move {
+            let result = match kind {
+                StreamKind::Control => handle_control(stream, state).await,
+                StreamKind::Sync => handle_sync(stream, state).await,
+                StreamKind::Blob => handle_blob(stream, state).await,
+                StreamKind::Upload => handle_upload(stream, state).await,
+                StreamKind::Files => handle_files(stream, state).await,
+            };
+            if let Err(error) = result && !tau_net::quic::is_connection_error(&error) {
+                warn!(?kind, %error, "QUIC stream ended with error");
             }
-        }
+        });
     }
     streams.abort_all();
 }

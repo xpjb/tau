@@ -5,8 +5,7 @@ use crate::{
     store::{LocalFile, Settings},
 };
 use anyhow::{Context, Result, bail};
-use health::{CONNECT_TIMEOUT, HEARTBEAT_INTERVAL, MIN_CONNECT_INTERVAL};
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
+use health::{CONNECT_TIMEOUT, MIN_CONNECT_INTERVAL};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -30,6 +29,9 @@ mod transfers;
 
 pub use mailbox::EventReceiver;
 use mailbox::EventSender;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const METRICS_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct ConnectionUnavailable;
@@ -58,8 +60,6 @@ pub enum Event {
     Connecting { attempt: u64, at: Instant },
     RetryScheduled { at: Instant },
     Ready { epoch: u64, lineage: String, default_cwd: Option<String>, at: Instant },
-    HeartbeatSent { epoch: u64, at: Instant },
-    HeartbeatReply { epoch: u64, at: Instant, rtt: Duration },
     Message(u64, Box<ServerMessage>),
     Metrics(tau_net::quic::Stats),
     Disconnected(String),
@@ -187,6 +187,39 @@ pub(crate) mod test_mailbox {
     }
 }
 
+enum DeltaFrame {
+    Live { session_id: String, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String> },
+    Delta { session_id: String, prev_seq: u64, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String>, queue: tau_net::QueueState },
+}
+
+fn handle_offline_command(
+    command: Command,
+    downloads: &mut HashMap<String, watch::Sender<bool>>,
+    ready_rx: &watch::Receiver<Option<files::ActivePeer>>,
+    events: &EventSender,
+    allow_downloads: bool,
+) {
+    match command {
+        Command::CancelDownload(key) => {
+            if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); }
+        }
+        Command::Download { key, session, entry, target, limit } if allow_downloads => {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            downloads.insert(key.clone(), cancel_tx);
+            tokio::spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
+        }
+        Command::Download { key, target, .. } => {
+            events.send(Event::Download {
+                key,
+                path: target,
+                status: tau_net::TransferStatus { transferred: 0, total: 0, network_bytes: 0, done: true, failure: Some("Offline".into()) },
+            });
+        }
+        Command::Request { request, .. } => { events.send(Event::NotSent(request.id, "Offline; not sent".into())); }
+        Command::Upload { id, .. } => { events.send(Event::NotSent(id, "Offline; upload not started".into())); }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     settings: Settings,
@@ -229,7 +262,6 @@ async fn run(
 
     let mut epoch = 0u64;
     let mut attempt = 0u64;
-    let mut jobs = tokio::task::JoinSet::new();
     let mut downloads = HashMap::<String, watch::Sender<bool>>::new();
     let mut crash_sent = false;
 
@@ -254,15 +286,8 @@ async fn run(
                 res = &mut connect_fut => break res,
                 cmd = commands.recv() => match cmd {
                     None => { client.shutdown().await; return; }
-                    Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
-                    Some(Command::Download { key, session, entry, target, limit }) => {
-                        let (cancel_tx, cancel_rx) = watch::channel(false);
-                        downloads.insert(key.clone(), cancel_tx);
-                        jobs.spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
-                    }
-                    Some(cmd) => reject_offline(cmd, &events),
+                    Some(cmd) => handle_offline_command(cmd, &mut downloads, &ready_rx, &events, true),
                 },
-                _ = jobs.join_next(), if !jobs.is_empty() => {},
             }
         };
 
@@ -279,31 +304,14 @@ async fn run(
                 cache.configure(&lineage)?;
                 cache.reset_connection();
             }
-            let (out_tx, mut out_rx) = mpsc::channel::<ControlClient>(64);
-            let (pri_tx, mut pri_rx) = mpsc::channel::<ControlClient>(16);
-            let mut writer_task = tokio::task::JoinSet::new();
-            writer_task.spawn(async move {
-                loop {
-                    let frame = tokio::select! {
-                        biased;
-                        f = pri_rx.recv() => f,
-                        f = out_rx.recv() => f,
-                    };
-                    let Some(frame) = frame else { return Ok::<_, anyhow::Error>(()); };
-                    tokio::time::timeout(SILENCE_TIMEOUT, send.send_json(&frame)).await??;
-                }
-            });
-            enum DeltaFrame {
-                Live { session_id: String, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String> },
-                Delta { session_id: String, prev_seq: u64, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String>, queue: tau_net::QueueState },
-            }
+
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<DeltaFrame>();
-            let mut delta_task = tokio::task::JoinSet::new();
+            let mut sub = tokio::task::JoinSet::new();
             if let Some(cache) = cache.clone() {
                 let sync_wake = sync_wake.clone();
                 let replica_tx = replica_tx.clone();
                 let wake = events.wake.clone();
-                delta_task.spawn(async move {
+                sub.spawn(async move {
                     while let Some(frame) = delta_rx.recv().await {
                         match frame {
                             DeltaFrame::Live { session_id, head_seq, events: live_events, removed } => {
@@ -336,43 +344,56 @@ async fn run(
             epoch += 1;
             let connected_at = Instant::now();
             ready_tx.send_replace(Some(files::ActivePeer { conn: conn.clone(), lineage: lineage.clone() }));
-            if !events.send(Event::Ready { epoch, lineage, default_cwd, at: connected_at }) { return Ok(()); }
+            if !events.send(Event::Ready { epoch, lineage, default_cwd, at: connected_at }) {
+                conn.close("client-stop");
+                return Ok(());
+            }
 
             if !crash_sent && let Some(root) = &crash_root {
                 crash_sent = true;
                 if let Some((report, original)) = crate::crash::read_pending(root).await {
-                    let _ = out_tx.try_send(ControlClient::CrashReport(Box::new(report)));
+                    let _ = tokio::time::timeout(WRITE_TIMEOUT, send.send_json(&ControlClient::CrashReport(Box::new(report)))).await;
                     let root = root.clone();
-                    jobs.spawn(async move {
-                        let _ = crate::crash::clear_pending_if_matching(&root, &original).await;
-                    });
+                    tokio::spawn(async move { let _ = crate::crash::clear_pending_if_matching(&root, &original).await; });
                 }
             }
 
-            let mut next_ping = connected_at + HEARTBEAT_INTERVAL;
-            let mut ping_seq = 0u64;
-            let mut waiting: Option<(u64, Instant)> = None;
-            let mut last_rx = connected_at;
-            let mut metrics = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(5), Duration::from_secs(5));
-
-            loop {
-                let deadline = waiting.map(|(_, at)| tokio::time::Instant::from_std(at.max(last_rx) + SILENCE_TIMEOUT));
-                tokio::select! {
-                    res = writer_task.join_next() => { res.context("Control writer stopped")???; bail!("Control writer stopped"); }
-                    _ = async {
-                        if let Some(d) = deadline { tokio::time::sleep_until(d).await; }
-                        else { std::future::pending::<()>().await; }
-                    } => bail!("QUIC ping timed out"),
-                    _ = metrics.tick() => {
-                        if !events.send(Event::Metrics(conn.stats())) { return Ok(()); }
+            // Dedicated linear reader task: recv_json uses non-cancel-safe read_exact and must never sit in select!.
+            let reader_events = events.clone();
+            let mut reader = tokio::task::JoinSet::new();
+            reader.spawn(async move {
+                while let Some(frame) = recv.recv_json::<ControlServer>().await? {
+                    match frame {
+                        ControlServer::Pong { .. } | ControlServer::CrashAck { .. } => {}
+                        ControlServer::Message(msg) => match *msg {
+                            ServerMessage::LiveUpdate { session_id, head_seq, events: live_events, removed } => {
+                                let _ = delta_tx.send(DeltaFrame::Live { session_id, head_seq, events: live_events, removed });
+                            }
+                            ServerMessage::ChatDelta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
+                                let _ = delta_tx.send(DeltaFrame::Delta { session_id, prev_seq, head_seq, events: delta_events, removed, queue });
+                            }
+                            other => {
+                                if !reader_events.send(Event::Message(epoch, Box::new(other))) {
+                                    return Ok::<_, anyhow::Error>(());
+                                }
+                            }
+                        },
                     }
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_ping)), if waiting.is_none() => {
-                        ping_seq += 1;
-                        let now = Instant::now();
-                        if pri_tx.try_send(ControlClient::Ping { seq: ping_seq }).is_ok() {
-                            waiting = Some((ping_seq, now));
-                            next_ping = now + HEARTBEAT_INTERVAL;
-                            if !events.send(Event::HeartbeatSent { epoch, at: now }) { return Ok(()); }
+                }
+                bail!("Connection closed by daemon")
+            });
+
+            let mut metrics = tokio::time::interval_at(tokio::time::Instant::now() + METRICS_INTERVAL, METRICS_INTERVAL);
+            loop {
+                tokio::select! {
+                    res = reader.join_next() => {
+                        conn.close("reader-ended");
+                        return res.context("Control reader stopped")??;
+                    }
+                    _ = metrics.tick() => {
+                        if !events.send(Event::Metrics(conn.stats())) {
+                            conn.close("client-stop");
+                            return Ok(());
                         }
                     }
                     cmd = commands.recv() => match cmd {
@@ -382,8 +403,9 @@ async fn run(
                                 events.send(Event::NotSent(request.id, "Connection changed; not sent".into()));
                                 continue;
                             }
-                            if out_tx.try_send(ControlClient::Request(request.clone())).is_err() {
-                                events.send(Event::NotSent(request.id, "Control writer is full; intent was not sent".into()));
+                            if let Err(err) = tokio::time::timeout(WRITE_TIMEOUT, send.send_json(&ControlClient::Request(request))).await.context("QUIC control write timed out").and_then(|r| r) {
+                                conn.close("write-failed");
+                                return Err(err);
                             }
                         }
                         Some(Command::Upload { epoch: req_epoch, id, session, text, files }) => {
@@ -391,9 +413,8 @@ async fn run(
                                 events.send(Event::NotSent(id, "Connection changed before upload".into()));
                                 continue;
                             }
-                            let ready = ready_rx.clone();
-                            let events = events.clone();
-                            jobs.spawn(async move {
+                            let (ready, events) = (ready_rx.clone(), events.clone());
+                            tokio::spawn(async move {
                                 let res = transfers::run_upload(ready, session, text, files).await;
                                 let (result, retryable) = match res {
                                     Ok(text) => (Ok(text), false),
@@ -408,39 +429,12 @@ async fn run(
                         Some(Command::Download { key, session, entry, target, limit }) => {
                             let (cancel_tx, cancel_rx) = watch::channel(false);
                             downloads.insert(key.clone(), cancel_tx);
-                            jobs.spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
+                            tokio::spawn(transfers::run_download(ready_rx.clone(), events.clone(), key, session, entry, target, limit, cancel_rx));
                         }
                         Some(Command::CancelDownload(key)) => {
                             if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); }
                         }
                     },
-                    frame = recv.recv_json::<ControlServer>() => {
-                        let Some(frame) = frame? else { bail!("Connection closed by daemon"); };
-                        last_rx = Instant::now();
-                        match frame {
-                            ControlServer::Pong { seq } => {
-                                if let Some((expected, sent_at)) = waiting && expected == seq {
-                                    waiting = None;
-                                    if !events.send(Event::HeartbeatReply { epoch, at: last_rx, rtt: last_rx.saturating_duration_since(sent_at) }) {
-                                        return Ok(());
-                                    }
-                                }
-                            }
-                            ControlServer::CrashAck { .. } => {}
-                            ControlServer::Message(msg) => match *msg {
-                                ServerMessage::LiveUpdate { session_id, head_seq, events: live_events, removed } => {
-                                    let _ = delta_tx.send(DeltaFrame::Live { session_id, head_seq, events: live_events, removed });
-                                }
-                                ServerMessage::ChatDelta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
-                                    let _ = delta_tx.send(DeltaFrame::Delta { session_id, prev_seq, head_seq, events: delta_events, removed, queue });
-                                }
-                                other => {
-                                    if !events.send(Event::Message(epoch, Box::new(other))) { return Ok(()); }
-                                }
-                            }
-                        }
-                    },
-                    _ = jobs.join_next(), if !jobs.is_empty() => {},
                 }
             }
         }.await;
@@ -449,11 +443,9 @@ async fn run(
         match outcome {
             Ok(()) => break,
             Err(err) => {
-                let reason = format!("{err:#}");
-                if !events.send(Event::Disconnected(reason)) { break; }
+                if !events.send(Event::Disconnected(format!("{err:#}"))) { break; }
                 let delay = (attempt_at + MIN_CONNECT_INTERVAL).saturating_duration_since(Instant::now());
-                let retry_at = Instant::now() + delay;
-                if !events.send(Event::RetryScheduled { at: retry_at }) { break; }
+                if !events.send(Event::RetryScheduled { at: Instant::now() + delay }) { break; }
                 if !delay.is_zero() {
                     let sleep = tokio::time::sleep(delay);
                     tokio::pin!(sleep);
@@ -462,8 +454,7 @@ async fn run(
                             _ = &mut sleep => break,
                             cmd = commands.recv() => match cmd {
                                 None => { client.shutdown().await; return; }
-                                Some(Command::CancelDownload(key)) => { if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); } }
-                                Some(cmd) => reject_offline(cmd, &events),
+                                Some(cmd) => handle_offline_command(cmd, &mut downloads, &ready_rx, &events, false),
                             },
                         }
                     }
@@ -472,23 +463,7 @@ async fn run(
         }
     }
     bg.abort_all();
-    jobs.abort_all();
     client.shutdown().await;
-}
-
-fn reject_offline(command: Command, events: &EventSender) {
-    match command {
-        Command::Request { request, .. } => { events.send(Event::NotSent(request.id, "Offline; not sent".into())); }
-        Command::Upload { id, .. } => { events.send(Event::NotSent(id, "Offline; upload not started".into())); }
-        Command::Download { key, target, .. } => {
-            events.send(Event::Download {
-                key,
-                path: target,
-                status: tau_net::TransferStatus { transferred: 0, total: 0, network_bytes: 0, done: true, failure: Some("Offline".into()) },
-            });
-        }
-        Command::CancelDownload(_) => {}
-    }
 }
 
 async fn sync_rpc(conn: &Connection, req: &SyncRequest) -> Result<SyncReply> {

@@ -81,7 +81,7 @@ impl TooltipHost {
                 content
             }
             Info::Connection => {
-                let mut content = model.health.tooltip(&model.connection, Instant::now());
+                let mut content = model.health.tooltip(&model.connection, &model.native_metrics, Instant::now());
                 if let Some(detail) = &model.sync_error {
                     content.line().dim("Content sync failed: ").push(detail, false, crate::tooltip::WARNING);
                 }

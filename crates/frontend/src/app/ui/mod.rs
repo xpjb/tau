@@ -72,7 +72,6 @@ pub(super) struct Services {
     pub(super) platform: Vec<PlatformAction>,
     pub(super) transfers: super::attachments::Transfers,
     pub(super) wake: super::CounterTicker,
-    pub(super) counter_bucket: Option<u128>,
     pub(super) dot_color: u32,
 }
 

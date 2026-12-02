@@ -151,7 +151,7 @@ impl App {
             "Ready"
         };
         let sub_color = if !connected {
-            self.controller.health.color(std::time::Instant::now())
+            self.controller.health.color()
         } else if sync_failed || failed {
             0xf87171
         } else if paused && !running {

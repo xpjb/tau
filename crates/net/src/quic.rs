@@ -26,8 +26,8 @@ fn transport_config() -> Result<Arc<quinn::TransportConfig>> {
     let mut cfg = quinn::TransportConfig::default();
     cfg.initial_mtu(1200);
     cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    cfg.keep_alive_interval(Some(Duration::from_secs(15)));
-    cfg.max_idle_timeout(Some(Duration::from_secs(45).try_into()?));
+    cfg.keep_alive_interval(Some(Duration::from_secs(2)));
+    cfg.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
     cfg.max_concurrent_bidi_streams(256u32.into());
     Ok(Arc::new(cfg))
 }

@@ -4,7 +4,7 @@ use crate::{
     icons::Icon,
     net::{
         Wake,
-        health::{COUNTER_REFRESH, CounterTicker},
+        health::CounterTicker,
     },
     render::{Layer, Renderer, color, contains},
     scroll::Autoscroll,
@@ -68,15 +68,6 @@ pub enum SavedAction {
     Extract,
 }
 
-#[cfg(not(target_os = "android"))]
-#[derive(Clone, Copy)]
-pub enum ConnectionPreview {
-    Received,
-    Waiting,
-    Disconnected,
-    Unconfigured,
-}
-
 pub struct App {
     pub controller: Controller,
     pub(crate) ui: ui::Ui,
@@ -105,8 +96,7 @@ impl App {
             renderer: Renderer::new(ctx).map_err(anyhow::Error::msg)?,
             platform: vec![],
             wake: CounterTicker::new(wake),
-            counter_bucket: None,
-            dot_color: controller.health.color(Instant::now()),
+            dot_color: controller.health.color(),
             transfers: attachments::Transfers {
                 pending_exports: HashMap::new(),
                 export_targets: HashMap::new(),
@@ -339,26 +329,10 @@ impl App {
             self.tooltips.dismiss();
         }
         let now = Instant::now();
-        let dot_color = self.controller.health.color(now);
+        let dot_color = self.controller.health.color();
         self.ui.dirty |= self.services.dot_color != dot_color;
         self.services.dot_color = dot_color;
-        let card_visible = self.ui.visible
-            && self.tooltips.target == Info::Connection
-            && self.tooltips.info.progress > 0.
-            && self.tooltips.info.region.width > 0.
-            && !modal_open
-            && !menu_open;
-        let counter_bucket = card_visible
-            .then(|| self.controller.health.counter(now))
-            .flatten()
-            .map(|(_, ms)| ms / COUNTER_REFRESH.as_millis());
-        let next_wake = if !self.ui.visible || modal_open {
-            None
-        } else if card_visible && counter_bucket.is_some() {
-            Some(COUNTER_REFRESH)
-        } else {
-            self.controller.health.next_color_wake(now)
-        };
+        let next_wake: Option<Duration> = None;
         let indeterminate = self.ui.visible
             && !modal_open
             && (!self.ui.mobile || !self.show_chats || self.attachments.show)
@@ -395,8 +369,6 @@ impl App {
             next_wake
         };
         self.services.wake.sync(next_wake);
-        self.ui.dirty |= self.services.counter_bucket != counter_bucket;
-        self.services.counter_bucket = counter_bucket;
     }
 
     #[cfg(windows)]
@@ -696,52 +668,10 @@ impl App {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
-    pub fn preview_connection(&mut self, preview: ConnectionPreview) {
-        let now = Instant::now();
-        self.controller.health = crate::net::health::Health::default();
-        if !matches!(preview, ConnectionPreview::Unconfigured) {
-            self.controller.health.connected();
-            for (ms, ago) in [(420, 8000), (123, 6000)] {
-                self.controller.health.sent(now - Duration::from_millis(ago + ms));
-                self.controller.health.reply(Duration::from_millis(ms), now - Duration::from_millis(ago));
-            }
-        }
-        match preview {
-            ConnectionPreview::Received => {
-                self.controller.epoch = Some(1);
-                self.controller.connection = "Connected".into();
-                self.controller.health.sent(now - Duration::from_millis(1357));
-                self.controller.health.reply(Duration::from_millis(123), now - Duration::from_millis(1234));
-            }
-            ConnectionPreview::Waiting => {
-                self.controller.epoch = Some(1);
-                self.controller.connection = "Connected".into();
-                self.controller.health.sent(now - Duration::from_millis(4321));
-            }
-            ConnectionPreview::Disconnected => {
-                self.controller.epoch = None;
-                self.controller.connection = "Ping timed out".into();
-                self.controller.health.attempt(2, now - Duration::from_millis(1234));
-                self.controller.health.disconnected(false);
-                self.controller.health.retry_scheduled(now + Duration::from_millis(766));
-            }
-            ConnectionPreview::Unconfigured => {
-                self.controller.epoch = None;
-                self.controller.connection = "Not connected".into();
-            }
-        }
-        self.tooltips.target = Info::Connection;
-        self.tooltips.info.pinned = true;
-        self.tooltips.info.suppressed = false;
-        self.tooltips.info.progress = 1.;
-    }
-
     pub fn set_connection_visible(&mut self, visible: bool) {
         self.ui.visible = visible;
         if !visible {
             self.services.wake.sync(None);
-            self.services.counter_bucket = None;
             self.code_tick(0.);
         }
     }

@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, ConnectionPreview, PlatformAction, SavedAction},
+    app::{App, PlatformAction, SavedAction},
     notice::DownloadTarget,
     store::{SavedDownload, Settings, Store},
 };
@@ -538,14 +538,6 @@ impl Desktop {
 pub fn run() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().map(String::as_str) == Some("--screenshot") {
-        let preview = args.iter().position(|a| a == "--connection-preview")
-            .map(|i| match args.get(i + 1).map(String::as_str) {
-                Some("received") => Ok(ConnectionPreview::Received),
-                Some("disconnected") => Ok(ConnectionPreview::Disconnected),
-                Some("unconfigured") => Ok(ConnectionPreview::Unconfigured),
-                Some("waiting" | "--phone") | None => Ok(ConnectionPreview::Waiting),
-                Some(mode) => Err(format!("Unknown connection preview: {mode}")),
-            }).transpose()?;
         let settings_preview = args.iter().position(|a| a == "--settings-preview")
             .map(|i| match args.get(i + 1).map(String::as_str) {
                 Some("models") => Ok(crate::app::SettingsTab::Models),
@@ -556,7 +548,6 @@ pub fn run() -> Result<(), String> {
         return screenshot(
             Path::new(args.get(1).ok_or("Missing output path")?),
             args.iter().any(|a| a == "--phone"),
-            preview,
             args.iter().any(|a| a == "--downloads-preview"),
             settings_preview,
         );
@@ -629,7 +620,6 @@ pub fn save_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<(), String
 pub fn screenshot(
     path: &Path,
     phone: bool,
-    connection_preview: Option<ConnectionPreview>,
     downloads_preview: bool,
     settings_preview: Option<crate::app::SettingsTab>,
 ) -> Result<(), String> {
@@ -650,9 +640,6 @@ pub fn screenshot(
     if downloads_preview {
         crate::demo::populate_downloads(&mut app.controller).map_err(|e| e.to_string())?;
         app.preview_attachments();
-    }
-    if let Some(preview) = connection_preview {
-        app.preview_connection(preview);
     }
     if let Some(tab) = settings_preview {
         app.preview_settings(tab);

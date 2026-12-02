@@ -704,7 +704,7 @@ impl Controller {
         let n = &self.native_metrics;
         format!(
             "{}\nLast transport issue: {}\nLast sync issue: {}\nCatalogue: {} installed; revision {}; session pages {}; project pages {}; refresh pending {}.\n\nQUIC: UDP bytes ↑{} ↓{}; lost sent packets {}; congestion events {}; RTT {} ms.",
-            self.health.details(&self.connection, std::time::Instant::now()),
+            self.health.details(&self.connection, n, std::time::Instant::now()),
             self.transport_error.as_deref().unwrap_or("No pending transport error"),
             self.sync_error.as_deref().unwrap_or("No pending sync error"),
             self.account.sessions.len(),
@@ -1381,7 +1381,7 @@ impl Controller {
         match event {
             net::Event::Connecting { attempt, at } => self.health.attempt(attempt, at),
             net::Event::RetryScheduled { at } => self.health.retry_scheduled(at),
-            net::Event::Ready { epoch, lineage, default_cwd, at } => {
+            net::Event::Ready { epoch, lineage, default_cwd, .. } => {
                 self.bind_source(lineage)?;
                 if default_cwd.is_some() && self.account.default_cwd != default_cwd {
                     self.account.default_cwd = default_cwd;
@@ -1402,7 +1402,7 @@ impl Controller {
                 for saved in self.account.pending_controls.values_mut() {saved.blocked=false;}
                 self.connection = "Connected".into();
                 self.transport_error = None;
-                self.health.connected_at(at);
+                self.health.connected();
                 self.plan_dirty = true;
                 for id in self.store.work_chats(&self.identity, true)? { self.ensure_chat(&id)?; }
                 self.request(ClientCommand::ListSessions)?;
@@ -1435,12 +1435,6 @@ impl Controller {
                     }
                     chat.reconcile();self.store.save_chat(&self.identity, session, &chat.local)?;
                 }
-            }
-            net::Event::HeartbeatSent { epoch, at } if self.epoch == Some(epoch) => {
-                self.health.sent(at)
-            }
-            net::Event::HeartbeatReply { epoch, at, rtt } if self.epoch == Some(epoch) => {
-                self.health.reply(rtt, at)
             }
             net::Event::NotSent(id, detail) => {
                 if self.is_draft(&id) {
@@ -1497,9 +1491,10 @@ impl Controller {
                     self.downloads.insert(key, Download::new(status, path));
                 }
             }
-            net::Event::Metrics(stats)=>{
-                self.native_metrics=stats;
-            },
+            net::Event::Metrics(stats) => {
+                self.health.rtt(stats.rtt_ms);
+                self.native_metrics = stats;
+            }
             net::Event::Message(epoch, message) if self.epoch == Some(epoch) => {
                 self.message(*message)?
             }

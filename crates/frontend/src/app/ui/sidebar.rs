@@ -8,7 +8,6 @@ use crate::{
     render::{Layer, color, intersect},
 };
 use sanscale::Rect;
-use std::time::Instant;
 use tau_net::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -234,7 +233,7 @@ impl App {
         layer.rounded_rect(
             Rect::new(b.x + 82. * s, b.y + 35. * s, 8. * s, 8. * s),
             4. * s,
-            color(if self.controller.sync_error.is_some() { 0xf87171 } else { self.controller.health.color(Instant::now()) }),
+            color(if self.controller.sync_error.is_some() { 0xf87171 } else { self.controller.health.color() }),
         );
         self.services.renderer.label(
             layer,
