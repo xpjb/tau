@@ -69,9 +69,11 @@ pub(crate) struct Trace {
     records: VecDeque<Record>,
     slow: VecDeque<Record>,
     pending_redraw: Option<Instant>,
+    #[cfg(not(target_os = "android"))]
     last_hover: Option<Instant>,
     discarded: u64,
 }
+#[cfg(not(target_os = "android"))]
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Stage { Hover, Pointer, Key, Wheel, Ime, Focus, Visibility, Resize, Update, Paint }
@@ -85,7 +87,9 @@ struct Record {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Event {
     Tick { wants_redraw: bool, focused: bool, visible: bool, poll_us: u64, total_us: u64, cache_wait_us: u64 },
+    #[cfg(not(target_os = "android"))]
     Stage { stage: Stage, frame: u64, callback_us: u64, dirty_after: bool, focused: bool, visible: bool, cache_wait_us: u64 },
+    #[cfg(not(target_os = "android"))]
     Wake { received: u64, posted: u64 },
     Frame {
         frame: u64,
@@ -140,7 +144,10 @@ impl Trace {
                 "max_slow_records": MAX_SLOW_RECORDS, "slow_threshold_us": SLOW_US,
             }),
             detailed, started: Instant::now(), records: VecDeque::with_capacity(MAX_RECORDS),
-            slow: VecDeque::with_capacity(MAX_SLOW_RECORDS), pending_redraw: None, last_hover: None, discarded: 0,
+            slow: VecDeque::with_capacity(MAX_SLOW_RECORDS), pending_redraw: None,
+            #[cfg(not(target_os = "android"))]
+            last_hover: None,
+            discarded: 0,
         }
     }
     fn push(&mut self, event: Event) {
@@ -150,10 +157,12 @@ impl Trace {
         }
         let record = Record { elapsed_us: self.started.elapsed().as_micros(), event };
         let slow = match event {
+            #[cfg(not(target_os = "android"))]
             Event::Stage { callback_us, .. } => callback_us >= SLOW_US,
             Event::Tick { total_us, .. } => total_us >= SLOW_US,
             Event::Frame { cpu_render_us, redraw_wait_us, .. } => cpu_render_us >= u128::from(SLOW_US)
                 || redraw_wait_us.is_some_and(|us| us >= SLOW_US),
+            #[cfg(not(target_os = "android"))]
             Event::Wake { .. } => false,
         };
         if slow {
@@ -167,6 +176,7 @@ impl Trace {
         self.push(Event::Tick { wants_redraw, focused, visible, poll_us,
             total_us: started.elapsed().as_micros() as u64, cache_wait_us: started.waited() });
     }
+    #[cfg(not(target_os = "android"))]
     pub fn stage(&mut self, stage: Stage, frame: u64, started: Stamp, (wants_redraw, focused, visible): (bool, bool, bool)) {
         if matches!(stage, Stage::Hover) {
             if self.last_hover.is_some_and(|at| at.elapsed().as_millis() < 50) { return; }
@@ -176,6 +186,7 @@ impl Trace {
         self.push(Event::Stage { stage, frame, callback_us: started.elapsed().as_micros() as u64,
             dirty_after: wants_redraw, focused, visible, cache_wait_us: started.waited() });
     }
+    #[cfg(not(target_os = "android"))]
     pub fn wakes(&mut self, received: u64, posted: u64) {
         if received > 0 { self.push(Event::Wake { received, posted }); }
     }
@@ -235,6 +246,7 @@ impl Trace {
     }
     /// User-requested snapshots are unique. Automatic shutdown replaces one
     /// bounded latest.jsonl, never an ever-growing collection of session logs.
+    #[cfg(not(target_os = "android"))]
     pub fn save(&self) -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(&self.directory)?;
         let path = self.directory.join(format!("render-{}.jsonl", uuid::Uuid::new_v4()));

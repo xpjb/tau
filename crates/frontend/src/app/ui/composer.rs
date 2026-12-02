@@ -324,17 +324,8 @@ impl App {
         let focused = self.ui.interact.focus == Some(Field::Composer);
         paint_field_box(layer, layout.field_box, focused, s);
         paint_editor(
-            layer,
-            &mut self.services.renderer,
-            &mut self.composer.editor,
-            layout.editor_rect,
-            bounds,
-            16. * s,
-            focused,
-            false,
-            "Message Tau",
-            false,
-            self.ui.mobile,
+            layer, &mut self.services.renderer, &mut self.composer.editor,
+            layout.editor_rect, bounds, 16. * s, focused, "Message Tau", false, self.ui.mobile,
         );
 
         let connected = self.controller.epoch.is_some();
@@ -565,14 +556,8 @@ pub(super) fn quick_models_height(
     width: f32,
 ) -> f32 {
     let columns = if width / scale >= 520. { 2 } else { 1 };
-    let suggestions_h = if cwd_focused {
-        let n = cwd_suggestions(&composer.draft_cwd.value, &composer.cwd_entries).len();
-        if n > 0 { 8. + n as f32 * 30. + (n.saturating_sub(1)) as f32 * 2. + 6. } else { 0. }
-    } else {
-        0.
-    };
-    let setup_h = 74. + 66. + suggestions_h + 12.;
-    (setup_h + 38. + model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * scale
+    let (setup, _) = draft_setup_layout(composer, cwd_focused, Rect::new(0., 0., width, 0.), scale);
+    setup.model_top + (38. + model.model_preferences.slugs.len().div_ceil(columns) as f32 * 84. + 48.) * scale
 }
 
 fn quick_model_hits(
@@ -628,48 +613,20 @@ impl App {
         let (setup, suggestions) = draft_setup_layout(&self.composer, cwd_focused, bounds, s);
 
         self.services.renderer.clipped_label(layer, "Title", setup.title_label, 12. * s, color(0xb7c2ce), true, clip);
-        paint_editor(
-            layer,
-            &mut self.services.renderer,
-            &mut self.composer.draft_title,
-            setup.title_box,
-            clip,
-            15. * s,
-            title_focused,
-            false,
-            "Chat title (auto if blank)",
-            true,
-            self.ui.mobile,
-        );
+        paint_editor(layer, &mut self.services.renderer, &mut self.composer.draft_title, setup.title_box, clip, 15. * s, title_focused, "Chat title (auto if blank)", true, self.ui.mobile);
 
         self.services.renderer.clipped_label(layer, "Working directory", setup.cwd_label, 12. * s, color(0xb7c2ce), true, clip);
         if cwd_focused && !suggestions.is_empty() && !self.ui.mobile {
             let hint = "Tab to complete";
             let hw = self.services.renderer.label_width(hint, 11. * s, false);
             self.services.renderer.clipped_label(
-                layer,
-                hint,
+                layer, hint,
                 Rect::new((setup.cwd_label.x + setup.cwd_label.width - hw).max(setup.cwd_label.x), setup.cwd_label.y + s, hw, 16. * s),
-                11. * s,
-                color(0x82909f),
-                false,
-                clip,
+                11. * s, color(0x82909f), false, clip,
             );
         }
         let cwd_placeholder = self.controller.account.default_cwd.as_deref().unwrap_or("/path/to/directory");
-        paint_editor(
-            layer,
-            &mut self.services.renderer,
-            &mut self.composer.draft_cwd,
-            setup.cwd_box,
-            clip,
-            14. * s,
-            cwd_focused,
-            false,
-            cwd_placeholder,
-            true,
-            self.ui.mobile,
-        );
+        paint_editor(layer, &mut self.services.renderer, &mut self.composer.draft_cwd, setup.cwd_box, clip, 14. * s, cwd_focused, cwd_placeholder, true, self.ui.mobile);
 
         if let Some(box_rect) = setup.suggestions_box {
             layer.clipped_rounded_rect(box_rect, 8. * s, color(0x111922), clip);

@@ -278,21 +278,7 @@ impl ChadApp for Desktop {
                     ctx.request_redraw();
                     return;
                 }
-                let control = (self.modifiers.control_key() && !self.modifiers.alt_key())
-                    || self.modifiers.meta_key();
-                let shift = self.modifiers.shift_key();
-                if let Some(key) = crate::keyboard::named(&event.logical_key) {
-                    self.app.key(key, control, shift);
-                } else if control {
-                    if let Some(key) = crate::keyboard::shortcut(event) {
-                        self.app.key(key, true, shift);
-                    }
-                } else if !self.app.composing()
-                    && let Some(text) = &event.text
-                    && !text.chars().any(char::is_control)
-                {
-                    self.app.input(text);
-                }
+                crate::keyboard::dispatch(event, self.modifiers, &mut self.app, true);
             }
             WindowEvent::DragEntered { id, .. } => {
                 if let Some(el) = ctx.event_loop()

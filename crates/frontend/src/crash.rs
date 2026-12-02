@@ -29,6 +29,7 @@ pub(crate) fn install(root: PathBuf) {
     }));
 }
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn record_error(root: &Path, detail: &str) {
     record(root, "app.tau.FatalError", detail, None, false);
 }

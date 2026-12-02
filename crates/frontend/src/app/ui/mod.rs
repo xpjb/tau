@@ -18,13 +18,16 @@ pub(super) mod workspace;
 
 pub(super) use attachments::AttachmentBrowser;
 pub(super) use composer::Composer;
-pub(super) use kit::{Cursor, Field, Scroll, UiInteract};
+#[cfg(not(target_os = "android"))]
+pub(super) use kit::Cursor;
+pub(super) use kit::{Field, Scroll, UiInteract};
 pub(super) use modal::{ImageSpec, Menu, MenuChoice, Modal, ModalAction, ModalSpec, Operation, TopicEdit};
 pub(crate) use settings::SettingsTab;
 pub(super) use sidebar::Sidebar;
 pub(super) use tooltips::TooltipHost;
 pub(super) use transcript::Transcript;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(super) enum Event<'a> {
     Down { pointer: u64, point: Vec2, touch: bool },
     Move { pointer: u64, point: Vec2 },
@@ -49,6 +52,13 @@ pub(super) struct NativeEdit {
     session_bound: bool,
 }
 impl NativeEdit {
+    pub fn new(token: u64, field: Field, model: &Controller) -> Self {
+        Self {
+            token, field, identity: model.identity.clone(),
+            lineage: model.account.source_lineage.clone(), session: model.account.selected.clone(),
+            session_bound: field.is_session_bound(),
+        }
+    }
     pub fn matches(&self, token: u64, model: &Controller) -> bool {
         self.token == token
             && self.identity == model.identity
@@ -108,27 +118,23 @@ impl Ui {
     }
     pub(in crate::app) fn focus_native(&mut self, model: &Controller, field: Field, native_id: u64) {
         self.input_request += 1;
-        self.native = Some(NativeEdit {
-            token: native_id,
-            field,
-            identity: model.identity.clone(),
-            lineage: model.account.source_lineage.clone(),
-            session: model.account.selected.clone(),
-            session_bound: matches!(field, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch),
-        });
+        self.native = Some(NativeEdit::new(native_id, field, model));
     }
     pub(in crate::app) fn request_paste(&mut self, model: &Controller, field: Field, platform: &mut Vec<PlatformAction>) {
         self.input_request += 1;
         let token = self.input_request;
-        self.paste = Some(NativeEdit {
-            token,
-            field,
-            identity: model.identity.clone(),
-            lineage: model.account.source_lineage.clone(),
-            session: model.account.selected.clone(),
-            session_bound: matches!(field, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch),
-        });
+        self.paste = Some(NativeEdit::new(token, field, model));
         platform.push(PlatformAction::Paste { token });
+    }
+    pub fn clear_focus(&mut self) {
+        self.interact.focus = None;
+        self.native = None;
+        self.paste = None;
+    }
+    pub(in crate::app) fn clear_field(&mut self, field: Field) {
+        if self.interact.focus == Some(field) { self.interact.focus = None; }
+        if self.native.as_ref().is_some_and(|e| e.field == field) { self.native = None; }
+        if self.paste.as_ref().is_some_and(|e| e.field == field) { self.paste = None; }
     }
     pub fn cancel(&mut self) {
         self.input_serial = self.input_serial.wrapping_add(1);
@@ -137,14 +143,8 @@ impl Ui {
         self.dirty = true;
     }
     pub fn navigation_changed(&mut self) {
-        if self.native.as_ref().is_some_and(|e| e.session_bound) {
-            self.native = None;
-        }
-        if self.paste.as_ref().is_some_and(|e| e.session_bound) {
-            self.paste = None;
-        }
-        if self.interact.focus.is_some_and(|f| matches!(f, Field::Composer | Field::DraftTitle | Field::DraftCwd | Field::CodeSearch)) {
-            self.interact.focus = None;
-        }
+        if self.native.as_ref().is_some_and(|e| e.session_bound) { self.native = None; }
+        if self.paste.as_ref().is_some_and(|e| e.session_bound) { self.paste = None; }
+        if self.interact.focus.is_some_and(Field::is_session_bound) { self.interact.focus = None; }
     }
 }

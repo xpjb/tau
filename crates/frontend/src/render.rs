@@ -103,6 +103,15 @@ impl Layer {
     fn end(&self) -> (usize, usize, usize) {
         (self.rects.len(), self.draws.len(), self.images.len())
     }
+    pub fn checkpoint(&self) -> (usize, usize, usize, usize) {
+        (self.rects.len(), self.boundaries.len(), self.draws.len(), self.images.len())
+    }
+    pub fn truncate(&mut self, (rects, boundaries, draws, images): (usize, usize, usize, usize)) {
+        self.rects.truncate(rects);
+        self.boundaries.truncate(boundaries);
+        self.draws.truncate(draws);
+        self.images.truncate(images);
+    }
     fn batches(&self) -> impl Iterator<Item = PaintBatch<'_>> {
         let mut start = (0, 0, 0);
         self.boundaries.iter().copied().chain(std::iter::once(self.end())).filter_map(move |end| {
@@ -405,23 +414,18 @@ impl Renderer {
     ) -> f32 {
         self.clipped_label(layer, value, rect, size, color, bold, rect)
     }
+    fn prose_style(&self, bold: bool, wrap_em: Option<f32>) -> Style {
+        Style { chain: self.faces.prose[usize::from(bold)], wrap_em, align: Align::Left, line_spacing: 1.15 }
+    }
     pub fn label_width(&mut self, value: &str, size: f32, bold: bool) -> f32 {
-        let style = Style { chain: self.faces.prose[usize::from(bold)], wrap_em: None,
-            align: Align::Left, line_spacing: 1.15 };
+        let style = self.prose_style(bold, None);
         self.text.shape_transient(value, &style)
             .map(|block| self.text.measure(block).width_em() * size).unwrap_or(0.)
     }
     pub fn label_height(&mut self, value: &str, width: f32, size: f32, bold: bool) -> f32 {
-        let style = Style {
-            chain: self.faces.prose[usize::from(bold)],
-            wrap_em: Some(width.max(1.) / size),
-            align: Align::Left,
-            line_spacing: 1.15,
-        };
-        self.text
-            .shape_transient(value, &style)
-            .map(|block| self.text.measure(block).height_em() * size)
-            .unwrap_or(0.)
+        let style = self.prose_style(bold, Some(width.max(1.) / size));
+        self.text.shape_transient(value, &style)
+            .map(|block| self.text.measure(block).height_em() * size).unwrap_or(0.)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn clipped_label(
@@ -434,21 +438,12 @@ impl Renderer {
         bold: bool,
         clip: Rect,
     ) -> f32 {
-        let style = Style {
-            chain: self.faces.prose[usize::from(bold)],
-            wrap_em: Some(rect.width.max(1.) / size),
-            align: Align::Left,
-            line_spacing: 1.15,
-        };
+        let style = self.prose_style(bold, Some(rect.width.max(1.) / size));
         if let Some(block) = self.text.shape_transient(value, &style) {
             let height = self.text.measure(block).height_em() * size;
             layer.draws.push(Draw {
-                block,
-                at: Vec2::new(rect.x, rect.y),
-                size,
-                color,
-                clip: Some(intersect(rect, clip)),
-                ..Default::default()
+                block, at: Vec2::new(rect.x, rect.y), size, color,
+                clip: Some(intersect(rect, clip)), ..Default::default()
             });
             height
         } else {
@@ -457,17 +452,28 @@ impl Renderer {
     }
     /// Single-line labels must end in an ellipsis, not a clipped second line.
     /// Filenames retain a short extension so narrow cards still identify file type.
+    #[allow(clippy::too_many_arguments)]
     pub fn ellipsized_label(&mut self, layer: &mut Layer, value: &str, rect: Rect,
         size: f32, tint: Color, bold: bool, filename: bool, clip: Rect) {
         use unicode_segmentation::UnicodeSegmentation;
         let value = value.replace(['\n', '\r', '\t'], " ");
-        let style = Style { chain: self.faces.prose[usize::from(bold)], wrap_em: None,
-            align: Align::Left, line_spacing: 1.15 };
-        let Some(mut block) = self.text.shape_transient(&value, &style) else { return; };
+        let suffix = if filename {
+            value.rsplit_once('.')
+                .filter(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.graphemes(true).count() <= 10)
+                .map(|(_, ext)| format!(".{ext}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let style = self.prose_style(bold, None);
+        self.ellipsized_styled(layer, &value, &suffix, style, rect, size, tint, clip);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn ellipsized_styled(&mut self, layer: &mut Layer, value: &str, suffix: &str, style: Style,
+        rect: Rect, size: f32, tint: Color, clip: Rect) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(mut block) = self.text.shape_transient(value, &style) else { return; };
         if self.text.measure(block).width_em() * size > rect.width {
-            let suffix = if filename { value.rsplit_once('.').filter(|(stem, ext)| !stem.is_empty()
-                && !ext.is_empty() && ext.graphemes(true).count() <= 10)
-                .map(|(_, ext)| format!(".{ext}")).unwrap_or_default() } else { String::new() };
             let tail = format!("…{suffix}");
             let Some(tail_block) = self.text.shape_transient(&tail, &style) else { return; };
             let tail = if self.text.measure(tail_block).width_em() * size <= rect.width { tail } else { "…".into() };
@@ -478,8 +484,7 @@ impl Renderer {
             block = self.text.shape_transient(&tail, &style).unwrap();
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                let text = format!("{}{tail}", &value[..cuts[mid]]);
-                let candidate = self.text.shape_transient(&text, &style).unwrap();
+                let candidate = self.text.shape_transient(&format!("{}{tail}", &value[..cuts[mid]]), &style).unwrap();
                 if self.text.measure(candidate).width_em() * size <= rect.width {
                     block = candidate; lo = mid + 1;
                 } else { hi = mid; }
@@ -502,7 +507,6 @@ impl Renderer {
             color: color(crate::tooltip::INK), paint: label.paint, clip: Some(intersect(rect, clip)) });
     }
     pub fn message_height(&mut self, key: &str, source: &str, width: f32, size: f32) -> f32 {
-        self.message_order.push(key.to_owned());
         self.message_clock += 1;
         let message = self.messages.entry(key.into()).or_insert_with(|| {
             let namespace = self.next_namespace;
@@ -683,22 +687,11 @@ impl Renderer {
         // A visible message/selection may itself exceed the limit; keep its
         // draw handles alive. The next viewport/navigation can reclaim it.
     }
-    pub fn retain_messages(&mut self, keys: &std::collections::HashSet<String>) {
-        if self
-            .selection
-            .as_ref()
-            .is_some_and(|s| !keys.contains(&s.anchor.key) || !keys.contains(&s.focus.key))
-        {
-            self.selection = None;
+    pub fn clear_messages(&mut self) {
+        self.selection = None;
+        for (_, mut m) in self.messages.drain() {
+            m.view.release(&mut self.text);
         }
-        self.messages.retain(|key, m| {
-            if keys.contains(key) {
-                true
-            } else {
-                m.view.release(&mut self.text);
-                false
-            }
-        });
     }
     fn decode_image(path: &Path, max_dim: u32) -> Result<(Vec<u8>, u32, u32), String> {
         let mut reader = image::ImageReader::open(path)
@@ -918,7 +911,7 @@ impl Renderer {
         }
         layer.images.push((key, rect, intersect(rect, clip)));
     }
-    pub fn draw(&mut self, ctx: &Ctx, target: &wgpu::TextureView, layers: &[Layer]) {
+    pub fn draw(&mut self, ctx: &Ctx, target: &wgpu::TextureView, layer: &Layer) {
         #[cfg(not(target_os = "android"))]
         let prepare_scope = living_telemetry::scope!("renderer", "prepare");
         let trace_started = self.trace.as_ref().map(|_| std::time::Instant::now());
@@ -928,7 +921,7 @@ impl Renderer {
         self.text
             .set_transform(TextService::pixel_ortho(width, height));
         let ndc = |x: f32, y: f32| [x / width as f32 * 2. - 1., 1. - y / height as f32 * 2.];
-        let layers = layers.iter().flat_map(Layer::batches).collect::<Vec<_>>();
+        let layers = layer.batches().collect::<Vec<_>>();
         let mut batches = vec![];
         let mut shapes = vec![];
         let mut image_buffers = vec![];

@@ -56,6 +56,9 @@ struct TabItem {
     rect: Rect,
     hit: ButtonHit<Choice>,
 }
+impl AsRef<ButtonHit<Choice>> for TabItem {
+    fn as_ref(&self) -> &ButtonHit<Choice> { &self.hit }
+}
 
 struct ChatRowItem {
     session: SessionSummary,
@@ -63,6 +66,9 @@ struct ChatRowItem {
     hit: ButtonHit<Choice>,
     ttl_ring: Rect,
     ttl_hit: Option<ButtonHit<Choice>>,
+}
+impl AsRef<ButtonHit<Choice>> for ChatRowItem {
+    fn as_ref(&self) -> &ButtonHit<Choice> { &self.hit }
 }
 
 struct SidebarLayout {
@@ -102,43 +108,19 @@ fn layout_sidebar(app: &mut App, bounds: Rect) -> SidebarLayout {
 
     // Project tabs
     let tabs_bounds = Rect::new(b.x, b.y + 140. * s, b.width - s, 34. * s);
-    let style = sanscale::Style {
-        chain: app.services.renderer.faces.prose[1],
-        wrap_em: None,
-        align: sanscale::Align::Left,
-        line_spacing: 1.,
-    };
-    let widths: Vec<f32> = app
-        .controller
-        .account
-        .projects
-        .iter()
-        .map(|p| {
-            let text = app
-                .services
-                .renderer
-                .text
-                .shape_transient(&p.name, &style)
-                .map_or(70. * s, |block| app.services.renderer.text.measure(block).width_em() * 13. * s);
-            (text + 24. * s).clamp(56. * s, 220. * s)
-        })
+    let widths: Vec<f32> = app.controller.account.projects.iter()
+        .map(|p| (app.services.renderer.label_width(&p.name, 13. * s, true) + 24. * s).clamp(56. * s, 220. * s))
         .collect();
     let tabs_max = (widths.iter().sum::<f32>() + 40. * s - tabs_bounds.width).max(0.);
+    app.sidebar.projects_scroll.clamp_max(tabs_max);
     let selected_pos = app.controller.account.projects.iter().position(|p| p.id == app.controller.account.selected_project);
     if app.sidebar.revealed != app.controller.account.selected_project || app.sidebar.revealed_position != selected_pos {
         app.sidebar.revealed = app.controller.account.selected_project.clone();
         app.sidebar.revealed_position = selected_pos;
         if let Some(i) = selected_pos {
-            let left: f32 = widths[..i].iter().sum();
-            let right = left + widths[i];
-            if left < app.sidebar.projects_scroll.value {
-                app.sidebar.projects_scroll.value = left;
-            } else if right > app.sidebar.projects_scroll.value + tabs_bounds.width {
-                app.sidebar.projects_scroll.value = right - tabs_bounds.width;
-            }
+            app.sidebar.projects_scroll.reveal(widths[..i].iter().sum(), widths[i], tabs_bounds.width);
         }
     }
-    app.sidebar.projects_scroll.clamp_max(tabs_max);
     let mut x = tabs_bounds.x + 4. * s - app.sidebar.projects_scroll.value;
     let mut tabs = vec![];
     for (p, w) in app.controller.account.projects.iter().zip(widths) {
@@ -222,17 +204,16 @@ impl App {
         let s = self.ui.scale;
         self.ui.dirty |= self.sidebar.projects_scroll.update(dt, s);
         self.ui.dirty |= self.sidebar.scroll.update(dt, s);
+        if !self.ui.interact.pressed.is_some_and(super::kit::PointerPress::held) { return; }
         let layout = layout_sidebar(self, bounds);
-        let chat_hits: Vec<_> = layout.rows.iter().map(|r| r.hit.clone()).collect();
-        if let Some((Choice::Select(id), point)) = held_hit(&chat_hits, &self.ui.interact) {
+        if let Some((Choice::Select(id), point)) = held_hit(&layout.rows, &self.ui.interact) {
             self.sidebar.scroll.stop();
             self.ui.interact.pressed = None;
             let menu = Menu::chat_menu(&id, point, &self.controller);
             let _ = self.open_modal(ModalSpec::Menu(menu));
             return;
         }
-        let tab_hits: Vec<_> = layout.tabs.iter().map(|t| t.hit.clone()).collect();
-        if let Some((Choice::TopicSelect(id), point)) = held_hit(&tab_hits, &self.ui.interact) {
+        if let Some((Choice::TopicSelect(id), point)) = held_hit(&layout.tabs, &self.ui.interact) {
             self.sidebar.projects_scroll.stop();
             self.ui.interact.pressed = None;
             let menu = Menu::project_menu(&id, point, &self.controller);
@@ -464,14 +445,7 @@ impl App {
             }
         }
         let (btn_handled, clicked, tip) = route_buttons(&all_hits, event, s, &mut self.ui.interact);
-        if let Some((info, rect)) = tip {
-            if matches!(event, Event::Hover(_)) {
-                self.ui.hint = Some((rect, info));
-            } else {
-                self.tooltips.pin(info, rect);
-                self.ui.dirty = true;
-            }
-        }
+        self.apply_tip(event, tip);
         if let Some(choice) = clicked {
             match choice {
                 Choice::Select(id) => {

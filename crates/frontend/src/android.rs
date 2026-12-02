@@ -305,16 +305,10 @@ impl ChadApp for Android {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                let control = (self.modifiers.control_key() && !self.modifiers.alt_key()) || self.modifiers.meta_key();
-                let shift = self.modifiers.shift_key();
                 if matches!(event.logical_key, Key::Named(NamedKey::GoBack | NamedKey::BrowserBack)) {
                     self.back_requested(ctx);
-                } else if let Some(key) = crate::keyboard::named(&event.logical_key) {
-                    self.app.key(key, control, shift);
-                } else if control {
-                    if let Some(key) = crate::keyboard::shortcut(event) { self.app.key(key, true, shift); }
-                } else if let Some(text) = &event.text && !text.chars().any(char::is_control) {
-                    self.app.input(text);
+                } else {
+                    crate::keyboard::dispatch(event, self.modifiers, &mut self.app, false);
                 }
             }
             _ => {}

@@ -77,9 +77,7 @@ pub(in crate::app) struct SettingsModal {
 
 impl SettingsModal {
     pub fn new(tab: SettingsTab, start_codex: Option<Option<String>>, model: &mut Controller, interact: &mut UiInteract) -> Self {
-        if model.notice.as_ref().is_none_or(|n| n.download.is_none()) {
-            model.notice = None;
-        }
+        super::modal::FormModal::clear_notice(model);
         let provider = model.daemon_settings.as_ref().map(|s| s.agent.model.provider.clone())
             .or_else(|| model.account.sessions.iter().find(|s| Some(&s.id) == model.account.selected.as_ref()).and_then(|s| s.model.as_ref().map(|m| m.provider.clone())))
             .unwrap_or_else(|| "openai-codex".into());
@@ -614,10 +612,15 @@ pub(in crate::app) fn paint_settings(modal: &mut SettingsModal, model: &Controll
     let (s, renderer, interact) = (ui.scale, &mut services.renderer, &mut ui.interact);
     layer.above();
     layer.rect(bounds, color(0x0e141b));
-    let measure = walk_settings(modal, model, renderer, bounds, s, None);
-    let max_scroll = (measure.content_height - measure.body.height).max(0.);
+    let saved = layer.checkpoint();
+    let old_scroll = modal.scroll.value;
+    let mut hits = walk_settings(modal, model, renderer, bounds, s, Some(layer));
+    let max_scroll = (hits.content_height - hits.body.height).max(0.);
     modal.scroll.clamp_max(max_scroll);
-    let hits = walk_settings(modal, model, renderer, bounds, s, Some(layer));
+    if (modal.scroll.value - old_scroll).abs() > 0.01 {
+        layer.truncate(saved);
+        hits = walk_settings(modal, model, renderer, bounds, s, Some(layer));
+    }
 
     for (hit, text, style) in &hits.buttons {
         paint_button(layer, renderer, interact, hit, text, None, *style, s);
@@ -625,7 +628,7 @@ pub(in crate::app) fn paint_settings(modal: &mut SettingsModal, model: &Controll
     modal.for_each_editor(Editor::hide);
     for slot in &hits.editors {
         if let Some(editor) = modal.editor(slot.field) {
-            paint_editor(layer, renderer, editor, slot.rect, slot.clip, slot.size, slot.enabled && interact.focus == Some(slot.field), false, slot.placeholder, true, ui.mobile);
+            paint_editor(layer, renderer, editor, slot.rect, slot.clip, slot.size, slot.enabled && interact.focus == Some(slot.field), slot.placeholder, true, ui.mobile);
         }
     }
     modal.scroll.paint(layer, hits.body, s, interact, key_pair(&"settings-scroll", &modal.tab));
@@ -732,7 +735,7 @@ fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut
             if result.is_ok() { return ModalAction::Close; }
             report_inline(result, model, interact);
         },
-        Action::Outbox => return ModalAction::OpenOperation(super::modal::Operation::Outbox(0)),
+        Action::Outbox => return ModalAction::Open(super::ModalSpec::Operation(super::modal::Operation::Outbox(0))),
         Action::Diagnostics => {
             platform.push(PlatformAction::Copy(model.diagnostics()));
             model.notice = Some("Connection diagnostics copied".into());

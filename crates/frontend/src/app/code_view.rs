@@ -278,9 +278,7 @@ impl App {
         if let Some(mut v) = self.code.view.take() {
             v.clear_paint(&mut self.services.renderer);
             let _ = self.controller.view_files(None);
-            if self.ui.interact.focus == Some(Field::CodeSearch) { self.ui.interact.focus = None; }
-            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
-            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+            self.ui.clear_field(Field::CodeSearch);
             v.leave_search();
             v.subscribed = false; v.seen = None; v.previews.clear(); v.matches = None; v.index_seen = None;
             self.code.remembered.retain(|old| old.session != v.session);
@@ -351,8 +349,7 @@ impl App {
                 self.cancel_code_pointer();
                 let Some(c) = &mut self.code.view else { return Ok(()); };
                 c.clear_paint(&mut self.services.renderer);
-                if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
-                if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+                self.ui.clear_field(Field::CodeSearch);
                 let cached = c.previews.iter().find(|(p, _)| p == &path).map(|(_, d)| d.clone());
                 c.path = Some(path);
                 c.operation = if directory { FileOperation::List { after: None } } else { FileOperation::Open { revision: None } };
@@ -424,8 +421,7 @@ impl App {
         self.cancel_code_pointer();
         if self.code.view.as_ref().is_some_and(|c| c.search.is_some() && c.search_from_chat) { self.close_code(); return; }
         if let Some(c) = &mut self.code.view && c.leave_search() {
-            if self.ui.native.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.native = None; }
-            if self.ui.paste.as_ref().is_some_and(|e| e.field == Field::CodeSearch) { self.ui.paste = None; }
+            self.ui.clear_field(Field::CodeSearch);
             c.clear_paint(&mut self.services.renderer);
             c.operation = if c.document.is_some() { FileOperation::Open { revision: None } } else { FileOperation::List { after: None } };
             c.entries.clear(); c.pages = vec![None]; c.next = None; c.row = 0;
@@ -660,7 +656,7 @@ impl App {
 
     fn code_press(&mut self, id: u64, point: Vec2, touch: bool) -> bool {
         let Some(c) = &self.code.view else { return false; };
-        if self.modal_covers_workspace() || c.error.is_some() || c.document.is_none() || c.search.is_some()
+        if c.error.is_some() || c.document.is_none() || c.search.is_some()
             || !contains(c.viewport, point) || touch && point.x > c.viewport.x + c.gutter
         { return false; }
         let press = PointerPress::new(key_of(&"code_surface"), id, point, touch, true, Instant::now());
@@ -671,13 +667,11 @@ impl App {
     }
 
     fn code_motion(&mut self, id: u64, point: Vec2) -> bool {
-        if self.modal_covers_workspace() { return false; }
         let (Some(c), Some(p)) = (&mut self.code.view, &mut self.code.pointer) else { return false; };
         if p.pointer != id || !contains(c.viewport, p.start) { return false; }
-        let selecting = c.drag_anchor.is_some();
         p.dragged |= p.past_drag(point, self.ui.scale);
         p.point = point;
-        if selecting { self.code_extend(point); }
+        self.code_extend(point);
         self.ui.dirty = true;
         true
     }
@@ -727,9 +721,7 @@ impl App {
                 "Backspace" | "h" if c.search.is_none() => { let r = self.code_action(Choice::FileUp); self.report(r); return true; }
                 _ => return false,
             }
-            let top = c.row as f32 * rh;
-            if top < c.scroll.value { c.scroll.value = top; }
-            else if top + rh > c.scroll.value + c.viewport.height { c.scroll.value = (top + rh - c.viewport.height).min(c.scroll.max); }
+            c.scroll.reveal(c.row as f32 * rh, rh, c.viewport.height);
             self.select_preview();
         } else {
             if c.error.is_some() && (shift || key == "v") { return true; }
@@ -753,9 +745,7 @@ impl App {
                 let anchor = c.selection.as_ref().and_then(|s| doc.position(s.anchor)).unwrap_or(old);
                 c.selection = Some(Selection::new(doc, anchor, c.cursor));
             }
-            let top = c.cursor as f32 * c.line_height;
-            if top < c.scroll.value { c.scroll.value = top; }
-            else if top + c.line_height > c.scroll.value + c.viewport.height { c.scroll.value = (top + c.line_height - c.viewport.height).min(c.scroll.max); }
+            c.scroll.reveal(c.cursor as f32 * c.line_height, c.line_height, c.viewport.height);
             if shift { self.code_reference(false); }
         }
         self.ui.dirty = true;
@@ -776,7 +766,7 @@ impl App {
             paint_field_box(layer, sr, focused, s);
             let inner = Rect::new(sr.x + 12. * s, sr.y + 10. * s, (sr.width - 24. * s).max(1.), (sr.height - 20. * s).max(1.));
             if let Some(search) = &mut code.search {
-                paint_editor(layer, &mut self.services.renderer, search, inner, b, 16. * s, focused, false, "Find files…", false, self.ui.mobile);
+                paint_editor(layer, &mut self.services.renderer, search, inner, b, 16. * s, focused, "Find files…", false, self.ui.mobile);
             }
             self.services.renderer.label(layer, &code.search_status(), Rect::new(b.x + 14. * s, b.y + 139. * s, b.width - 28. * s, 18. * s), 11. * s, color(0x82909f), false);
             self.services.renderer.label(layer, if self.ui.mobile { "Tap to preview · Open" } else { "↑↓ / Ctrl-N/P · Enter open · Esc back" }, Rect::new(b.x + 150. * s, b.y + 170. * s, (b.width - 164. * s).max(1.), 20. * s), 11. * s, color(0x82909f), false);
@@ -892,16 +882,6 @@ impl App {
             InputEvent::Up { pointer, point } => {
                 if self.code_release(pointer, point) { return true; }
                 if self.code.pointer.is_some_and(|p| p.pointer == pointer) { self.code.pointer = None; }
-            }
-            InputEvent::Wheel { horizontal, point, .. } => {
-                let Some(c) = &mut self.code.view else { return false; };
-                return if c.search.is_some() && contains(layout.preview_viewport, point) {
-                    let (sc, key) = if horizontal { (&mut c.preview_horizontal, "code_preview_h") } else { (&mut c.preview_scroll, "code_preview_v") };
-                    sc.event(layout.preview_viewport, s, key_of(&key), event, false, &mut self.ui.interact)
-                } else if contains(layout.viewport, point) {
-                    let (sc, key) = if horizontal { (&mut c.horizontal, "code_h") } else { (&mut c.scroll, "code_v") };
-                    sc.event(layout.viewport, s, key_of(&key), event, false, &mut self.ui.interact)
-                } else { false };
             }
             _ => {}
         }

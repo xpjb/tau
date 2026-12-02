@@ -29,6 +29,7 @@ mod code_view;
 mod mobile_input;
 mod notices;
 mod ui;
+#[cfg(not(target_os = "android"))]
 pub(crate) use ui::SettingsTab;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,9 +191,7 @@ impl App {
         });
         self.cancel_preedit();
         self.cancel_workspace();
-        self.ui.native = None;
-        self.ui.paste = None;
-        self.ui.interact.focus = None;
+        self.ui.clear_focus();
         let modal = ui::Modal::open(spec, &mut self.controller, &mut self.ui.interact)?;
         self.ui.return_to = if modal.is_menu() { None } else { return_to };
         if modal.is_menu() {
@@ -207,9 +206,7 @@ impl App {
         let was_covering = self.modal_covers_workspace();
         if self.modal.take().is_some() {
             self.ui.interact.cancel();
-            self.ui.interact.focus = None;
-            self.ui.native = None;
-            self.ui.paste = None;
+            self.ui.clear_focus();
             if was_covering {
                 if let Some((identity, lineage, session)) = self.ui.return_to.take()
                     && identity == self.controller.identity
@@ -232,10 +229,6 @@ impl App {
             ui::ModalAction::Close => self.close_modal(),
             ui::ModalAction::Open(spec) => {
                 let result = self.open_modal(spec);
-                self.report(result);
-            }
-            ui::ModalAction::OpenOperation(op) => {
-                let result = self.open_modal(ui::ModalSpec::Operation(op));
                 self.report(result);
             }
             ui::ModalAction::SaveImage { session, entry, path, name } => {
@@ -294,11 +287,7 @@ impl App {
 
         self.update_timers();
         self.ui.interact.prune_ripples();
-        let waiting = self
-            .ui
-            .interact
-            .pressed
-            .is_some_and(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() < 450);
+        let waiting = self.ui.interact.pressed.is_some_and(ui::kit::PointerPress::waiting_hold);
         let wants_redraw =
             std::mem::take(&mut self.ui.dirty) || std::mem::take(&mut self.ui.interact.dirty) || waiting;
         if let (Some(trace), Some(started)) = (&mut self.services.renderer.trace, started) {
@@ -505,7 +494,7 @@ impl App {
         drop(scene_scope);
         #[cfg(not(target_os = "android"))]
         let render_scope = living_telemetry::scope!("frame", "renderer");
-        self.services.renderer.draw(ctx, view, &[layer]);
+        self.services.renderer.draw(ctx, view, &layer);
         #[cfg(not(target_os = "android"))]
         drop(render_scope);
         if let Some(point) = self.ui.interact.hover {
@@ -534,66 +523,43 @@ impl App {
         let bounds = self.ui.bounds();
 
         // 1. Opaque modal gate: when a modal or menu is open, workspace never sees the event.
-        if let Some(mut modal) = self.modal.take() {
+        let (handled, modal_action) = if let Some(mut modal) = self.modal.take() {
             let action = modal.route(&mut self.controller, &mut self.ui, &mut self.services, bounds, &event);
             self.modal = Some(modal);
-            if old_focus != self.ui.interact.focus {
-                if let Some(old) = old_focus
-                    && let Some(ed) = self.editor_for(old)
-                {
-                    ed.preedit(String::new(), None);
-                }
-                if !self.ui.native.as_ref().is_some_and(|e| Some(e.field) == self.ui.interact.focus) {
-                    self.ui.native = None;
-                }
-                self.ui.paste = None;
+            (true, Some(action))
+        } else {
+            // 2. Notice banner, tooltips, workspace (front-to-back)
+            let mut handled = self.route_notice(bounds, &event);
+            if !handled {
+                handled = self.tooltips.route(&event);
             }
-            if let ui::Event::Up { pointer, .. } = event
-                && self.ui.interact.pressed.is_some_and(|p| p.pointer == pointer)
-            {
-                self.ui.interact.pressed = None;
-            }
-            self.ui.dirty |= self.ui.interact.hovered != old_hovered || std::mem::take(&mut self.ui.interact.dirty);
-            self.apply_modal_action(action);
-            self.sync_navigation();
-            return true;
-        }
-
-        // 2. Notice banner, tooltips, workspace (front-to-back)
-        let mut handled = self.route_notice(bounds, &event);
-        if !handled {
-            handled = self.tooltips.route(&event);
-        }
-        if !handled {
-            if let ui::Event::Down { point, .. } = event {
-                let on_usage = contains(self.composer.usage_rect, point);
-                let on_info = contains(self.tooltips.info.region, point);
-                if self.tooltips.usage.pinned && !on_usage {
-                    self.tooltips.usage.dismiss();
-                    self.ui.dirty = true;
+            if !handled {
+                if let ui::Event::Down { point, .. } = event {
+                    if self.tooltips.usage.pinned && !contains(self.composer.usage_rect, point) {
+                        self.tooltips.usage.dismiss();
+                        self.ui.dirty = true;
+                    }
+                    if self.tooltips.info.pinned && !contains(self.tooltips.info.region, point) {
+                        self.tooltips.info.dismiss();
+                        self.ui.dirty = true;
+                    }
                 }
-                if self.tooltips.info.pinned && !on_info {
-                    self.tooltips.info.dismiss();
-                    self.ui.dirty = true;
+                handled = self.route_workspace(bounds, &event);
+            }
+            if let ui::Event::Hover(point) = event {
+                let over_usage = point.is_some_and(|p| contains(self.composer.usage_rect, p));
+                self.tooltips.usage.hover(over_usage);
+                if let Some(hint) = self.ui.hint.clone() {
+                    self.tooltips.hint(Some(&hint));
+                } else if !point.is_some_and(|p| self.tooltips.info.contains(p)) {
+                    self.tooltips.info.hover(false);
                 }
             }
-            handled = self.route_workspace(bounds, &event);
-        }
-
-        if let ui::Event::Hover(point) = event {
-            let over_usage = point.is_some_and(|p| contains(self.composer.usage_rect, p));
-            self.tooltips.usage.hover(over_usage);
-            if let Some(hint) = self.ui.hint.clone() {
-                self.tooltips.hint(Some(&hint));
-            } else if !point.is_some_and(|p| self.tooltips.info.contains(p)) {
-                self.tooltips.info.hover(false);
-            }
-        }
+            (handled, None)
+        };
 
         if old_focus != self.ui.interact.focus {
-            if let Some(old) = old_focus
-                && let Some(ed) = self.editor_for(old)
-            {
+            if let Some(old) = old_focus && let Some(ed) = self.editor_for(old) {
                 ed.preedit(String::new(), None);
             }
             if !self.ui.native.as_ref().is_some_and(|e| Some(e.field) == self.ui.interact.focus) {
@@ -607,10 +573,24 @@ impl App {
             self.ui.interact.pressed = None;
         }
         self.ui.dirty |= self.ui.interact.hovered != old_hovered || std::mem::take(&mut self.ui.interact.dirty);
-        if handled {
+        if let Some(action) = modal_action {
+            self.apply_modal_action(action);
+            self.sync_navigation();
+        } else if handled {
             self.sync_navigation();
         }
         handled
+    }
+
+    fn apply_tip(&mut self, event: &ui::Event<'_>, tip: Option<(Info, Rect)>) {
+        if let Some((info, rect)) = tip {
+            if matches!(event, ui::Event::Hover(_)) {
+                self.ui.hint = Some((rect, info));
+            } else {
+                self.tooltips.pin(info, rect);
+                self.ui.dirty = true;
+            }
+        }
     }
 
     pub fn press(&mut self, id: u64, point: Vec2, touch: bool) {
@@ -631,6 +611,7 @@ impl App {
     pub fn back(&mut self) {
         self.ui_event(ui::Event::Back);
     }
+    #[cfg(not(target_os = "android"))]
     pub fn context_at(&mut self, point: Vec2) {
         self.ui_event(ui::Event::Context(point));
     }
@@ -696,6 +677,7 @@ impl App {
         })
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn preview_attachments(&mut self) {
         self.attachments.show = true;
     }
@@ -784,11 +766,7 @@ impl App {
     pub fn needs_redraw(&self) -> bool {
         self.ui.dirty
             || self.ui.interact.dirty
-            || self
-                .ui
-                .interact
-                .pressed
-                .is_some_and(|p| p.touch && !p.dragged && p.started.elapsed().as_millis() < 450)
+            || self.ui.interact.pressed.is_some_and(ui::kit::PointerPress::waiting_hold)
     }
 
     pub fn actions(&mut self) -> Vec<PlatformAction> {
@@ -838,6 +816,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub fn ime_rect(&self) -> Option<Rect> {
         self.editor_ref(self.ui.interact.focus?)?.ime_rect(&self.services.renderer.text)
     }

@@ -1,6 +1,21 @@
 //! Winit/Chad key translation, shared by desktop and Android hardware keyboards.
 //! Navigation is named-key input; produced text remains the platform's authority.
-use chad::winit::{event::KeyEvent, keyboard::{Key, KeyCode, NamedKey, PhysicalKey}};
+use chad::winit::{event::KeyEvent, keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey}};
+
+pub fn dispatch(event: &KeyEvent, modifiers: ModifiersState, app: &mut crate::app::App, skip_text_if_composing: bool) {
+    let control = (modifiers.control_key() && !modifiers.alt_key()) || modifiers.meta_key();
+    let shift = modifiers.shift_key();
+    if let Some(key) = named(&event.logical_key) {
+        app.key(key, control, shift);
+    } else if control {
+        if let Some(key) = shortcut(event) { app.key(key, true, shift); }
+    } else if (!skip_text_if_composing || !app.composing())
+        && let Some(text) = &event.text
+        && !text.chars().any(char::is_control)
+    {
+        app.input(text);
+    }
+}
 
 pub fn named(key: &Key) -> Option<&'static str> {
     Some(match key {

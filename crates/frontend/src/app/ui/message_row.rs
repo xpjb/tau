@@ -459,17 +459,9 @@ impl App {
             }
         }
         let row_hit = row.row_hit(clip);
-        if let Event::Context(point) = *event
-            && row_hit.contains(point)
-        {
+        if let Some((_, point)) = super::kit::context_hit(&[row_hit.clone()], event, &self.ui.interact) {
+            if matches!(event, Event::Up { .. }) { self.ui.interact.pressed = None; }
             self.open_row_menu(row, point);
-            return (true, None);
-        }
-        if matches!(event, Event::Up { .. })
-            && self.ui.interact.pressed.is_some_and(|p| p.key == row_hit.key && p.touch && !p.dragged && p.started.elapsed().as_millis() >= 450)
-        {
-            let p = self.ui.interact.pressed.take().unwrap().point;
-            self.open_row_menu(row, p);
             return (true, None);
         }
         if let Event::Hover(Some(point)) = *event

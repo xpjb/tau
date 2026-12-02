@@ -115,18 +115,10 @@ impl Transcript {
     pub fn locating_download(&self) -> bool {
         matches!(self.reading, Reading::Download(_))
     }
-    fn selection_key() -> u64 {
-        key_pair(&"tr-select", &0u8)
-    }
-    fn vscroll_key() -> u64 {
-        key_pair(&"tr-scroll-v", &0u8)
-    }
-    fn hscroll_key() -> u64 {
-        key_pair(&"tr-scroll-h", &0u8)
-    }
-    fn minimap_key() -> u64 {
-        key_pair(&"tr-minimap", &0u8)
-    }
+    fn selection_key() -> u64 { super::kit::key_of(&"tr-select") }
+    fn vscroll_key() -> u64 { super::kit::key_of(&"tr-scroll-v") }
+    fn hscroll_key() -> u64 { super::kit::key_of(&"tr-scroll-h") }
+    fn minimap_key() -> u64 { super::kit::key_of(&"tr-minimap") }
 }
 
 impl App {
@@ -166,7 +158,7 @@ impl App {
                 }
             } else {
                 cached = cache::Cache::default();
-                self.services.renderer.retain_messages(&HashSet::new());
+                self.services.renderer.clear_messages();
             }
             let restored = next.2.as_deref().and_then(|session| cached.take(session));
             self.transcript = Transcript::new();
@@ -343,11 +335,10 @@ impl App {
         self.ui.dirty |= minimap::update(&mut self.transcript, viewport, s, dt);
         self.ui.dirty |= self.transcript.scroll.update(dt, s);
         self.ui.dirty |= self.transcript.horizontal.update(dt, s);
-        let rows = self.transcript.rows.clone();
-        for row in &rows {
-            if self.check_row_long_press(row, viewport) {
-                break;
-            }
+        if let Some(press) = self.ui.interact.pressed.filter(|p| p.held())
+            && let Some(row) = self.transcript.rows.iter().find(|r| key_pair(&"row", &r.key) == press.key).cloned()
+        {
+            self.check_row_long_press(&row, viewport);
         }
         let now_scrolling = self.transcript.scroll.moving() || self.transcript.minimap.jump.is_some();
         if self.transcript.scroll.value != old_scroll || was_scrolling && !now_scrolling {
@@ -522,7 +513,6 @@ impl App {
             self.transcript.rows.push(row);
         }
         self.transcript.hints = hints;
-        self.services.renderer.order_messages(self.transcript.placed.iter().flat_map(|p| p.text_keys.iter().cloned()));
         let pinned: HashSet<String> = self.transcript.rows.iter().flat_map(|row| row.text_keys(&session)).collect();
         self.services.renderer.trim_messages(&pinned);
 

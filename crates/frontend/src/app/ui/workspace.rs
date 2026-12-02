@@ -162,9 +162,7 @@ impl App {
         self.save_transcript()?;
         self.cancel_workspace();
         self.close_code();
-        self.ui.interact.focus = None;
-        self.ui.native = None;
-        self.ui.paste = None;
+        self.ui.clear_focus();
         self.attachments.show = show;
         self.show_chats = false;
         if !show {
@@ -175,9 +173,7 @@ impl App {
 
     pub(super) fn go_back(&mut self) {
         self.cancel_download_jump();
-        self.ui.interact.focus = None;
-        self.ui.native = None;
-        self.ui.paste = None;
+        self.ui.clear_focus();
         if self.code.view.is_some() {
             self.code_back();
         } else if self.attachments.show {

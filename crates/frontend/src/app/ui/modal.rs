@@ -89,7 +89,6 @@ pub(in crate::app) enum ModalAction {
     None,
     Close,
     Open(ModalSpec),
-    OpenOperation(Operation),
     SaveImage { session: String, entry: String, path: PathBuf, name: String },
 }
 
@@ -227,7 +226,7 @@ pub(in crate::app) struct FormModal {
 }
 
 impl FormModal {
-    fn clear_notice(model: &mut Controller) {
+    pub(super) fn clear_notice(model: &mut Controller) {
         if model.notice.as_ref().is_none_or(|n| n.download.is_none()) {
             model.notice = None;
         }
@@ -538,7 +537,7 @@ fn paint_form(modal: &mut FormModal, model: &Controller, ui: &mut Ui, services: 
     let enabled = modal.request.is_none();
     for (i, (field, (lr, er))) in modal.fields.iter_mut().zip(&g.fields).enumerate() {
         renderer.clipped_label(layer, field.label, *lr, 11. * s, color(0xb7c2ce), false, g.body);
-        paint_editor(layer, renderer, &mut field.editor, *er, g.body, 15. * s, enabled && interact.focus == Some(Field::ModalField(i)), false, "", true, ui.mobile);
+        paint_editor(layer, renderer, &mut field.editor, *er, g.body, 15. * s, enabled && interact.focus == Some(Field::ModalField(i)), "", true, ui.mobile);
     }
     if let Some((text, err, r)) = &g.feedback {
         renderer.clipped_label(layer, text, *r, 12. * s, color(if *err { 0xffb4ab } else { 0xb7c2ce }), false, g.card);
@@ -546,7 +545,7 @@ fn paint_form(modal: &mut FormModal, model: &Controller, ui: &mut Ui, services: 
     for (hit, (_, label, style)) in g.buttons.iter().zip(&modal.buttons) {
         paint_button(layer, renderer, interact, hit, label, None, *style, s);
     }
-    modal.scroll.paint(layer, g.body, s, interact, key_pair(&"form-scroll", &0u8));
+    modal.scroll.paint(layer, g.body, s, interact, super::kit::key_of(&"form-scroll"));
 }
 
 fn route_form(modal: &mut FormModal, model: &mut Controller, ui: &mut Ui, services: &mut Services, bounds: Rect, event: &Event<'_>) -> ModalAction {
@@ -573,7 +572,7 @@ fn route_form(modal: &mut FormModal, model: &mut Controller, ui: &mut Ui, servic
     let s = ui.scale;
     let g = form_geometry(modal, model, &mut services.renderer, bounds, s);
     modal.scroll.clamp_max((g.content_height - g.body.height).max(0.));
-    let scroll_key = key_pair(&"form-scroll", &0u8);
+    let scroll_key = super::kit::key_of(&"form-scroll");
     let enabled = modal.request.is_none();
 
     if let Event::Key { key: "Tab", ctrl: false, shift } = *event {
@@ -593,9 +592,9 @@ fn route_form(modal: &mut FormModal, model: &mut Controller, ui: &mut Ui, servic
                 let mode = if delete_chats { DeleteProjectMode::DeleteChats } else { DeleteProjectMode::MoveToGeneral };
                 modal.submit(Some(mode), model, &mut ui.interact, &mut services.platform).map(|done| done.then_some(ModalAction::Close))
             }
-            FormChoice::Page(page) => return ModalAction::OpenOperation(Operation::Outbox(page)),
-            FormChoice::Inspect(key) => return ModalAction::OpenOperation(Operation::Inspect(key)),
-            FormChoice::Forget(key) => return ModalAction::OpenOperation(Operation::ForgetControl(key)),
+            FormChoice::Page(page) => return ModalAction::Open(ModalSpec::Operation(Operation::Outbox(page))),
+            FormChoice::Inspect(key) => return ModalAction::Open(ModalSpec::Operation(Operation::Inspect(key))),
+            FormChoice::Forget(key) => return ModalAction::Open(ModalSpec::Operation(Operation::ForgetControl(key))),
             FormChoice::Copy(text) => { services.platform.push(PlatformAction::Copy(text)); Ok(None) }
             FormChoice::Check(key) => model.check_control(&key).map(|()| {
                 model.notice = Some("Checking the original operation; nothing is being reexecuted".into());
@@ -812,8 +811,7 @@ impl Menu {
         };
         Self::new(point, None, Some(id), options, model)
     }
-    fn move_submenu(mut parent: Box<Self>, session: String, model: &Controller) -> Self {
-        if let Some(original) = parent.parent.take() { parent = original; }
+    fn move_submenu(parent: Box<Self>, session: String, model: &Controller) -> Self {
         let current = model.account.sessions.iter().find(|s| s.id == session).map(|s| &s.project_id);
         let mut options = vec![("‹  Move to topic".into(), MenuChoice::ContextBack)];
         options.extend(model.account.projects.iter().map(|p| {
@@ -907,9 +905,7 @@ fn route_menu(menu: &mut Menu, model: &mut Controller, ui: &mut Ui, services: &m
                 };
                 interact.hover = None;
                 let clip_h = (rect.height - 8. * s).max(0.);
-                let top = menu.selected as f32 * 36. * s;
-                if top < menu.scroll.value { menu.scroll.set(top); }
-                else if top + 36. * s > menu.scroll.value + clip_h { menu.scroll.set(top + 36. * s - clip_h); }
+                menu.scroll.reveal(menu.selected as f32 * 36. * s, 36. * s, clip_h);
                 interact.dirty = true;
             }
             return ModalAction::None;

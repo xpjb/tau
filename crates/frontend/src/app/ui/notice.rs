@@ -26,17 +26,7 @@ fn layout_notice(notice: &str, renderer: &mut Renderer, bounds: Rect, scale: f32
     let s = scale;
     let size = 16. * s;
     let max_width = (bounds.width - 32. * s).max(1.).min(560. * s);
-    let style = sanscale::Style {
-        chain: renderer.faces.prose[0],
-        wrap_em: None,
-        align: sanscale::Align::Left,
-        line_spacing: 1.15,
-    };
-    let natural = renderer
-        .text
-        .shape_transient(notice, &style)
-        .map(|key| renderer.text.measure(key).width_em() * size)
-        .unwrap_or(max_width);
+    let natural = renderer.label_width(notice, size, false);
     let width = (natural + 72. * s).max(240. * s).min(max_width);
     let text_width = (width - 72. * s).max(1.);
     let text_height = renderer.label_height(notice, text_width, size, false);

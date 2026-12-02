@@ -64,14 +64,7 @@ pub(super) fn document(
             .filter(|p| p.range.start < stop)
             .map(|p| PaintSpan { range: byte(p.range.start)..byte(p.range.end), color: color(p.color) })
             .collect::<Vec<_>>();
-        let cached = paints.entry(line.id).or_insert_with(|| (vec![], None));
-        if cached.0 != spans {
-            if let Some(p) = cached.1.take() {
-                renderer.text.drop_paint(p);
-            }
-            cached.1 = if spans.is_empty() { None } else { renderer.text.register_paint(&spans).ok() };
-            cached.0 = spans;
-        }
+        let paint = sync_paint(paints, line.id, spans, renderer);
         let namespace = 0x5441_5546_0000_0000 | doc.namespace;
         let key = ParagraphKey { namespace, slot: line.id as u32, generation: 1 };
         let style = Style {
@@ -95,7 +88,7 @@ pub(super) fn document(
                     viewport.width - gutter,
                     viewport.height,
                 )),
-                paint: cached.1,
+                paint,
             });
         }
     }
@@ -108,6 +101,16 @@ pub(super) fn document(
         keep
     });
     (line_height, gutter)
+}
+
+fn sync_paint(paints: &mut HashMap<u64, (Vec<PaintSpan>, Option<PaintHandle>)>, id: u64, spans: Vec<PaintSpan>, renderer: &mut Renderer) -> Option<PaintHandle> {
+    let cached = paints.entry(id).or_insert_with(|| (vec![], None));
+    if cached.0 != spans {
+        if let Some(p) = cached.1.take() { renderer.text.drop_paint(p); }
+        cached.1 = (!spans.is_empty()).then(|| renderer.text.register_paint(&spans).ok()).flatten();
+        cached.0 = spans;
+    }
+    cached.1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -127,14 +130,7 @@ pub(super) fn matched_label(
         .into_iter()
         .map(|range| PaintSpan { range, color: color(0x67d4ff) })
         .collect::<Vec<_>>();
-    let cached = code.paints.entry(row as u64).or_insert_with(|| (vec![], None));
-    if cached.0 != spans {
-        if let Some(paint) = cached.1.take() {
-            renderer.text.drop_paint(paint);
-        }
-        cached.1 = if spans.is_empty() { None } else { renderer.text.register_paint(&spans).ok() };
-        cached.0 = spans;
-    }
+    let paint = sync_paint(&mut code.paints, row as u64, spans, renderer);
     let style = Style { chain: renderer.faces.mono[0], wrap_em: None, align: Align::Left, line_spacing: 1. };
     if let Some(block) = renderer.text.shape_transient(name, &style) {
         layer.draws.push(Draw {
@@ -143,7 +139,7 @@ pub(super) fn matched_label(
             size: 14. * scale,
             color: color(0xd8dee9),
             clip: Some(crate::render::intersect(rect, viewport)),
-            paint: cached.1,
+            paint,
         });
     }
 }
@@ -169,44 +165,7 @@ pub(super) fn entry_label(
             .map(|(_, ext)| format!(".{ext}"))
             .unwrap_or_default()
     };
-    let label = format!("{name}{}", if directory { "/" } else { "" });
+    let label = if directory { format!("{name}/") } else { name };
     let style = Style { chain: renderer.faces.mono[0], wrap_em: None, align: Align::Left, line_spacing: 1. };
-    let size = 14. * scale;
-    let text = &mut renderer.text;
-    let Some(mut block) = text.shape_transient(&label, &style) else {
-        return;
-    };
-    if text.measure(block).width_em() * size > rect.width {
-        let tail = format!("…{suffix}");
-        let Some(tail_block) = text.shape_transient(&tail, &style) else {
-            return;
-        };
-        let tail = if text.measure(tail_block).width_em() * size <= rect.width { tail } else { "…".into() };
-        let end = label.len() - suffix.len();
-        let cuts = label[..end]
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .chain(std::iter::once(end))
-            .collect::<Vec<_>>();
-        let (mut lo, mut hi) = (0, cuts.len());
-        block = text.shape_transient(&tail, &style).unwrap();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let candidate = text.shape_transient(&format!("{}{tail}", &label[..cuts[mid]]), &style).unwrap();
-            if text.measure(candidate).width_em() * size <= rect.width {
-                block = candidate;
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-    }
-    layer.draws.push(Draw {
-        block,
-        at: Vec2::new(rect.x, rect.y),
-        size,
-        color: color(if directory { 0x8bd6ff } else { 0xd8dee9 }),
-        clip: Some(crate::render::intersect(rect, viewport)),
-        paint: None,
-    });
+    renderer.ellipsized_styled(layer, &label, &suffix, style, rect, 14. * scale, color(if directory { 0x8bd6ff } else { 0xd8dee9 }), viewport);
 }

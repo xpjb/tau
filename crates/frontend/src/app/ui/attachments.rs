@@ -273,14 +273,7 @@ impl App {
             return true;
         }
         let (handled, clicked, tip) = route_buttons(&hits, event, self.ui.scale, &mut self.ui.interact);
-        if let Some((info, rect)) = tip {
-            if matches!(event, Event::Hover(_)) {
-                self.ui.hint = Some((rect, info));
-            } else {
-                self.tooltips.pin(info, rect);
-                self.ui.dirty = true;
-            }
-        }
+        self.apply_tip(event, tip);
         if let Some(choice) = clicked {
             let result = match choice {
                 CardChoice::Acquire | CardChoice::Save => self.download_attachment(

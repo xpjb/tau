@@ -29,6 +29,12 @@ pub(in crate::app) enum Field {
     ModalField(usize),
 }
 
+impl Field {
+    pub fn is_session_bound(self) -> bool {
+        matches!(self, Self::Composer | Self::DraftTitle | Self::DraftCwd | Self::CodeSearch)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Cursor { Default, Pointer, Text }
 
@@ -60,14 +66,18 @@ pub(in crate::app) struct PointerPress {
     pub started: Instant,
 }
 impl PointerPress {
+    pub const LONG_PRESS_MS: u128 = 450;
     pub fn new(key: u64, pointer: u64, point: Vec2, touch: bool, claimed: bool, started: Instant) -> Self {
         Self { key, pointer, start: point, point, touch, dragged: false, claimed, started }
     }
     pub fn past_drag(&self, point: Vec2, scale: f32) -> bool {
         (point.x - self.start.x).abs() + (point.y - self.start.y).abs() > 7. * scale
     }
-    pub fn held(&self) -> bool {
-        self.touch && !self.dragged && self.started.elapsed().as_millis() >= 450
+    pub fn held(self) -> bool {
+        self.touch && !self.dragged && self.started.elapsed().as_millis() >= Self::LONG_PRESS_MS
+    }
+    pub fn waiting_hold(self) -> bool {
+        self.touch && !self.dragged && self.started.elapsed().as_millis() < Self::LONG_PRESS_MS
     }
 }
 
@@ -211,6 +221,10 @@ impl Scroll {
         }
     }
     fn coord(&self, p: Vec2) -> f32 { if self.horizontal { p.x } else { p.y } }
+    pub fn reveal(&mut self, top: f32, extent: f32, viewport: f32) {
+        if top < self.value { self.set(top); }
+        else if top + extent > self.value + viewport { self.set(top + extent - viewport); }
+    }
     pub fn thumb(&self, rect: Rect, scale: f32) -> Option<(Rect, Rect)> {
         if self.horizontal || self.max <= 0. || rect.height <= 0. { return None; }
         let track = Rect::new(rect.x + rect.width - 12. * scale, rect.y, 12. * scale, rect.height);
@@ -347,6 +361,10 @@ impl<A> ButtonHit<A> {
     }
 }
 
+impl<A> AsRef<ButtonHit<A>> for ButtonHit<A> {
+    fn as_ref(&self) -> &ButtonHit<A> { self }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::app) fn paint_button<A>(layer: &mut Layer, renderer: &mut Renderer, interact: &mut UiInteract, hit: &ButtonHit<A>, label: &str, icon: Option<(Icon, f32)>, style: ButtonStyle, scale: f32) {
     let rect = hit.rect;
@@ -382,16 +400,16 @@ pub(in crate::app) fn paint_button<A>(layer: &mut Layer, renderer: &mut Renderer
     });
 }
 
-pub(in crate::app) fn route_buttons<A: Clone>(items: &[ButtonHit<A>], event: &super::Event<'_>, scale: f32, interact: &mut UiInteract) -> (bool, Option<A>, Option<(Info, Rect)>) {
+pub(in crate::app) fn route_buttons<A: Clone, T: AsRef<ButtonHit<A>>>(items: &[T], event: &super::Event<'_>, scale: f32, interact: &mut UiInteract) -> (bool, Option<A>, Option<(Info, Rect)>) {
     match *event {
         super::Event::Hover(Some(point)) => {
-            if let Some(item) = items.iter().rev().find(|b| b.contains(point)) {
+            if let Some(item) = items.iter().rev().map(AsRef::as_ref).find(|b| b.contains(point)) {
                 if item.enabled { interact.hovered = Some((item.key, Cursor::Pointer)); }
                 return (true, None, item.info.clone().map(|info| (info, item.rect)));
             }
         }
         super::Event::Down { pointer, point, touch } => {
-            if let Some(item) = items.iter().rev().find(|b| b.contains(point)) {
+            if let Some(item) = items.iter().rev().map(AsRef::as_ref).find(|b| b.contains(point)) {
                 if item.enabled && interact.pressed.is_none() {
                     interact.start_ripple(item.key, item.rect, point);
                     interact.pressed = Some(PointerPress::new(item.key, pointer, point, touch, false, Instant::now()));
@@ -401,7 +419,7 @@ pub(in crate::app) fn route_buttons<A: Clone>(items: &[ButtonHit<A>], event: &su
             }
         }
         super::Event::Move { pointer, point } => {
-            if let Some(p) = interact.pressed.as_mut() && p.pointer == pointer && items.iter().any(|b| b.key == p.key) {
+            if let Some(p) = interact.pressed.as_mut() && p.pointer == pointer && items.iter().any(|b| b.as_ref().key == p.key) {
                 p.dragged |= p.past_drag(point, scale);
                 p.point = point;
                 if p.dragged { let k = p.key; interact.cancel_ripple(k); }
@@ -411,7 +429,7 @@ pub(in crate::app) fn route_buttons<A: Clone>(items: &[ButtonHit<A>], event: &su
         }
         super::Event::Up { pointer, point } => {
             if let Some(p) = interact.pressed && p.pointer == pointer
-                && let Some(item) = items.iter().rev().find(|b| b.key == p.key)
+                && let Some(item) = items.iter().rev().map(AsRef::as_ref).find(|b| b.key == p.key)
             {
                 interact.pressed = None;
                 let clicked = item.enabled && !p.dragged && item.contains(point);
@@ -428,18 +446,18 @@ pub(in crate::app) fn route_buttons<A: Clone>(items: &[ButtonHit<A>], event: &su
     (false, None, None)
 }
 
-pub(in crate::app) fn held_hit<A: Clone>(items: &[ButtonHit<A>], interact: &UiInteract) -> Option<(A, Vec2)> {
-    let p = interact.pressed.filter(PointerPress::held)?;
-    items.iter().rev().find(|b| b.key == p.key && b.contains(p.point)).map(|b| (b.action.clone(), p.point))
+pub(in crate::app) fn held_hit<A: Clone, T: AsRef<ButtonHit<A>>>(items: &[T], interact: &UiInteract) -> Option<(A, Vec2)> {
+    let p = interact.pressed.filter(|p| p.held())?;
+    items.iter().rev().map(AsRef::as_ref).find(|b| b.key == p.key && b.contains(p.point)).map(|b| (b.action.clone(), p.point))
 }
 
-pub(in crate::app) fn context_hit<A: Clone>(items: &[ButtonHit<A>], event: &super::Event<'_>, interact: &UiInteract) -> Option<(A, Vec2)> {
+pub(in crate::app) fn context_hit<A: Clone, T: AsRef<ButtonHit<A>>>(items: &[T], event: &super::Event<'_>, interact: &UiInteract) -> Option<(A, Vec2)> {
     let point = match *event {
         super::Event::Context(point) => point,
         super::Event::Up { .. } => return held_hit(items, interact),
         _ => return None,
     };
-    items.iter().rev().find(|b| b.contains(point)).map(|b| (b.action.clone(), point))
+    items.iter().rev().map(AsRef::as_ref).find(|b| b.contains(point)).map(|b| (b.action.clone(), point))
 }
 
 pub(in crate::app) fn paint_field_box(layer: &mut Layer, rect: Rect, focused: bool, scale: f32) {
@@ -449,11 +467,11 @@ pub(in crate::app) fn paint_field_box(layer: &mut Layer, rect: Rect, focused: bo
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::app) fn paint_editor(layer: &mut Layer, renderer: &mut Renderer, editor: &mut Editor, rect: Rect, clip: Rect, size: f32, focused: bool, secret: bool, placeholder: &str, decorated: bool, mobile: bool) {
+pub(in crate::app) fn paint_editor(layer: &mut Layer, renderer: &mut Renderer, editor: &mut Editor, rect: Rect, clip: Rect, size: f32, focused: bool, placeholder: &str, decorated: bool, mobile: bool) {
     let visible = intersect(rect, clip);
     if visible.width <= 0. || visible.height <= 0. { editor.hide(); return; }
     layer.with_clip(clip, |layer| {
-        editor.draw(renderer, layer, rect, size, focused, secret, placeholder, decorated);
+        editor.draw(renderer, layer, rect, size, focused, false, placeholder, decorated);
         if mobile && focused { editor.draw_selection_handles(&renderer.text, layer); }
     });
 }

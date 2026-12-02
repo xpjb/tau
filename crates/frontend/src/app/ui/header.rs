@@ -89,6 +89,7 @@ fn layout_header(app: &App, bounds: Rect) -> Option<(String, HeaderLayout)> {
 
 impl App {
     pub(super) fn update_header(&mut self, bounds: Rect) {
+        if !self.ui.interact.pressed.is_some_and(super::kit::PointerPress::held) { return; }
         let Some((session, layout)) = layout_header(self, bounds) else { return; };
         let title_hits = &layout.hits[..1];
         let hits: Vec<_> = title_hits.iter().map(|(h, ..)| h.clone()).collect();
