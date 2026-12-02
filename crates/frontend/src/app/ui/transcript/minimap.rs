@@ -11,7 +11,7 @@ use crate::{
     controller::Controller,
     render::{Layer, color, contains, intersect},
 };
-use sanscale::{Color, Rect};
+use sanscale::{Color, Rect, Vec2};
 use std::{path::PathBuf, time::Instant};
 use tau_net::EventRole;
 
@@ -29,10 +29,9 @@ fn rgba(hex: u32, alpha: f32) -> Color {
     c
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum Drag {
-    Slider { grab: f32 },
-    Offset { start_y: f32, start_scroll: f32, moved: bool },
+    Slider { grab: f32, start: Vec2, moved: bool },
+    Offset { start: Vec2, start_scroll: f32, moved: bool, pending: Option<Jump> },
 }
 
 pub(super) struct Jump { key: Option<String>, frac: f32, fallback: f32 }
@@ -232,55 +231,103 @@ pub(super) fn route(
     match *event {
         Event::Hover(Some(point)) if contains(g.track, point) => { interact.hovered = Some((key, Cursor::Default)); (true, false) }
         Event::Down { pointer, point, touch } if contains(g.track, point) => {
-            transcript.scroll.stop();
-            transcript.autoscroll = None;
-            transcript.history_attempt = None;
+            if !touch {
+                transcript.scroll.stop();
+                transcript.autoscroll = None;
+                transcript.history_attempt = None;
+            }
             let (drag, jumped) = if contains(g.slider, point) {
-                transcript.minimap.jump = None;
-                (Drag::Slider { grab: ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.) }, true)
+                if !touch { transcript.minimap.jump = None; }
+                (Drag::Slider { grab: ((point.y - g.slider.y) / g.slider.height).clamp(0., 1.), start: point, moved: !touch }, !touch)
             } else {
                 let doc_y = g.doc_y_at(point.y);
                 let fallback = g.scroll_for_jump(point.y, viewport.height, transcript.scroll.max);
                 let anchor = transcript.placed.iter().find(|p| p.top + p.height >= doc_y).or_else(|| transcript.placed.last());
-                transcript.minimap.jump = Some(Jump {
+                let jump = Jump {
                     key: anchor.map(|p| p.key.clone()),
                     frac: anchor.map_or(0., |p| ((doc_y - p.top) / p.height.max(1.)).clamp(0., 1.)),
                     fallback,
-                });
-                (Drag::Offset { start_y: point.y, start_scroll: fallback, moved: false }, false)
+                };
+                // Defer touch jumps until release/vertical drag so right-edge Android back swipes never move scroll.
+                let pending = if touch { Some(jump) } else { transcript.minimap.jump = Some(jump); None };
+                (Drag::Offset { start: point, start_scroll: fallback, moved: false, pending }, false)
             };
             transcript.minimap.drag = Some(drag);
             let mut p = PointerPress::new(key, pointer, point, touch, true, Instant::now());
-            p.dragged = true;
+            p.dragged = !touch;
             interact.pressed = Some(p);
             interact.dirty = true;
             (true, jumped)
         }
         Event::Move { pointer, point } if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) => {
             let mut scrolled = false;
+            let mut cancelled = false;
             if let Some(drag) = transcript.minimap.drag.as_mut() {
                 match drag {
-                    Drag::Slider { grab } => {
-                        transcript.scroll.set(g.scroll_for_drag(point.y, *grab, transcript.scroll.max));
-                        scrolled = true;
+                    Drag::Slider { grab, start, moved } => {
+                        let dx = (point.x - start.x).abs();
+                        let dy = (point.y - start.y).abs();
+                        if !*moved && dx > 7. * scale && dx > dy {
+                            cancelled = true;
+                        } else if *moved || (dy > 4. * scale && dy >= dx) {
+                            if !*moved {
+                                *moved = true;
+                                transcript.scroll.stop();
+                                transcript.autoscroll = None;
+                                transcript.history_attempt = None;
+                                transcript.minimap.jump = None;
+                            }
+                            transcript.scroll.set(g.scroll_for_drag(point.y, *grab, transcript.scroll.max));
+                            scrolled = true;
+                        }
                     }
-                    Drag::Offset { start_y, start_scroll, moved } => {
-                        if *moved || (point.y - *start_y).abs() > 4. * scale {
-                            *moved = true;
-                            transcript.minimap.jump = None;
-                            transcript.scroll.set((*start_scroll + ((point.y - *start_y) / g.drag_travel()) * transcript.scroll.max).clamp(0., transcript.scroll.max));
+                    Drag::Offset { start, start_scroll, moved, pending } => {
+                        let dx = (point.x - start.x).abs();
+                        let dy = (point.y - start.y).abs();
+                        if !*moved && pending.is_some() && dx > 7. * scale && dx > dy {
+                            cancelled = true;
+                        } else if *moved || (dy > 4. * scale && (pending.is_none() || dy >= dx)) {
+                            if !*moved {
+                                *moved = true;
+                                *pending = None;
+                                transcript.scroll.stop();
+                                transcript.autoscroll = None;
+                                transcript.history_attempt = None;
+                                transcript.minimap.jump = None;
+                            }
+                            transcript.scroll.set((*start_scroll + ((point.y - start.y) / g.drag_travel()) * transcript.scroll.max).clamp(0., transcript.scroll.max));
                             scrolled = true;
                         }
                     }
                 }
-                if let Some(p) = interact.pressed.as_mut() { p.point = point; }
+                if cancelled {
+                    transcript.minimap.drag = None;
+                    interact.pressed = None;
+                    interact.dirty = true;
+                    return (false, false);
+                }
+                if let Some(p) = interact.pressed.as_mut() {
+                    p.point = point;
+                    p.dragged |= scrolled;
+                }
                 interact.dirty = true;
             }
             (true, scrolled)
         }
         Event::Up { pointer, .. } if interact.pressed.is_some_and(|p| p.key == key && p.pointer == pointer) => {
             interact.pressed = None;
-            let dragged = matches!(transcript.minimap.drag.take(), Some(Drag::Slider { .. } | Drag::Offset { moved: true, .. }));
+            let dragged = match transcript.minimap.drag.take() {
+                Some(Drag::Slider { moved, .. }) => moved,
+                Some(Drag::Offset { moved: true, .. }) => true,
+                Some(Drag::Offset { moved: false, pending: Some(jump), .. }) => {
+                    transcript.scroll.stop();
+                    transcript.autoscroll = None;
+                    transcript.history_attempt = None;
+                    transcript.minimap.jump = Some(jump);
+                    false
+                }
+                _ => false,
+            };
             interact.dirty = true;
             (true, dragged)
         }
@@ -341,5 +388,31 @@ mod tests {
         for _ in 0..40 { if !update(&mut t, viewport, 1., 0.016) { break; } }
         assert!(t.minimap.jump.is_none());
         assert!((t.scroll.value - 10_900.).abs() < 1.0, "got {}", t.scroll.value);
+    }
+
+    #[test]
+    fn touch_right_edge_back_swipe_does_not_jump_or_move_scroll_while_tap_still_jumps() {
+        let viewport = Rect::new(0., 0., 360., 700.);
+        let mut t = Transcript::new();
+        t.scroll.max = 5_000.;
+        t.scroll.value = 5_000.;
+        let mut interact = UiInteract::default();
+        let edge = Vec2::new(350., 420.);
+
+        // Touch down + horizontal swipe left (Android back gesture) leaves scroll & jump untouched.
+        assert_eq!(route(&mut t, viewport, 1., &Event::Down { pointer: 1, point: edge, touch: true }, &mut interact), (true, false));
+        assert!(t.minimap.jump.is_none(), "touch down must not start jump before gesture commits");
+        assert!(!update(&mut t, viewport, 1., 0.016));
+        assert_eq!(t.scroll.value, 5_000.);
+        assert_eq!(route(&mut t, viewport, 1., &Event::Move { pointer: 1, point: Vec2::new(330., 422.) }, &mut interact), (false, false));
+        assert!(t.minimap.jump.is_none());
+        assert!(t.minimap.drag.is_none());
+        assert_eq!(t.scroll.value, 5_000.);
+
+        // Clean touch tap (Down -> Up) commits the deferred jump.
+        assert_eq!(route(&mut t, viewport, 1., &Event::Down { pointer: 2, point: edge, touch: true }, &mut interact), (true, false));
+        assert!(t.minimap.jump.is_none());
+        assert_eq!(route(&mut t, viewport, 1., &Event::Up { pointer: 2, point: edge }, &mut interact), (true, false));
+        assert!(t.minimap.jump.is_some());
     }
 }
