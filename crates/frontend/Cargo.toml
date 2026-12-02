@@ -23,7 +23,7 @@ tau-code-viewer = { path = "../code-viewer", features = ["syntax"] }
 libc = "0.2"
 tempfile = "3"
 tau-net = { path = "../net", features = ["quic"] }
-barkdown = { git = "https://github.com/xpjb/barkdown", rev = "9dc5dd99164585876c38aba76dfa09a34a2ae2eb" }
+barkdown = { git = "https://github.com/xpjb/barkdown", rev = "965324ff831bb5331aa480d562e4bea75826a3ba" }
 chad = { git = "https://github.com/xpjb/chad", rev = "17e142cfc04b1008c19af5ed656e2dc19299b57e" }
 sanscale = { workspace = true }
 anyhow = "1"
