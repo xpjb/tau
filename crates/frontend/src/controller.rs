@@ -1199,7 +1199,7 @@ impl Controller {
         Ok(())
     }
     pub fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.refresh_dirty();
         {
             #[cfg(not(target_os = "android"))]
             let _scope = living_telemetry::scope!("controller_poll", "network_events");
@@ -1238,21 +1238,7 @@ impl Controller {
                 }
             }
         }
-        let scopes = self.remote.take_dirty();
-        {
-            #[cfg(not(target_os = "android"))]
-            let _scope = living_telemetry::scope!("controller_poll", "refresh_replicas");
-            for scope in scopes {
-                if self.sync_error_scope.as_deref()==Some(scope.as_str()) {self.sync_error=None;self.sync_error_scope=None;}
-                changed |= self.transport_error.take().is_some() || self.account.selected.as_ref()==Some(&scope);
-                self.plan_dirty.set(true);
-                if self.chats.get(&scope).is_some_and(|chat| !chat.feed.generation.is_empty() || !chat.local.pending.is_empty())
-                    || self.account.selected.as_ref() == Some(&scope)
-                {
-                    if let Err(error) = self.refresh_blocks(&scope) { self.report_error(error); }
-                }
-            }
-        }
+        changed |= self.refresh_dirty();
         if let Err(error) = self.watch_blocks() { self.report_error(error); }
         {
             #[cfg(not(target_os = "android"))]
@@ -1269,6 +1255,24 @@ impl Controller {
             let _scope = living_telemetry::scope!("controller_poll", "send_waiting");
             let mut waiting=self.chats.keys().cloned().collect::<Vec<_>>();waiting.sort_by_key(|id|self.account.selected.as_ref()!=Some(id));
             for id in waiting {if let Err(e)=self.send_waiting(&id) {self.report_error(e);}}
+        }
+        changed
+    }
+    fn refresh_dirty(&mut self) -> bool {
+        let mut changed = false;
+        let scopes = self.remote.take_dirty();
+        if scopes.is_empty() { return false; }
+        #[cfg(not(target_os = "android"))]
+        let _scope = living_telemetry::scope!("controller_poll", "refresh_replicas");
+        for scope in scopes {
+            if self.sync_error_scope.as_deref()==Some(scope.as_str()) {self.sync_error=None;self.sync_error_scope=None;}
+            changed |= self.transport_error.take().is_some() || self.account.selected.as_ref()==Some(&scope);
+            self.plan_dirty.set(true);
+            if self.chats.get(&scope).is_some_and(|chat| !chat.feed.generation.is_empty() || !chat.local.pending.is_empty())
+                || self.account.selected.as_ref() == Some(&scope)
+            {
+                if let Err(error) = self.refresh_blocks(&scope) { self.report_error(error); }
+            }
         }
         changed
     }
@@ -1790,7 +1794,6 @@ impl Controller {
                     self.notice = Some(notice.into());
                 }
                 let mut matched = false;
-                let mut refresh_ids = Vec::new();
                 for (id, chat) in &mut self.chats {
                     if let Some(p) = chat
                         .local
@@ -1815,15 +1818,8 @@ impl Controller {
                             chat.local.pending.retain(|p| p.request.id != request_id);
                         }
                         chat.local.reconcile(&chat.feed.queue, &[]); chat.reconcile();
-                        if ok && !uncertain && chat.local.pending.iter().any(|p| p.request.id == request_id && p.status == Delivery::Accepted) {
-                            refresh_ids.push(id.clone());
-                        }
                         self.store.save_chat(&self.identity, id, &chat.local)?;
                     }
-                }
-                if !refresh_ids.is_empty() && let Some(network) = &self.network {
-                    for id in refresh_ids { self.remote.mark_unsynced(&id); }
-                    network.wake_sync();
                 }
                 let draft_create = self.is_draft(&request_id);
                 let command = self.requests.remove(&request_id).or_else(||self.account.pending_controls.get(&request_id).map(|saved|saved.request.command.clone()));

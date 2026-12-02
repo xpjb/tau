@@ -189,3 +189,53 @@ fn offline_preview_copies_through_the_verified_replica_without_a_feed_fallback()
     assert!(copied.contains("Input\ncargo nextest run --workspace"));
     assert!(c.copy.is_none());assert_eq!(c.notice.as_deref(),Some("Details copied"));
 }
+
+#[test]
+fn prompt_response_does_not_unsync_or_drop_live_assistant_events() {
+    use tau_net::{Event, EventKind, EventPhase, EventRole, Origin, QueueState, sync::ChatSync};
+    let root = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Store::open(root.path().into()).unwrap(), Arc::new(|| {})).unwrap();
+    let _mailbox = c.test_mailbox(Arc::new(|| {}));
+    c.epoch = Some(1);
+    c.select("chat").unwrap();
+    let mk = |id: &str, order: u64, role: EventRole, phase: EventPhase, text: &str, req: Option<String>| Event {
+        id: id.into(), entry_id: id.into(), order, timestamp: None, timestamp_ms: Some(1),
+        role, kind: EventKind::Text, phase, text: text.into(), body_bytes: None,
+        tool_name: None, tool_call_id: None, tool_state: None, is_error: false,
+        stop_reason: None, error_message: None, attachment: None,
+        origin: Origin { request_id: req, ..Default::default() },
+    };
+    c.remote.apply_sync(ChatSync {
+        session_id: "chat".into(), lineage: "lin".into(), head_seq: 1, full: true,
+        events: vec![mk("u0", 0, EventRole::User, EventPhase::Saved, "hi", None)],
+        queue: QueueState::native(), before_order: None,
+    }).unwrap();
+    c.remote.apply_live("chat", 1, vec![mk("a0", 1, EventRole::Assistant, EventPhase::Live, "streaming", None)], vec![]);
+    c.poll();
+    assert_eq!(c.selected().unwrap().feed.events.len(), 2);
+
+    c.draft("next".into()).unwrap();
+    c.send_prompt().unwrap();
+    let req_id = c.selected().unwrap().local.pending[0].request.id.clone();
+
+    // Response arrives before ChatDelta: must NOT wipe synced state or live assistant reply.
+    c.message(ServerMessage::Response {
+        request_id: req_id.clone(), ok: true, session_id: Some("chat".into()),
+        draft: None, disposition: None, outcome: None, uncertain: false, notice: None, error: None,
+    }).unwrap();
+    assert!(c.remote.is_synced("chat"));
+    let snap = c.remote.snapshot("chat").unwrap().unwrap();
+    assert_eq!(snap.events.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["u0", "a0"]);
+    assert_eq!(c.selected().unwrap().local.pending.len(), 1);
+    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::Accepted);
+
+    // Subsequent ChatDelta commits the prompt and clears local.pending cleanly.
+    c.remote.apply_delta(
+        "chat", 1, 2,
+        vec![mk("u1", 2, EventRole::User, EventPhase::Saved, "next", Some(req_id))],
+        vec![], QueueState::native(),
+    ).unwrap();
+    c.poll();
+    assert!(c.selected().unwrap().local.pending.is_empty());
+    assert!(c.selected().unwrap().feed.events.values().any(|e| e.id == "u1"));
+}

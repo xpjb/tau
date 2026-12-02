@@ -5,7 +5,8 @@ use crate::{
     store::{LocalFile, Settings},
 };
 use anyhow::{Context, Result, bail};
-use health::{CONNECT_TIMEOUT, HEARTBEAT_INTERVAL, HEARTBEAT_TIMEOUT, MIN_CONNECT_INTERVAL};
+use health::{CONNECT_TIMEOUT, HEARTBEAT_INTERVAL, MIN_CONNECT_INTERVAL};
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(15);
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -298,9 +299,48 @@ async fn run(
                         f = out_rx.recv() => f,
                     };
                     let Some(frame) = frame else { return Ok::<_, anyhow::Error>(()); };
-                    tokio::time::timeout(Duration::from_secs(5), send.send_json(&frame)).await??;
+                    tokio::time::timeout(SILENCE_TIMEOUT, send.send_json(&frame)).await??;
                 }
             });
+            enum DeltaFrame {
+                Live { session_id: String, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String> },
+                Delta { session_id: String, prev_seq: u64, head_seq: u64, events: Vec<tau_net::Event>, removed: Vec<String>, queue: tau_net::QueueState },
+            }
+            let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<DeltaFrame>();
+            let mut delta_task = tokio::task::JoinSet::new();
+            if let Some(cache) = cache.clone() {
+                let sync_wake = sync_wake.clone();
+                let replica_tx = replica_tx.clone();
+                let wake = events.wake.clone();
+                delta_task.spawn(async move {
+                    while let Some(frame) = delta_rx.recv().await {
+                        match frame {
+                            DeltaFrame::Live { session_id, head_seq, events: live_events, removed } => {
+                                match cache.apply_live(&session_id, head_seq, live_events, removed) {
+                                    DeltaOutcome::Applied => (wake)(),
+                                    DeltaOutcome::Gap => sync_wake.notify_one(),
+                                }
+                            }
+                            DeltaFrame::Delta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
+                                let c = cache.clone();
+                                let sid = session_id.clone();
+                                match tokio::task::spawn_blocking(move || c.apply_delta(&sid, prev_seq, head_seq, delta_events, removed, queue)).await {
+                                    Ok(Ok(DeltaOutcome::Applied)) => (wake)(),
+                                    Ok(Ok(DeltaOutcome::Gap)) => sync_wake.notify_one(),
+                                    Ok(Err(error)) => {
+                                        let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error });
+                                        (wake)();
+                                    }
+                                    Err(error) => {
+                                        let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error: error.into() });
+                                        (wake)();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
 
             epoch += 1;
             let connected_at = Instant::now();
@@ -321,10 +361,11 @@ async fn run(
             let mut next_ping = connected_at + HEARTBEAT_INTERVAL;
             let mut ping_seq = 0u64;
             let mut waiting: Option<(u64, Instant)> = None;
+            let mut last_rx = connected_at;
             let mut metrics = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(5), Duration::from_secs(5));
 
             loop {
-                let deadline = waiting.map(|(_, at)| tokio::time::Instant::from_std(at + HEARTBEAT_TIMEOUT));
+                let deadline = waiting.map(|(_, at)| tokio::time::Instant::from_std(at.max(last_rx) + SILENCE_TIMEOUT));
                 tokio::select! {
                     res = writer_task.join_next() => { res.context("Control writer stopped")???; bail!("Control writer stopped"); }
                     _ = async {
@@ -382,53 +423,37 @@ async fn run(
                             if let Some(cancel) = downloads.remove(&key) { cancel.send_replace(true); }
                         }
                     },
-                    frame = recv.recv_json::<ControlServer>() => match frame? {
-                        None => bail!("Connection closed by daemon"),
-                        Some(ControlServer::Pong { seq }) => {
-                            if let Some((expected, sent_at)) = waiting && expected == seq {
-                                waiting = None;
-                                let now = Instant::now();
-                                if !events.send(Event::HeartbeatReply { epoch, at: now, rtt: now.saturating_duration_since(sent_at) }) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Some(ControlServer::CrashAck { .. }) => {}
-                        Some(ControlServer::Message(msg)) => match *msg {
-                            ServerMessage::LiveUpdate { session_id, head_seq, events: live_events, removed } => {
-                                if let Some(cache) = &cache {
-                                    match cache.apply_live(&session_id, head_seq, live_events, removed) {
-                                        DeltaOutcome::Applied => (events.wake)(),
-                                        DeltaOutcome::Gap => sync_wake.notify_one(),
+                    frame = recv.recv_json::<ControlServer>() => {
+                        let Some(frame) = frame? else { bail!("Connection closed by daemon"); };
+                        last_rx = Instant::now();
+                        match frame {
+                            ControlServer::Pong { seq } => {
+                                if let Some((expected, sent_at)) = waiting && expected == seq {
+                                    waiting = None;
+                                    if !events.send(Event::HeartbeatReply { epoch, at: last_rx, rtt: last_rx.saturating_duration_since(sent_at) }) {
+                                        return Ok(());
                                     }
                                 }
                             }
-                            ServerMessage::ChatDelta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
-                                if let Some(cache) = &cache {
-                                    let c = cache.clone();
-                                    let sid = session_id.clone();
-                                    match tokio::task::spawn_blocking(move || c.apply_delta(&sid, prev_seq, head_seq, delta_events, removed, queue)).await {
-                                        Ok(Ok(DeltaOutcome::Applied)) => (events.wake)(),
-                                        Ok(Ok(DeltaOutcome::Gap)) => sync_wake.notify_one(),
-                                        Ok(Err(error)) => {
-                                            let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error });
-                                            (events.wake)();
-                                        }
-                                        Err(error) => {
-                                            let _ = replica_tx.try_send(ReplicaNotice::Failed { scope: session_id, error: error.into() });
-                                            (events.wake)();
-                                        }
-                                    }
+                            ControlServer::CrashAck { .. } => {}
+                            ControlServer::Message(msg) => match *msg {
+                                ServerMessage::LiveUpdate { session_id, head_seq, events: live_events, removed } => {
+                                    let _ = delta_tx.send(DeltaFrame::Live { session_id, head_seq, events: live_events, removed });
                                 }
-                            }
-                            other => {
-                                if !events.send(Event::Message(epoch, Box::new(other))) { return Ok(()); }
+                                ServerMessage::ChatDelta { session_id, prev_seq, head_seq, events: delta_events, removed, queue } => {
+                                    let _ = delta_tx.send(DeltaFrame::Delta { session_id, prev_seq, head_seq, events: delta_events, removed, queue });
+                                }
+                                other => {
+                                    if !events.send(Event::Message(epoch, Box::new(other))) { return Ok(()); }
+                                }
                             }
                         }
                     },
                     _ = jobs.join_next(), if !jobs.is_empty() => {},
                 }
             }
+            #[allow(unreachable_code)]
+            Ok(())
         }.await;
 
         ready_tx.send_replace(None);
