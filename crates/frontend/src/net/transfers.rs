@@ -25,6 +25,13 @@ impl std::fmt::Display for InvalidAttachment {
 }
 impl std::error::Error for InvalidAttachment {}
 
+async fn wait_for_peer(ready: &mut watch::Receiver<Option<ActivePeer>>) -> Result<ActivePeer> {
+    loop {
+        if let Some(peer) = ready.borrow().clone() { return Ok(peer); }
+        ready.changed().await.context("Network stopped")?;
+    }
+}
+
 pub(super) async fn run_download(
     ready: watch::Receiver<Option<ActivePeer>>,
     events: EventSender,
@@ -38,7 +45,7 @@ pub(super) async fn run_download(
     let mut status = TransferStatus { transferred: 0, total: 0, network_bytes: 0, done: false, failure: None };
     let result = tokio::select! {
         res = fetch_attachment(ready, &events, &key, &session, &entry, &target, limit, &mut status) => res,
-        _ = async { while !*cancel.borrow() { if cancel.changed().await.is_err() { break; } } } => Err(anyhow::anyhow!("Download cancelled")),
+        _ = cancel.wait_for(|&c| c) => Err(anyhow::anyhow!("Download cancelled")),
     };
     status.done = true;
     status.failure = result.err().map(|e| e.to_string());
@@ -66,10 +73,7 @@ async fn fetch_attachment(
     let mut delay = 100u64;
 
     loop {
-        let peer = loop {
-            if let Some(p) = ready.borrow().clone() { break p; }
-            ready.changed().await.context("Network stopped")?;
-        };
+        let peer = wait_for_peer(&mut ready).await?;
         let before = offset;
         let attempt = async {
             let mut stream = peer.conn.open(StreamKind::Blob).await?;
@@ -183,10 +187,7 @@ pub(super) async fn run_upload(
         };
         let mut published = None;
         for attempt in 0..4u32 {
-            let peer = loop {
-                if let Some(p) = ready.borrow().clone() { break p; }
-                ready.changed().await.context("Network stopped")?;
-            };
+            let peer = wait_for_peer(&mut ready).await?;
             let res = async {
                 let mut stream = peer.conn.open(StreamKind::Upload).await?;
                 stream.send_json(&spec).await?;

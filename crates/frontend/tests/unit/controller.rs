@@ -131,12 +131,12 @@ for n in 0..13 {c.select(&format!("chat-{n}")).unwrap();}
 assert_eq!(c.account.recent_chats.len(),13,"recent is time-based, not eight chats");
 assert_eq!(c.sync_scopes().len(),13);
 let read=c.account.read_at.clone();
-c.plan_dirty.set(false);
+c.plan_dirty = false;
 for n in 14..20 {
     c.message(ServerMessage::SessionState {session_id:format!("chat-{n}"),revision:1,restore_review:None,
         status:SessionStatus::Running,context_usage:None,detail:None}).unwrap();
 }
-assert!(c.plan_dirty.get());assert_eq!(c.sync_scopes().len(),19,"all ongoing chats participate, including never-opened old chats");
+assert!(c.plan_dirty);assert_eq!(c.sync_scopes().len(),19,"all ongoing chats participate, including never-opened old chats");
 assert_eq!(c.sync_scopes()[0],"chat-12");assert!(!c.sync_scopes().contains(&"chat-13".into()),"don't subscribe to cold archives");
 c.message(ServerMessage::SessionState {session_id:"chat-14".into(),revision:2,restore_review:None,
     status:SessionStatus::Idle,context_usage:None,detail:None}).unwrap();

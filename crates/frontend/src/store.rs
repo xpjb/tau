@@ -227,9 +227,7 @@ pub struct Store {
 }
 impl Store {
     pub fn block_cache(&self, identity: &str) -> Result<crate::replica::Cache> {
-        use sha2::Digest;
-        let key = format!("{:x}",sha2::Sha256::digest(identity.as_bytes()));
-        crate::replica::Cache::open(&self.root.join("blocks").join(format!("{key}.sqlite3")))
+        crate::replica::Cache::open(&self.root.join("blocks").join(format!("{}.sqlite3", hash(identity))))
             .context("Open transcript replica")
     }
     pub fn open(root: PathBuf) -> Result<Self> {
@@ -378,10 +376,22 @@ impl Store {
     }
     pub fn save_chat(&self, account: &str, session: &str, chat: &LocalChat) -> Result<()> {
         ensure!(chat.pending.len()<=256 && chat.files.len()<=8,"Reconcile pending work before saving more (256 intents / eight draft attachments)");
-        struct Count(usize);
-        impl std::io::Write for Count {fn write(&mut self,bytes:&[u8])->std::io::Result<usize> {self.0+=bytes.len();if self.0>32*1024*1024 {return Err(std::io::Error::other("Local chat exceeds 32 MiB; reconcile saved work before adding more"));}Ok(bytes.len())}fn flush(&mut self)->std::io::Result<()> {Ok(())}}
-        serde_json::to_writer(Count(0),chat)?;
-        self.put(account, &format!("chat:{session}"), chat)
+        struct Bounded(Vec<u8>);
+        impl std::io::Write for Bounded {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0.len() + bytes.len() > 32 * 1024 * 1024 {
+                    return Err(std::io::Error::other("Local chat exceeds 32 MiB; reconcile saved work before adding more"));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut out = Bounded(Vec::new());
+        serde_json::to_writer(&mut out, chat)?;
+        let json = String::from_utf8(out.0)?;
+        self.db.execute("INSERT INTO local VALUES(?,?,?) ON CONFLICT(account,key) DO UPDATE SET value=excluded.value", params![account, format!("chat:{session}"), json])?;
+        Ok(())
     }
     fn download_record_key(lineage: &str, session: &str, entry: &str) -> String {
         format!("saved-download:{lineage}:{}:{}", hash(session), hash(entry))
@@ -431,8 +441,6 @@ impl Store {
         let after=input.metadata()?;
         ensure!(meta.len()==after.len() && meta.modified()?==after.modified()?,"Attachment changed while importing");
         if size == 0 || size > MAX_UPLOAD_BYTES as u64 {
-            drop(output);
-            let _ = std::fs::remove_file(&path);
             anyhow::bail!("File changed size during import");
         }
         output.as_file().sync_all()?;output.persist(&path)?;

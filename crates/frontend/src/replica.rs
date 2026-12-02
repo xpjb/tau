@@ -52,7 +52,6 @@ pub struct Cache {
     db: Arc<Mutex<Connection>>,
     reader: Arc<Mutex<Connection>>,
     live: Arc<Mutex<LiveState>>,
-    _lease: Arc<std::fs::File>,
 }
 
 impl Cache {
@@ -60,14 +59,6 @@ impl Cache {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut lease_opts = std::fs::OpenOptions::new();
-        lease_opts.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            lease_opts.mode(0o600);
-        }
-        let lease = lease_opts.open(path.with_extension("cache.lock"))?;
         let db = open_conn(path, false)?;
         let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let has_cache_meta = db
@@ -95,7 +86,6 @@ impl Cache {
             db: Arc::new(Mutex::new(db)),
             reader: Arc::new(Mutex::new(reader)),
             live: Arc::new(Mutex::new(LiveState::default())),
-            _lease: Arc::new(lease),
         })
     }
 
@@ -117,35 +107,26 @@ impl Cache {
         self.read(|db| Ok(db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get(0)).optional()?.unwrap_or_default()))
     }
 
-    pub fn configure(&self, lineage: &str) -> Result<()> {
+    fn wipe_tables(&self, lineage: Option<&str>) -> Result<()> {
         let mut db = self.writer();
-        let current: Option<String> = db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get(0)).optional()?;
-        if current.as_deref() != Some(lineage) {
-            let tx = db.transaction()?;
-            tx.execute("DELETE FROM cached_events", [])?;
-            tx.execute("DELETE FROM cached_sessions", [])?;
-            tx.execute("INSERT INTO cache_meta(singleton,lineage) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET lineage=excluded.lineage", [lineage])?;
-            tx.commit()?;
-            let mut live = self.live.lock().unwrap();
-            live.synced_seq.clear();
-            live.events.clear();
-            live.dirty.clear();
+        if let Some(lineage) = lineage {
+            let current: Option<String> = db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get(0)).optional()?;
+            if current.as_deref() == Some(lineage) { return Ok(()); }
         }
-        Ok(())
-    }
-
-    pub fn clear(&self) -> Result<()> {
-        let mut db = self.writer();
         let tx = db.transaction()?;
         tx.execute("DELETE FROM cached_events", [])?;
         tx.execute("DELETE FROM cached_sessions", [])?;
+        if let Some(lineage) = lineage {
+            tx.execute("INSERT INTO cache_meta(singleton,lineage) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET lineage=excluded.lineage", [lineage])?;
+        }
         tx.commit()?;
-        let mut live = self.live.lock().unwrap();
-        live.synced_seq.clear();
-        live.events.clear();
-        live.dirty.clear();
+        *self.live.lock().unwrap() = LiveState::default();
         Ok(())
     }
+
+    pub fn configure(&self, lineage: &str) -> Result<()> { self.wipe_tables(Some(lineage)) }
+
+    pub fn clear(&self) -> Result<()> { self.wipe_tables(None) }
 
     pub fn reset_connection(&self) {
         let mut live = self.live.lock().unwrap();
@@ -189,14 +170,14 @@ impl Cache {
     ) {
         let mut live = self.live.lock().unwrap();
         live.synced_seq.insert(scope.clone(), head_seq);
-        if live_events.is_empty() && !running {
-            if let Some(entry) = live.events.get_mut(&scope) {
-                entry.retain(|e| !saved_ids.contains(&e.id) && !removed.contains(&e.id) && max_saved_order.is_none_or(|m| e.order > m) && e.phase != EventPhase::Live);
-                if entry.is_empty() { live.events.remove(&scope); }
-            }
-        } else {
-            let entry = live.events.entry(scope.clone()).or_default();
-            entry.retain(|e| !saved_ids.contains(&e.id) && !removed.contains(&e.id) && max_saved_order.is_none_or(|m| e.order > m));
+        let prune_live = live_events.is_empty() && !running;
+        if let Some(entry) = if !live_events.is_empty() { Some(live.events.entry(scope.clone()).or_default()) } else { live.events.get_mut(&scope) } {
+            entry.retain(|e| {
+                !saved_ids.contains(&e.id)
+                    && !removed.contains(&e.id)
+                    && max_saved_order.is_none_or(|m| e.order > m)
+                    && (!prune_live || e.phase != EventPhase::Live)
+            });
             for incoming in live_events {
                 if let Some(existing) = entry.iter_mut().find(|e| e.id == incoming.id) {
                     if incoming.text.len() >= existing.text.len() || incoming.phase != existing.phase {
@@ -256,32 +237,23 @@ impl Cache {
         let mut db = self.writer();
         let tx = db.transaction()?;
         let existing_seq: Option<u64> = tx.query_row("SELECT head_seq FROM cached_sessions WHERE session_id=?1", [scope], |r| r.get(0)).optional()?;
-        match existing_seq {
-            None => {
-                drop(tx);
-                drop(db);
-                self.mark_unsynced(scope);
-                return Ok(DeltaOutcome::Gap);
+        if existing_seq.is_none_or(|existing| existing < prev_seq) {
+            drop(tx);
+            drop(db);
+            self.mark_unsynced(scope);
+            return Ok(DeltaOutcome::Gap);
+        }
+        if let Some(existing) = existing_seq && existing >= head_seq {
+            drop(tx);
+            drop(db);
+            let saved_ids: HashSet<&str> = events.iter().map(|e| e.id.as_str()).collect();
+            let mut live = self.live.lock().unwrap();
+            live.synced_seq.entry(scope.to_owned()).and_modify(|s| *s = (*s).max(existing)).or_insert(existing);
+            if let Some(entry) = live.events.get_mut(scope) {
+                entry.retain(|e| !saved_ids.contains(e.id.as_str()) && !removed.contains(&e.id));
+                if entry.is_empty() { live.events.remove(scope); }
             }
-            Some(existing) if existing < prev_seq => {
-                drop(tx);
-                drop(db);
-                self.mark_unsynced(scope);
-                return Ok(DeltaOutcome::Gap);
-            }
-            Some(existing) if existing >= head_seq => {
-                drop(tx);
-                drop(db);
-                let saved_ids: HashSet<&str> = events.iter().map(|e| e.id.as_str()).collect();
-                let mut live = self.live.lock().unwrap();
-                live.synced_seq.entry(scope.to_owned()).and_modify(|s| *s = (*s).max(existing)).or_insert(existing);
-                if let Some(entry) = live.events.get_mut(scope) {
-                    entry.retain(|e| !saved_ids.contains(e.id.as_str()) && !removed.contains(&e.id));
-                    if entry.is_empty() { live.events.remove(scope); }
-                }
-                return Ok(DeltaOutcome::Applied);
-            }
-            Some(_) => {}
+            return Ok(DeltaOutcome::Applied);
         }
         tx.execute("UPDATE cached_sessions SET head_seq=?2, queue=?3 WHERE session_id=?1", params![scope, head_seq, serde_json::to_string(&queue)?])?;
         let (saved_ids, max_saved_order, live_events) = upsert_events(&tx, scope, events)?;

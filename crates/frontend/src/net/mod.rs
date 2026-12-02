@@ -187,15 +187,6 @@ pub(crate) mod test_mailbox {
     }
 }
 
-#[derive(Debug)]
-struct HeartbeatTimeout;
-impl std::fmt::Display for HeartbeatTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("QUIC ping timed out")
-    }
-}
-impl std::error::Error for HeartbeatTimeout {}
-
 #[allow(clippy::too_many_arguments)]
 async fn run(
     settings: Settings,
@@ -371,7 +362,7 @@ async fn run(
                     _ = async {
                         if let Some(d) = deadline { tokio::time::sleep_until(d).await; }
                         else { std::future::pending::<()>().await; }
-                    } => return Err(HeartbeatTimeout.into()),
+                    } => bail!("QUIC ping timed out"),
                     _ = metrics.tick() => {
                         if !events.send(Event::Metrics(conn.stats())) { return Ok(()); }
                     }
@@ -452,8 +443,6 @@ async fn run(
                     _ = jobs.join_next(), if !jobs.is_empty() => {},
                 }
             }
-            #[allow(unreachable_code)]
-            Ok(())
         }.await;
 
         ready_tx.send_replace(None);
@@ -499,6 +488,16 @@ fn reject_offline(command: Command, events: &EventSender) {
             });
         }
         Command::CancelDownload(_) => {}
+    }
+}
+
+async fn sync_rpc(conn: &Connection, req: &SyncRequest) -> Result<SyncReply> {
+    let mut stream = conn.open(StreamKind::Sync).await?;
+    stream.send_json(req).await?;
+    stream.finish()?;
+    match stream.recv_json::<SyncReply>().await?.context("Sync stream closed")? {
+        SyncReply::Error { message } => bail!("{message}"),
+        reply => Ok(reply),
     }
 }
 
@@ -550,16 +549,12 @@ async fn run_sync_worker(
             let (conn, cache, notices, wake) = (peer.conn.clone(), cache.clone(), notices.clone(), wake.clone());
             active_tasks.spawn(async move {
                 let res = async {
-                    let mut stream = conn.open(StreamKind::Sync).await?;
-                    stream.send_json(&SyncRequest::History { session_id: scope.clone(), before_order, limit: MAX_HISTORY_PAGE }).await?;
-                    stream.finish()?;
-                    match stream.recv_json::<SyncReply>().await?.context("Empty history reply")? {
+                    match sync_rpc(&conn, &SyncRequest::History { session_id: scope.clone(), before_order, limit: MAX_HISTORY_PAGE }).await? {
                         SyncReply::History { events, before_order, .. } => {
                             let (c, s) = (cache.clone(), scope.clone());
                             tokio::task::spawn_blocking(move || c.apply_history(&s, events, before_order)).await??;
                             Ok::<_, anyhow::Error>(())
                         }
-                        SyncReply::Error { message } => bail!("{message}"),
                         _ => bail!("Unexpected history reply"),
                     }
                 }.await;
@@ -583,16 +578,12 @@ async fn run_sync_worker(
                     active_tasks.spawn(async move {
                         let since = cache.head_seq(&scope);
                         let res = async {
-                            let mut stream = conn.open(StreamKind::Sync).await?;
-                            stream.send_json(&SyncRequest::Chat { session_id: scope.clone(), since_seq: since, limit: DEFAULT_TAIL_LIMIT }).await?;
-                            stream.finish()?;
-                            match stream.recv_json::<SyncReply>().await?.context("Sync stream closed")? {
+                            match sync_rpc(&conn, &SyncRequest::Chat { session_id: scope.clone(), since_seq: since, limit: DEFAULT_TAIL_LIMIT }).await? {
                                 SyncReply::Chat(chat) => {
                                     let c = cache.clone();
                                     tokio::task::spawn_blocking(move || c.apply_sync(chat)).await??;
                                     Ok::<_, anyhow::Error>(())
                                 }
-                                SyncReply::Error { message } => bail!("{message}"),
                                 _ => bail!("Unexpected sync reply"),
                             }
                         }.await;
@@ -628,10 +619,7 @@ async fn run_sync_worker(
                 let (conn, cache, notices, wake) = (peer.conn.clone(), cache.clone(), notices.clone(), wake.clone());
                 active_tasks.spawn(async move {
                     let res = async {
-                        let mut stream = conn.open(StreamKind::Sync).await?;
-                        stream.send_json(&SyncRequest::Batch { chats: cursors }).await?;
-                        stream.finish()?;
-                        if let Some(SyncReply::Batch { chats }) = stream.recv_json().await? {
+                        if let SyncReply::Batch { chats } = sync_rpc(&conn, &SyncRequest::Batch { chats: cursors }).await? {
                             for chat in chats {
                                 let c = cache.clone();
                                 tokio::task::spawn_blocking(move || c.apply_sync(chat)).await??;

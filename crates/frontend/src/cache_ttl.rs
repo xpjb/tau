@@ -12,14 +12,6 @@ enum Basis {
     NoReply,
     Unknown,
 }
-impl Basis {
-    fn timestamp(self) -> Option<u64> {
-        match self {
-            Self::Reply(at) | Self::Activity(at) => Some(at),
-            Self::Working | Self::NoReply | Self::Unknown => None,
-        }
-    }
-}
 pub struct Estimate {
     basis: Basis,
     remaining_ms: Option<u64>,
@@ -45,23 +37,21 @@ impl Estimate {
                 .unwrap_or(Basis::Unknown)
         } else if session.updated_at_ms == 0 || feed.is_some_and(|f| f.synchronized && f.before.is_none()) {
             Basis::NoReply
-        } else if session.updated_at_ms > 0 {
+        } else {
             // An unopened chat already has an activity timestamp in the list.
             // This is explicitly a weaker proxy (renames also update it); do
             // not fetch more history solely to paint the TTL meter.
             Basis::Activity(session.updated_at_ms)
-        } else {
-            Basis::Unknown
         };
-        let remaining_ms = basis
-            .timestamp()
+        let timestamp = match basis {
+            Basis::Reply(at) | Basis::Activity(at) => Some(at),
+            Basis::Working | Basis::NoReply | Basis::Unknown => None,
+        };
+        let remaining_ms = timestamp
             .zip(clock::now_ms())
             .and_then(|(at, now)| now.checked_sub(at))
             .map(|elapsed| ESTIMATED_TTL_MS.saturating_sub(elapsed));
-        Self {
-            basis,
-            remaining_ms,
-        }
+        Self { basis, remaining_ms }
     }
     pub fn meter(&self) -> (Option<f32>, u32) {
         match self.remaining_ms {

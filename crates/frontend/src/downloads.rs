@@ -124,7 +124,7 @@ pub fn extract_zip(path: &Path) -> Result<PathBuf> {
                     !text.is_empty()
                         && !text.contains([':', '\\'])
                         && !text.ends_with([' ', '.'])
-                        && super_safe_component(&text)
+                        && self::name(&text) == text
                 }
                 _ => false,
             }),
@@ -186,10 +186,6 @@ pub fn extract_zip(path: &Path) -> Result<PathBuf> {
         }
     }
     anyhow::bail!("Too many extraction folders")
-}
-fn super_safe_component(text: &str) -> bool {
-    let safe = name(text);
-    safe == text && text != "." && text != ".."
 }
 pub fn default_directory() -> Result<PathBuf> {
     #[cfg(windows)]

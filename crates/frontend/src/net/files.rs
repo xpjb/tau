@@ -26,6 +26,11 @@ pub(super) struct ActivePeer {
     pub lineage: String,
 }
 
+#[cfg(test)]
+const POLL_DELAY: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const POLL_DELAY: Duration = Duration::from_secs(1);
+
 async fn request_files(conn: &Connection, req: FileRequest) -> anyhow::Result<FileReply> {
     let mut stream = conn.open(StreamKind::Files).await?;
     stream.send_json(&req).await?;
@@ -99,9 +104,7 @@ async fn refresh_files(peer: ActivePeer, plan: FileInterest, updates: &watch::Se
             })));
             (wake)();
         }
-        #[cfg(test)] let delay = Duration::from_millis(50);
-        #[cfg(not(test))] let delay = Duration::from_secs(1);
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(POLL_DELAY).await;
     }
 }
 
@@ -143,7 +146,6 @@ pub(super) async fn watch_index(
 }
 
 async fn refresh_index(peer: ActivePeer, plan: IndexInterest, cached: &mut Option<Cached>, updates: &watch::Sender<Option<Arc<IndexUpdate>>>, wake: &crate::net::Wake) {
-    if cached.as_ref().is_some_and(|c| c.lineage != peer.lineage) { *cached = None; }
     let mut previous = None;
     let mut reset = false;
     loop {
@@ -181,8 +183,6 @@ async fn refresh_index(peer: ActivePeer, plan: IndexInterest, cached: &mut Optio
             })));
             (wake)();
         }
-        #[cfg(test)] let retry = Duration::from_millis(50);
-        #[cfg(not(test))] let retry = Duration::from_secs(1);
-        tokio::time::sleep(if indexing || error.is_some() { retry } else { Duration::from_secs(10) }).await;
+        tokio::time::sleep(if indexing || error.is_some() { POLL_DELAY } else { Duration::from_secs(10) }).await;
     }
 }

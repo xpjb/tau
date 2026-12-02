@@ -89,7 +89,7 @@ pub struct Controller {
     pub codex_login_required: Option<String>,
     remote: crate::replica::Cache,
     sync_plan: crate::replica::SyncPlan,
-    plan_dirty: std::cell::Cell<bool>,
+    plan_dirty: bool,
     copy: Option<(String, Vec<String>)>,
     pub copied:Option<String>,
     pub file_update:Option<std::sync::Arc<crate::net::files::FileUpdate>>,
@@ -99,7 +99,6 @@ pub struct Controller {
     index_plan:Option<(String,Option<String>)>,
     network: Option<Network>,
     requests: HashMap<String, ClientCommand>,
-    project_deletions: HashMap<String, Vec<String>>,
     retry_after: Option<std::time::Instant>,
     control_check:Option<std::time::Instant>,
     control_cursor:usize,
@@ -151,11 +150,10 @@ impl Controller {
             codex_usage: UsageView::default(), antigravity_usage: UsageView::antigravity(), codex_login_result: None, codex_login_required: None,
             remote,
             sync_plan: Default::default(),
-            plan_dirty: std::cell::Cell::new(true),
+            plan_dirty: true,
             copy: None, copied: None, file_update: None, file_generation: 0, file_index: None, index_generation: 0, index_plan: None,
             network: None,
             requests: HashMap::new(),
-            project_deletions: HashMap::new(),
             retry_after: None,
             receipt_queue:Default::default(),receipt_inflight:None,control_check:None,control_cursor:0,catalog:None,state_versions:HashMap::new(),restore_reviews:Default::default(),
             wake,
@@ -189,6 +187,27 @@ impl Controller {
         self.index_plan = None;
         self.file_index = None;
     }
+    fn commit_chat(&mut self, id: &str, local: LocalChat) -> Result<()> {
+        self.store.save_chat(&self.identity, id, &local)?;
+        let chat = self.chats.get_mut(id).context("Chat has not loaded")?;
+        chat.local = local;
+        chat.reconcile();
+        Ok(())
+    }
+    fn reload_identity_state(&mut self) -> Result<()> {
+        self.account = self.store.get(&self.identity, "account")?;
+        self.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
+        self.model_preferences = self.store.get(&self.identity, "quick-models")?;
+        self.model_catalog = Default::default();
+        self.model_catalog_revision = None;
+        self.local_activity = self.store.chat_activity(&self.identity)?;
+        self.saved_downloads.clear();
+        self.downloads.clear();
+        self.chats.clear();
+        self.sort_sessions();
+        if let Some(id) = self.account.selected.clone() { self.ensure_chat(&id)?; }
+        Ok(())
+    }
     fn purge_local_chat(&mut self, id: &str) -> Result<()> {
         self.store.delete_chat(&self.identity, id)?;
         self.chats.remove(id);
@@ -197,17 +216,6 @@ impl Controller {
         self.account.sessions.retain(|s| s.id != id);
         if self.account.selected.as_deref() == Some(id) { self.account.selected = None; }
         self.account.last_chat_by_project.retain(|_, chat| chat != id);
-        Ok(())
-    }
-    fn apply_snapshot(&mut self, id: &str, view: crate::replica::View, clear_opening: bool) -> Result<()> {
-        let chat = self.chats.get_mut(id).context("Unknown cached chat")?;
-        let delivered = chat.feed.native_view(view)?;
-        chat.feed.synchronized = chat.feed.queue.available && self.remote.is_synced(id);
-        if clear_opening { chat.feed.opening = false; }
-        let before = chat.local.pending.len();
-        chat.local.reconcile(&chat.feed.queue, &delivered);
-        chat.reconcile();
-        if chat.local.pending.len() != before { self.store.save_chat(&self.identity, id, &chat.local)?; }
         Ok(())
     }
     pub fn connect(&mut self) {
@@ -219,9 +227,8 @@ impl Controller {
         self.connection = "Connecting…".into();
         self.health = crate::net::health::Health::connecting();
         self.sync_plan = Default::default();
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         self.requests.clear();
-        self.project_deletions.clear();
         self.codex_usage.offline();
         self.antigravity_usage.offline();
         self.network = Some(Network::start_cached(self.settings.clone(), self.wake.clone(),self.remote.clone(),self.store.root.clone()));
@@ -236,21 +243,10 @@ impl Controller {
         self.identity = self.settings.identity();
         self.remote = self.store.block_cache(&self.identity)?;
         self.sync_plan = Default::default();
-        self.plan_dirty.set(true);
-        self.copy=None;self.copied=None;
-        self.account = self.store.get(&self.identity, "account")?;
-        self.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
-        self.local_activity = self.store.chat_activity(&self.identity)?;
-        self.sort_sessions();
-        self.model_preferences = self.store.get(&self.identity, "quick-models")?;
-        self.model_catalog = Default::default();
-        self.model_catalog_revision = None;
+        self.plan_dirty = true;
+        self.copy = None; self.copied = None;
         self.model_catalog_attempt = None;
-        self.chats.clear();
-        self.downloads.clear();
-        self.saved_downloads.clear();
         self.requests.clear();
-        self.project_deletions.clear();
         self.daemon_settings = None;
         self.settings_result = None;
         self.project_result = None;
@@ -258,9 +254,7 @@ impl Controller {
         self.codex_usage.clear();
         self.antigravity_usage.clear();
         self.codex_login_result = None; self.codex_login_required = None;
-        if let Some(id) = self.account.selected.clone() {
-            self.ensure_chat(&id)?;
-        }
+        self.reload_identity_state()?;
         self.connect();
         Ok(())
     }
@@ -309,7 +303,7 @@ impl Controller {
         self.save_chat(scope)
     }
     pub fn save_chat(&mut self, id: &str) -> Result<()> {
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         if let Some(chat) = self.chats.get_mut(id) {
             chat.reconcile();
             self.store.save_chat(&self.identity, id, &chat.local)?;
@@ -319,7 +313,7 @@ impl Controller {
     pub fn select(&mut self, id: &str) -> Result<()> {
         #[cfg(not(target_os = "android"))]
         let _scope = living_telemetry::scope!("navigation", "select_model");
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         self.ensure_chat(id)?;
         self.account.selected = Some(id.into());
         self.account.remember_chat(id,crate::clock::now_ms().unwrap_or(0));
@@ -404,17 +398,10 @@ impl Controller {
             self.account.sessions.insert(0, session);
         }
         self.sort_projects();
-        self.plan_dirty.set(true);
-    }
-    fn last_chat_in_project(&self, project: &str) -> Option<String> {
-        self.account.last_chat_by_project.get(project)
-            .filter(|id| self.account.sessions.iter().any(|s| s.project_id == project && s.id == id.as_str()))
-            .cloned()
-            .or_else(|| self.account.sessions.iter().filter(|s| s.project_id == project)
-                .max_by_key(|s| (self.activity_key(s), std::cmp::Reverse(&s.id))).map(|s| s.id.clone()))
+        self.plan_dirty = true;
     }
     pub fn select_project(&mut self, id: &str, resume: bool) -> Result<()> {
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         // Older local accounts remember only a single selected chat; capture it
         // before replacing the global selection with this topic's resume target.
         if let Some(current) = &self.account.selected
@@ -422,7 +409,13 @@ impl Controller {
             self.account.last_chat_by_project.insert(session.project_id.clone(), current.clone());
         }
         self.account.selected_project = id.into();
-        self.account.selected = resume.then(|| self.last_chat_in_project(id)).flatten();
+        self.account.selected = resume.then(|| {
+            self.account.last_chat_by_project.get(id)
+                .filter(|cid| self.account.sessions.iter().any(|s| s.project_id == id && s.id == cid.as_str()))
+                .cloned()
+                .or_else(|| self.account.sessions.iter().filter(|s| s.project_id == id)
+                    .max_by_key(|s| (self.activity_key(s), std::cmp::Reverse(&s.id))).map(|s| s.id.clone()))
+        }).flatten();
         // Tab selection itself is not a read receipt. The app marks the chat
         // read only when its pane is actually visible (including after restart).
         self.viewing_chat = false;
@@ -502,21 +495,28 @@ impl Controller {
             let _ = std::fs::remove_file(&file.path);
             anyhow::bail!("Attachments exceed 50 MB total");
         }
-        let mut replacement=chat.local.clone();replacement.files.push(file.clone());
+        let mut replacement = chat.local.clone();
+        replacement.files.push(file.clone());
         replacement.activity = self.next_local_activity();
-        if let Err(error)=self.store.save_chat(&self.identity,&id,&replacement) {let _=self.store.discard_import(&self.identity,&id,&file);return Err(error);}
-        self.bumped_locally(&id, replacement.activity);
-        self.chats.get_mut(&id).unwrap().local=replacement;self.chats.get_mut(&id).unwrap().reconcile();Ok(())
+        let activity = replacement.activity;
+        if let Err(error) = self.commit_chat(&id, replacement) {
+            let _ = self.store.discard_import(&self.identity, &id, &file);
+            return Err(error);
+        }
+        self.bumped_locally(&id, activity);
+        Ok(())
     }
     pub fn remove_file(&mut self, file: &str) -> Result<()> {
         let id = self.selected_id()?;
-        let mut replacement=self.chats[&id].local.clone();
-        let removed=replacement.files.iter().find(|f|f.id==file).cloned();
-        replacement.files.retain(|f|f.id!=file);
-        self.store.save_chat(&self.identity,&id,&replacement)?;
-        self.chats.get_mut(&id).unwrap().local=replacement;self.chats.get_mut(&id).unwrap().reconcile();
-        if let Some(file)=removed && !self.chats[&id].local.pending.iter().any(|p|p.files.iter().any(|f|f.id==file.id)) {self.store.discard_import(&self.identity,&id,&file)?;}
-        self.plan_dirty.set(true);Ok(())
+        let mut replacement = self.chats[&id].local.clone();
+        let removed = replacement.files.iter().find(|f| f.id == file).cloned();
+        replacement.files.retain(|f| f.id != file);
+        self.commit_chat(&id, replacement)?;
+        if let Some(file) = removed && !self.chats[&id].local.pending.iter().any(|p| p.files.iter().any(|f| f.id == file.id)) {
+            self.store.discard_import(&self.identity, &id, &file)?;
+        }
+        self.plan_dirty = true;
+        Ok(())
     }
     pub fn send_prompt(&mut self) -> Result<()> {
         let session = self.selected_id()?;
@@ -588,9 +588,7 @@ impl Controller {
         replacement.activity = activity;
         // Commit local work before attempting any network effect. A disk failure
         // leaves both the composer and server untouched.
-        self.store
-            .save_chat(&self.identity, &session, &replacement)?;
-        chat.local = replacement;chat.reconcile();
+        self.commit_chat(&session, replacement)?;
         self.bumped_locally(&session, activity);
         self.send_waiting(&session)?;
         Ok(())
@@ -614,10 +612,7 @@ impl Controller {
     pub(crate) fn file_wake(&self) -> Wake { self.wake.clone() }
     pub(crate) fn viewer_generation(&self) -> u64 {self.file_generation}
     pub fn view_files(&mut self, request: Option<tau_net::files::FileRequest>) -> Result<u64> {
-        self.view_files_document(request, None)
-    }
-    pub(crate) fn view_files_document(&mut self, request: Option<tau_net::files::FileRequest>, document: Option<std::sync::Arc<tau_code_viewer::Document>>) -> Result<u64> {
-        self.view_files_preview(request, document, false)
+        self.view_files_preview(request, None, false)
     }
     pub(crate) fn view_files_preview(&mut self, request: Option<tau_net::files::FileRequest>, document: Option<std::sync::Arc<tau_code_viewer::Document>>, preview: bool) -> Result<u64> {
         self.file_generation += 1;
@@ -626,6 +621,9 @@ impl Controller {
             network.view_files(request.map(|request|crate::net::files::FileInterest {preview,generation:self.file_generation,request,document}))?;
         } else if request.is_some() { anyhow::bail!("Connect to browse remote files"); }
         Ok(self.file_generation)
+    }
+    fn is_codex_login(command: &ClientCommand) -> bool {
+        matches!(command, ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. })
     }
     pub fn request(&mut self, command: ClientCommand) -> Result<String> {
         let epoch=self.epoch.ok_or_else(||anyhow::Error::from(net::ConnectionUnavailable))?;
@@ -642,18 +640,17 @@ impl Controller {
         if durable {
             ensure!(self.account.pending_controls.len()<32 || self.account.pending_controls.contains_key(&request.id),"Reconcile outstanding actions before submitting more");
             let mut account=self.account.clone();
-            account.pending_controls.insert(request.id.clone(),PendingControl {request:request.clone(),deleted_chats:deleted.clone(),blocked:false,accepted:false});
+            account.pending_controls.insert(request.id.clone(),PendingControl {request:request.clone(),deleted_chats:deleted,blocked:false,accepted:false});
             ensure!(serde_json::to_vec(&account.pending_controls)?.len()<=16*1024*1024,"Saved action inputs exceed the 16 MiB outbox limit; reconcile them before submitting more");
             self.commit_account(account)?;
         }
-        if !deleted.is_empty() {self.project_deletions.insert(request.id.clone(),deleted);}
-        if matches!(request.command, ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. }) {
+        if Self::is_codex_login(&request.command) {
             // One ephemeral dialog owns authorization. Late polls/replaced forms
             // cannot overwrite its newest result; codes never enter the outbox.
-            self.requests.retain(|_, command| !matches!(command, ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. }));
+            self.requests.retain(|_, command| !Self::is_codex_login(command));
             self.codex_login_result = None;
         }
-        if durable || matches!(request.command,ClientCommand::GetSession {..}|ClientCommand::GetSettings|ClientCommand::RefreshModelCatalog {..}|ClientCommand::StartCodexLogin|ClientCommand::GetCodexLogin {..}|ClientCommand::CancelCodexLogin {..}) {self.requests.insert(request.id.clone(),request.command.clone());}
+        if durable || Self::is_codex_login(&request.command) || matches!(request.command,ClientCommand::GetSession {..}|ClientCommand::GetSettings|ClientCommand::RefreshModelCatalog {..}) {self.requests.insert(request.id.clone(),request.command.clone());}
         self.network.as_ref().unwrap().send(Command::Request {epoch,request:request.clone()})?;
         Ok(request.id)
     }
@@ -663,6 +660,15 @@ impl Controller {
             "antigravity" => Some(&self.antigravity_usage),
             _ => None,
         }
+    }
+    fn complete_usage_error(&mut self, request_id: &str, detail: impl FnOnce(&str) -> String) -> bool {
+        for view in [&mut self.codex_usage, &mut self.antigravity_usage] {
+            if view.in_flight.as_ref().is_some_and(|(id, _)| id == request_id) {
+                let msg = detail(view.label);
+                return view.complete(request_id, None, Some(msg));
+            }
+        }
+        false
     }
     /// A short-lived account read. Never enters the prompt outbox or transcript.
     pub fn refresh_codex_usage(&mut self) -> Result<bool> {
@@ -678,31 +684,21 @@ impl Controller {
         let now = std::time::Instant::now();
         let label = view.label;
         view.attempted = Some(now);
-        let wire_provider = is_antigravity.then(|| "antigravity".to_owned());
-        match self.request(ClientCommand::GetCodexUsage { force: false, provider: wire_provider }) {
-            Ok(id) => {
-                let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
-                view.in_flight = Some((id, now));
-                Ok(true)
-            }
-            Err(_) => {
-                let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
-                view.error = Some(format!("{label} quota request could not be sent; retrying automatically."));
-                Ok(false)
-            }
+        let result = self.request(ClientCommand::GetCodexUsage { force: false, provider: is_antigravity.then(|| "antigravity".to_owned()) });
+        let view = if is_antigravity { &mut self.antigravity_usage } else { &mut self.codex_usage };
+        match result {
+            Ok(id) => { view.in_flight = Some((id, now)); Ok(true) }
+            Err(_) => { view.error = Some(format!("{label} quota request could not be sent; retrying automatically.")); Ok(false) }
         }
     }
     pub fn report_error(&mut self, error: anyhow::Error) {
         if error.is::<net::ConnectionUnavailable>() { self.transport_error = Some(error.to_string()); }
         else { self.notice = Some(error.to_string().into()); }
     }
-    fn record_sync_error(&mut self, detail: String, connection: bool, scope:Option<String>) {
-        if connection { self.transport_error = Some(detail); }
-        else { self.sync_error = Some(detail.clone());self.sync_error_scope=scope;self.notice = Some(detail.into()); }
-    }
     fn report_sync_error(&mut self, error: anyhow::Error, scope: Option<String>) {
-        let connection = tau_net::quic::is_connection_error(&error);
-        self.record_sync_error(format!("{error:#}"), connection, scope);
+        let detail = format!("{error:#}");
+        if tau_net::quic::is_connection_error(&error) { self.transport_error = Some(detail); }
+        else { self.sync_error = Some(detail.clone()); self.sync_error_scope = scope; self.notice = Some(detail.into()); }
     }
     pub fn diagnostics(&self) -> String {
         let n = &self.native_metrics;
@@ -728,7 +724,7 @@ impl Controller {
         self.sync_error_scope = None;
         self.remote.clear()?;
         self.sync_plan = Default::default();
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         self.copy = None;
         self.catalog = None;
         self.receipt_inflight = None;
@@ -752,7 +748,7 @@ impl Controller {
     }
     pub fn forget_control(&mut self,id:&str)->Result<()> {
         let mut account=self.account.clone();account.pending_controls.remove(id);
-        self.commit_account(account)?;self.requests.remove(id);self.project_deletions.remove(id);Ok(())
+        self.commit_account(account)?;self.requests.remove(id);Ok(())
     }
     fn reconcile_controls(&mut self)->Result<()> {
         if self.epoch.is_none() || self.control_check.is_some_and(|at|at.elapsed()<std::time::Duration::from_secs(2)) {return Ok(());}
@@ -765,26 +761,15 @@ impl Controller {
         }
         self.control_cursor=(start+4)%ids.len();Ok(())
     }
-    pub fn control(&mut self,command:ClientCommand)->Result<()> {self.control_id(command).map(|_|())}
-    fn control_id(&mut self, command: ClientCommand) -> Result<String> {
+    pub fn control(&mut self, command: ClientCommand) -> Result<()> {
         let epoch = self.epoch.ok_or_else(|| anyhow::Error::from(net::ConnectionUnavailable))?;
         let session = match &command {
-            ClientCommand::Prompt { session_id, text, .. } if text.starts_with('/') => {
-                session_id.clone()
-            }
-            ClientCommand::QueueControl { session_id, .. }
-            | ClientCommand::Abort { session_id } => session_id.clone(),
+            ClientCommand::Prompt { session_id, text, .. } if text.starts_with('/') => session_id.clone(),
+            ClientCommand::QueueControl { session_id, .. } | ClientCommand::Abort { session_id } => session_id.clone(),
             _ => anyhow::bail!("Not a durable control"),
         };
-        let request = ClientRequest {
-            id: uuid::Uuid::new_v4().to_string(),
-            command,
-        };
-        let chat = self
-            .chats
-            .get_mut(&session)
-            .ok_or_else(|| anyhow::anyhow!("Chat has not loaded"))?;
-        let mut local = chat.local.clone();
+        let request = ClientRequest { id: uuid::Uuid::new_v4().to_string(), command };
+        let mut local = self.chats.get(&session).ok_or_else(|| anyhow::anyhow!("Chat has not loaded"))?.local.clone();
         local.pending.push(Pending {
             request: request.clone(),
             started_at_ms: crate::clock::now_ms(),
@@ -800,16 +785,12 @@ impl Controller {
             status: Delivery::Sending,
             detail: None,
         });
-        self.store.save_chat(&self.identity, &session, &local)?;
-        chat.local = local;chat.reconcile();
-        self.requests.insert(request.id.clone(),request.command.clone());
-        if let Err(error) = self.network.as_ref().unwrap().send(Command::Request {
-            epoch,
-            request: request.clone(),
-        }) {
+        self.commit_chat(&session, local)?;
+        self.requests.insert(request.id.clone(), request.command.clone());
+        if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {
             self.not_sent(&request.id, &error.to_string(), true)?;
         }
-        Ok(request.id)
+        Ok(())
     }
     pub fn retry_pending(&mut self, id: &str) -> Result<()> {
         let session = self.account.selected.clone().context("Select a chat")?;
@@ -820,8 +801,7 @@ impl Controller {
         ensure!(matches!(pending.status, Delivery::Rejected | Delivery::Unconfirmed), "This message is already being delivered");
         pending.status = Delivery::WaitingForConnection;
         pending.detail = None;
-        self.store.save_chat(&self.identity, &session, &local)?;
-        self.chats.get_mut(&session).unwrap().local = local;self.chats.get_mut(&session).unwrap().reconcile();
+        self.commit_chat(&session, local)?;
         self.send_waiting(&session)
     }
     pub fn restore_pending(&mut self, id: &str) -> Result<()> {
@@ -846,12 +826,16 @@ impl Controller {
     }
     pub fn dismiss_pending(&mut self, id: &str) -> Result<()> {
         let session = self.selected_id()?;
-        let mut replacement=self.chats[&session].local.clone();
-        let files=replacement.pending.iter().find(|p|p.request.id==id).map(|p|p.files.clone()).unwrap_or_default();
-        replacement.pending.retain(|p|p.request.id!=id);
-        self.store.save_chat(&self.identity,&session,&replacement)?;
-        self.chats.get_mut(&session).unwrap().local=replacement;self.chats.get_mut(&session).unwrap().reconcile();
-        for file in files {let chat=&self.chats[&session].local;if !chat.files.iter().chain(chat.pending.iter().flat_map(|p|&p.files)).any(|f|f.id==file.id) {self.store.discard_import(&self.identity,&session,&file)?;}}
+        let mut replacement = self.chats[&session].local.clone();
+        let files = replacement.pending.iter().find(|p| p.request.id == id).map(|p| p.files.clone()).unwrap_or_default();
+        replacement.pending.retain(|p| p.request.id != id);
+        self.commit_chat(&session, replacement)?;
+        for file in files {
+            let chat = &self.chats[&session].local;
+            if !chat.files.iter().chain(chat.pending.iter().flat_map(|p| &p.files)).any(|f| f.id == file.id) {
+                self.store.discard_import(&self.identity, &session, &file)?;
+            }
+        }
         Ok(())
     }
     pub fn is_draft(&self, id: &str) -> bool {
@@ -918,7 +902,7 @@ impl Controller {
         )
     }
     pub fn new_chat(&mut self) -> Result<()> {
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         self.warm_model_catalog();
         if let Some(id) = self.account.draft_chat.clone() {
             self.ensure_chat(&id)?;
@@ -957,14 +941,17 @@ impl Controller {
             detail:None, context_usage:None, model, thinking_level:None, cwd,
             parent_id:None, created_at_ms:at, updated_at_ms:0, head_seq:0 }
     }
-    pub fn delete_draft(&mut self, id: &str) -> Result<()> {
-        ensure!(self.is_draft(id), "Chat is not a local draft");
+    fn finish_local_chat_removal(&mut self, id: &str) -> Result<()> {
         self.purge_local_chat(id)?;
-        self.account.draft_chat = None;
         self.sort_projects();
         self.save_account()?;
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         Ok(())
+    }
+    pub fn delete_draft(&mut self, id: &str) -> Result<()> {
+        ensure!(self.is_draft(id), "Chat is not a local draft");
+        self.account.draft_chat = None;
+        self.finish_local_chat_removal(id)
     }
     pub fn move_draft(&mut self, id: &str, project_id: String) -> Result<()> {
         ensure!(self.is_draft(id), "Chat is not a local draft");
@@ -984,19 +971,14 @@ impl Controller {
             let file=self.store.import(&self.identity,&target,&original.path,Some(&original.name))?;
             if original.hash.as_ref().is_some_and(|hash|file.hash.as_ref()!=Some(hash)) {let _=self.store.discard_import(&self.identity,&target,&file);anyhow::bail!("Original attachment changed; recovery draft was not sent");}
             let mut chat=self.chats[&target].local.clone();chat.files.push(file.clone());
-            if let Err(e)=self.store.save_chat(&self.identity,&target,&chat) {let _=self.store.discard_import(&self.identity,&target,&file);return Err(e);}
-            self.chats.get_mut(&target).unwrap().local=chat;self.chats.get_mut(&target).unwrap().reconcile();
+            if let Err(e)=self.commit_chat(&target, chat) {let _=self.store.discard_import(&self.identity,&target,&file);return Err(e);}
         }
         self.notice=Some("Copied only the draft and its files. Original intents remain in local recovery. Inspect before explicitly sending.".into());Ok(())
     }
     pub fn forget_missing_chat(&mut self,id:&str)->Result<()> {
         ensure!(self.account.missing_chats.contains(id),"Refusing to forget a live source chat locally");
-        self.purge_local_chat(id)?;
         self.account.missing_chats.remove(id);
-        self.sort_projects();
-        self.save_account()?;
-        self.plan_dirty.set(true);
-        Ok(())
+        self.finish_local_chat_removal(id)
     }
     fn send_waiting(&mut self, session: &str) -> Result<()> {
         let Some(epoch) = self.epoch else { return Ok(()); };
@@ -1030,13 +1012,11 @@ impl Controller {
                 }
                 break;
             }
-            let chat = self.chats.get_mut(session).unwrap();
-            let mut local = chat.local.clone();
+            let mut local = self.chats[session].local.clone();
             if let Some(saved) = local.pending.iter_mut().find(|saved| saved.request.id == p.request.id) {
-                saved.status = if p.files.is_empty() {Delivery::Sending} else {Delivery::Preparing};
+                saved.status = if p.files.is_empty() { Delivery::Sending } else { Delivery::Preparing };
             }
-            self.store.save_chat(&self.identity, session, &local)?;
-            chat.local = local;chat.reconcile();
+            self.commit_chat(session, local)?;
             let command = if p.files.is_empty() { Command::Request {epoch, request:p.request.clone()} }
                 else { Command::Upload {epoch, id:p.request.id.clone(), session:session.into(), text:p.text.clone(), files:p.files.clone()} };
             if let Err(error) = self.network.as_ref().unwrap().send(command) { self.not_sent(&p.request.id, &error.to_string(), true)?; }
@@ -1171,9 +1151,7 @@ impl Controller {
             .send(Command::CancelDownload(key.into()))
     }
     fn not_sent(&mut self, id: &str, detail: &str, retryable: bool) -> Result<()> {
-        if self.codex_usage.complete(id,None,Some(format!("Codex quota request could not be sent: {detail}")))
-            || self.antigravity_usage.complete(id,None,Some(format!("Antigravity quota request could not be sent: {detail}"))) {return Ok(());}
-        self.project_deletions.remove(id);
+        if self.complete_usage_error(id, |label| format!("{label} quota request could not be sent: {detail}")) { return Ok(()); }
         let mut retrying = false;
         if self.receipt_inflight.as_ref().is_some_and(|(request,_,_,_)|request==id) {let (_,session,ids,_)=self.receipt_inflight.take().unwrap();self.receipt_queue.push_back((session,ids));}
         for (session, chat) in &mut self.chats {
@@ -1267,23 +1245,29 @@ impl Controller {
         for scope in scopes {
             if self.sync_error_scope.as_deref()==Some(scope.as_str()) {self.sync_error=None;self.sync_error_scope=None;}
             changed |= self.transport_error.take().is_some() || self.account.selected.as_ref()==Some(&scope);
-            self.plan_dirty.set(true);
+            self.plan_dirty = true;
             if self.chats.get(&scope).is_some_and(|chat| !chat.feed.generation.is_empty() || !chat.local.pending.is_empty())
                 || self.account.selected.as_ref() == Some(&scope)
             {
-                if let Err(error) = self.refresh_blocks(&scope) { self.report_error(error); }
+                let res = (|| -> Result<()> {
+                    if self.chats.contains_key(&scope) && let Some(view) = self.remote.snapshot(&scope)? {
+                        let chat = self.chats.get_mut(&scope).context("Unknown cached chat")?;
+                        let delivered = chat.feed.native_view(view)?;
+                        chat.feed.synchronized = chat.feed.queue.available && self.remote.is_synced(&scope);
+                        chat.feed.opening = false;
+                        let before = chat.local.pending.len();
+                        chat.local.reconcile(&chat.feed.queue, &delivered);
+                        chat.reconcile();
+                        if chat.local.pending.len() != before { self.store.save_chat(&self.identity, &scope, &chat.local)?; }
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = res { self.report_error(error); }
             }
         }
         changed
     }
-    fn refresh_blocks(&mut self, scope: &str) -> Result<()> {
-        self.plan_dirty.set(true);
-        if self.chats.contains_key(scope) && let Some(view) = self.remote.snapshot(scope)? {
-            self.apply_snapshot(scope, view, true)?;
-        }
-        Ok(())
-    }
-    pub fn cancel_copy(&mut self) { self.copy = None; self.copied = None; self.plan_dirty.set(true); }
+    pub fn cancel_copy(&mut self) { self.copy = None; self.copied = None; self.plan_dirty = true; }
     pub fn copy_details(&mut self, scope: &str, ids: Vec<String>) -> Result<()> {
         self.cancel_copy();
         ensure!(self.chats.contains_key(scope), "Unknown chat");
@@ -1333,7 +1317,7 @@ impl Controller {
         }
     }
     fn watch_blocks(&mut self) -> Result<()> {
-        if !self.plan_dirty.replace(false) { return Ok(()); }
+        if !std::mem::replace(&mut self.plan_dirty, false) { return Ok(()); }
         if self.copy.as_ref().is_some_and(|(scope, _)| self.account.selected.as_ref() != Some(scope)) { self.cancel_copy(); }
         let mut bodies = Vec::new();
         if let Some((scope, ids)) = &self.copy && let Some(chat) = self.chats.get(scope) {
@@ -1349,7 +1333,7 @@ impl Controller {
         if let Some(id) = &active_id {
             self.ensure_chat(id)?;
             if let Some(chat) = self.chats.get(id) {
-                let expanded = crate::feed::expanded_details(&chat.feed.events.values().cloned().collect::<Vec<_>>(), &chat.local);
+                let expanded = chat.feed.expanded_details(&chat.local);
                 for event in chat.feed.events.values().filter(|e| e.body_bytes.is_some()) {
                     if !crate::feed::is_detail_event(event) || expanded.contains(&event.id) {
                         bodies.push((id.clone(), event.id.clone()));
@@ -1366,7 +1350,7 @@ impl Controller {
         let next = crate::replica::SyncPlan { active, background, bodies };
         if next != self.sync_plan && let Some(network) = &self.network {
             if let Err(error) = network.sync_plan(next.clone()) {
-                self.plan_dirty.set(true);
+                self.plan_dirty = true;
                 return Err(error);
             }
             self.sync_plan = next;
@@ -1378,15 +1362,7 @@ impl Controller {
     fn bind_source(&mut self,lineage:String)->Result<()> {
         self.epoch=None;
         if self.store.adopt_source(&self.identity,&lineage)? {
-            self.account=self.store.get(&self.identity,"account")?;
-            self.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
-            self.model_preferences=self.store.get(&self.identity,"quick-models")?;
-            self.model_catalog=Default::default();
-            self.model_catalog_revision=None;
-            self.local_activity=self.store.chat_activity(&self.identity)?;
-            self.saved_downloads.clear();self.downloads.clear();self.chats.clear();
-            self.sort_sessions();
-            if let Some(id)=self.account.selected.clone() {self.ensure_chat(&id)?;}
+            self.reload_identity_state()?;
             self.notice=Some("Local work for this remote was restored under its URL-only connection identity.".into());
         }
         if self.store.bind_source(&self.identity,&lineage)? {
@@ -1427,7 +1403,7 @@ impl Controller {
                 self.connection = "Connected".into();
                 self.transport_error = None;
                 self.health.connected_at(at);
-                self.plan_dirty.set(true);
+                self.plan_dirty = true;
                 for id in self.store.work_chats(&self.identity, true)? { self.ensure_chat(&id)?; }
                 self.request(ClientCommand::ListSessions)?;
                 self.warm_model_catalog();
@@ -1444,9 +1420,8 @@ impl Controller {
                 self.antigravity_usage.offline();
                 self.connection = detail;
                 self.health.disconnected(fatal);
-                self.plan_dirty.set(true);
+                self.plan_dirty = true;
                 self.requests.clear();
-                self.project_deletions.clear();
                 for (session, chat) in &mut self.chats {
                     chat.feed.synchronized = false;
                     chat.feed.loading = false;
@@ -1541,7 +1516,7 @@ impl Controller {
         self.save_account()
     }
     pub fn install_sessions(&mut self, mut sessions: Vec<SessionSummary>) -> Result<()> {
-        self.plan_dirty.set(true);
+        self.plan_dirty = true;
         let draft_id = self.account.draft_chat.clone();
         let draft_summary = draft_id.as_ref().and_then(|id| self.account.sessions.iter().find(|s| &s.id == id)).cloned();
         let confirmed_draft = draft_id.as_ref().is_some_and(|id| sessions.iter().any(|s| &s.id == id));
@@ -1617,7 +1592,6 @@ impl Controller {
                     if let Some(response)=response {
                         ensure!(matches!(response.as_ref(),ServerMessage::Response {request_id,..} if request_id==&operation_id),"Operation receipt has a different identity");
                         self.requests.insert(operation_id.clone(),saved.request.command);
-                        if !saved.deleted_chats.is_empty() {self.project_deletions.insert(operation_id.clone(),saved.deleted_chats);}
                         self.message(*response)?;
                     } else if !registered {
                         self.account.pending_controls.get_mut(&operation_id).unwrap().blocked=true;
@@ -1634,7 +1608,7 @@ impl Controller {
                         chat.reconcile();self.store.save_chat(&self.identity,session,&chat.local)?;
                     }
                 }
-            }, // Owned by the network block service.
+            }
             ServerMessage::Receipts {session_id,reports} => {
                 if self.receipt_inflight.as_ref().is_some_and(|(_,session,ids,_)|session==&session_id && ids.iter().all(|id|reports.iter().any(|r|&r.id==id))) {self.receipt_inflight=None;}
                 self.ensure_chat(&session_id)?;
@@ -1694,7 +1668,7 @@ impl Controller {
                 ensure!(catalog.projects.len()+projects.len()<=128,"Topic catalogue exceeds its limit");
                 catalog.projects.extend(projects);
                 if let Some(after)=next {self.request(ClientCommand::ListPage {catalog_id,projects:true,after:Some(after),revision})?;}
-                else {catalog.projects_done=true;let mut projects=std::mem::take(&mut catalog.projects);projects.sort_by_key(|p|p.id!=GENERAL_PROJECT_ID);self.install_projects(projects)?;}
+                else {catalog.projects_done=true;let projects=std::mem::take(&mut catalog.projects);self.install_projects(projects)?;}
             }
             ServerMessage::SessionState {
                 session_id,revision,restore_review,
@@ -1703,7 +1677,7 @@ impl Controller {
                 detail,
             } => {
                 if self.state_versions.get(&session_id).is_some_and(|old|old.0>revision) {return Ok(());}
-                self.plan_dirty.set(true);
+                self.plan_dirty = true;
                 // Keep a settling run subscribed until its final body/queue
                 // catches up, even if it was never opened on this device.
                 if status==SessionStatus::Running || self.state_versions.get(&session_id).is_some_and(|old|old.1==SessionStatus::Running) {
@@ -1732,7 +1706,7 @@ impl Controller {
                 if self.account.selected.as_ref() == Some(&session_id) { self.codex_login_required = Some(session_id); }
             }
             ServerMessage::CodexLogin { request_id, login } => {
-                if matches!(self.requests.remove(&request_id), Some(ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. })) {
+                if self.requests.remove(&request_id).as_ref().is_some_and(Self::is_codex_login) {
                     if login == CodexLogin::Complete { self.codex_usage.clear(); self.model_catalog_attempt = None; self.warm_model_catalog(); }
                     self.codex_login_result = Some((request_id, Ok(login)));
                 }
@@ -1755,7 +1729,7 @@ impl Controller {
                         self.remote.mark_unsynced(&id);
                         self.requests.retain(|_,command|!matches!(command,ClientCommand::GetSession {session_id} if session_id==&id));
                         if let Some(chat)=self.chats.get_mut(&id) {chat.feed.synchronized=false; chat.feed.opening=false;}
-                        self.plan_dirty.set(true);
+                        self.plan_dirty = true;
                         if let Some(network) = &self.network { network.wake_sync(); }
                         self.open(&id)?;
                     } else {
@@ -1783,13 +1757,12 @@ impl Controller {
                 error,
                 ..
             } => {
-                if matches!(self.requests.get(&request_id), Some(ClientCommand::StartCodexLogin | ClientCommand::GetCodexLogin { .. } | ClientCommand::CancelCodexLogin { .. })) {
+                if self.requests.get(&request_id).is_some_and(Self::is_codex_login) {
                     self.requests.remove(&request_id);
                     self.codex_login_result = Some((request_id, Err(error.unwrap_or_else(|| "Codex sign-in unavailable".into()))));
                     return Ok(());
                 }
-                if self.codex_usage.complete(&request_id,None,Some(error.clone().unwrap_or_else(||"Codex quota unavailable".into())))
-                    || self.antigravity_usage.complete(&request_id,None,Some(error.clone().unwrap_or_else(||"Antigravity quota unavailable".into()))) {return Ok(());}
+                if self.complete_usage_error(&request_id, |label| error.clone().unwrap_or_else(|| format!("{label} quota unavailable"))) { return Ok(()); }
                 if let Some(notice) = notice {
                     self.notice = Some(notice.into());
                 }
@@ -1824,7 +1797,7 @@ impl Controller {
                 let draft_create = self.is_draft(&request_id);
                 let command = self.requests.remove(&request_id).or_else(||self.account.pending_controls.get(&request_id).map(|saved|saved.request.command.clone()));
                 if let Some(ClientCommand::GetSession {session_id}) = &command && let Some(chat) = self.chats.get_mut(session_id) { chat.feed.opening = false; }
-                if let Some(deleted) = self.project_deletions.remove(&request_id) && ok && !uncertain {
+                if ok && !uncertain && let Some(deleted) = self.account.pending_controls.get(&request_id).filter(|s| !s.deleted_chats.is_empty()).map(|s| s.deleted_chats.clone()) {
                     for id in deleted { self.purge_local_chat(&id)?; }
                     self.sort_projects();
                     self.save_account()?;
@@ -1834,7 +1807,7 @@ impl Controller {
                 }
                 if ok && !uncertain && let Some(id) = session_id.as_deref().filter(|id| self.is_draft(id)) {
                     self.account.draft_chat = None;
-                    self.plan_dirty.set(true);
+                    self.plan_dirty = true;
                     self.save_account()?;
                     if self.epoch.is_some() {
                         self.open(id)?;

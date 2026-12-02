@@ -1,7 +1,6 @@
 use anyhow::Result;
 use std::{
     backtrace::Backtrace,
-    fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, atomic::{AtomicBool, Ordering}},
@@ -82,27 +81,17 @@ fn record(root: &Path, exception_class: &str, detail: &str, location: Option<(&s
         selection_range: None,
         causes: vec![],
     };
-    let mut encoded = match serde_json::to_vec(&report) {
-        Ok(encoded) => encoded,
-        Err(error) => {
-            eprintln!("Tau could not encode its crash report: {error}");
+    let encoded = loop {
+        let encoded = match serde_json::to_vec(&report) {
+            Ok(encoded) => encoded,
+            Err(error) => { eprintln!("Tau could not encode its crash report: {error}"); return; }
+        };
+        if encoded.len() < MAX_CRASH_BYTES { break encoded; }
+        if report.stack.pop().is_none() {
+            eprintln!("Tau crash report headers exceed {MAX_CRASH_BYTES} bytes");
             return;
         }
     };
-    while encoded.len() >= MAX_CRASH_BYTES && !report.stack.is_empty() {
-        report.stack.pop();
-        encoded = match serde_json::to_vec(&report) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                eprintln!("Tau could not encode its crash report: {error}");
-                return;
-            }
-        };
-    }
-    if encoded.len() >= MAX_CRASH_BYTES {
-        eprintln!("Tau crash report headers exceed {MAX_CRASH_BYTES} bytes");
-        return;
-    }
     let pending = root.join(PENDING_REPORT);
     if !pending.exists() && let Err(error) = write_atomic(&pending, &encoded, false) {
         eprintln!("Tau could not save {PENDING_REPORT}: {error}");
@@ -157,41 +146,17 @@ fn crash_frames(backtrace: &str, location: Option<(&str, u32)>) -> Vec<CrashFram
 
 fn write_atomic(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary = parent.join(format!(".{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(), uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        if replace {
-            #[cfg(unix)]
-            std::fs::rename(&temporary, path)?;
-            #[cfg(not(unix))]
-            {
-                match std::fs::remove_file(path) { Ok(()) => {}, Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}, Err(error) => return Err(error) }
-                std::fs::rename(&temporary, path)?;
-            }
-        } else {
-            match std::fs::hard_link(&temporary, path) {
-                Ok(()) => {},
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
-                Err(error) => return Err(error),
-            }
-            std::fs::remove_file(&temporary)?;
-        }
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if temporary.exists() { let _ = std::fs::remove_file(temporary); }
-    result
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    if replace {
+        temp.persist(path).map_err(|e| e.error)?;
+    } else if let Err(err) = temp.persist_noclobber(path) && err.error.kind() != std::io::ErrorKind::AlreadyExists {
+        return Err(err.error);
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 pub(crate) async fn read_pending(root: &Path) -> Option<(CrashReport, Vec<u8>)> {

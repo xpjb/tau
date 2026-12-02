@@ -41,7 +41,6 @@ pub struct Feed {
     pub order: Vec<MessageId>,
     pub messages: HashMap<MessageId, Message>,
     pub generation: String,
-    pub sequence: u64,
     pub events: BTreeMap<u64, Event>,
     by_id: HashMap<String, u64>,
     pub queue: QueueState,
@@ -55,6 +54,14 @@ pub struct Feed {
     pub revision: u64,
 }
 
+fn is_hidden_event(e: &Event) -> bool {
+    e.attachment.is_none()
+        && e.error_message.is_none()
+        && !e.is_error
+        && (e.kind == EventKind::Hidden
+            || matches!(e.kind, EventKind::Thinking | EventKind::Text) && e.text.is_empty() && e.body_bytes.is_none())
+}
+
 impl Feed {
     /// Install display ownership at the model boundary, without retiring intent
     /// or executing anything. Receipt/content evidence remains in LocalChat.
@@ -65,9 +72,7 @@ impl Feed {
         let mut requests = HashSet::new();
         let mut insert = |id: MessageId, message: Message| { order.push(id); messages.insert(order.last().unwrap().clone(), message); };
         for e in self.events.values() {
-            if e.attachment.is_none() && e.error_message.is_none() && !e.is_error
-                && (e.kind == EventKind::Hidden || matches!(e.kind, EventKind::Thinking | EventKind::Text)
-                    && e.text.is_empty() && e.body_bytes.is_none()) { continue; }
+            if is_hidden_event(e) { continue; }
             if e.attachment.is_none() && e.role == EventRole::Tool && self.parents.contains_key(&e.id) { continue; }
             let request = e.origin.request_id.as_deref()
                 .filter(|_| e.role == EventRole::User && e.kind == EventKind::Text && e.attachment.is_none());
@@ -100,10 +105,6 @@ impl Feed {
                 event: None, queue: Some(q.request_id.clone()), intent: pending.map(|p| p.request.id.clone()),
                 body: editing.map_or_else(|| MessageBody::Queue(q.request_id.clone()), |p| MessageBody::Local(p.request.id.clone())),
             });
-        }
-        self.children.clear();
-        for e in self.events.values() {
-            if let Some(parent) = self.parents.get(&e.id) { self.children.entry(parent.clone()).or_default().push(e.id.clone()); }
         }
         self.order = order;
         self.messages = messages;
@@ -176,25 +177,42 @@ impl Feed {
             .collect();
         self.events.clear();
         self.by_id.clear();
+        self.children.clear();
         self.loading = false;
         self.synchronized = true;
         self.block_states = view.states;
         self.parents = view.parents;
         for event in view.events {
+            if let Some(parent) = self.parents.get(&event.id) {
+                self.children.entry(parent.clone()).or_default().push(event.id.clone());
+            }
             self.by_id.insert(event.id.clone(), event.order);
             self.events.insert(event.order, event);
         }
         self.generation = view.generation;
-        self.sequence = view.sequence;
         self.before = view.before;
         self.queue = view.queue;
         self.revision += 1;
         Ok(delivered)
     }
+
+    /// The same disclosure grouping used by rendering, operating on root headers only.
+    pub(crate) fn expanded_details(&self, local: &LocalChat) -> HashSet<String> {
+        let visible: Vec<&Event> = self.events.values().filter(|e| !is_hidden_event(e)).collect();
+        let mut open = HashSet::new();
+        let mut i = 0;
+        while i < visible.len() {
+            if !is_detail_event(visible[i]) { i += 1; continue; }
+            let start = i;
+            while i < visible.len() && is_detail_event(visible[i]) { i += 1; }
+            let group = &visible[start..i];
+            if detail_group_state(group, local).1 { open.extend(group.iter().map(|e| e.id.clone())); }
+        }
+        open
+    }
 }
 
 use crate::store::LocalChat;
-
 
 pub(crate) fn is_detail_event(event: &Event) -> bool {
     event.attachment.is_none()
@@ -207,23 +225,6 @@ pub(crate) fn detail_group_state(group: &[&Event], local: &LocalChat) -> (String
         .unwrap_or_else(||format!("details:{}",group[0].id));
     let open = local.expansion.get(&key).copied().unwrap_or_else(||group.iter().any(|e|local.expanded.contains(&e.id)));
     (key,open)
-}
-
-/// The same disclosure grouping used by rendering, operating on root headers only.
-pub(crate) fn expanded_details(events: &[Event], local: &LocalChat) -> HashSet<String> {
-    let visible = events.iter().filter(|e| {
-        let empty = e.attachment.is_none() && e.error_message.is_none() && !e.is_error &&
-            (e.kind == EventKind::Hidden || matches!(e.kind,EventKind::Thinking|EventKind::Text) && e.text.is_empty());
-        !empty
-    }).collect::<Vec<_>>();
-    let mut open = HashSet::new(); let mut i=0;
-    while i < visible.len() {
-        if !is_detail_event(visible[i]) {i+=1;continue;}
-        let start=i; while i<visible.len() && is_detail_event(visible[i]) {i+=1;}
-        let group=&visible[start..i];
-        if detail_group_state(group,local).1 {open.extend(group.iter().map(|e|e.id.clone()));}
-    }
-    open
 }
 
 pub(crate) fn message_text(event: &Event) -> String {
