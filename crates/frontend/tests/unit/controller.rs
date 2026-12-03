@@ -239,3 +239,34 @@ fn prompt_response_does_not_unsync_or_drop_live_assistant_events() {
     assert!(c.selected().unwrap().local.pending.is_empty());
     assert!(c.selected().unwrap().feed.events.values().any(|e| e.id == "u1"));
 }
+
+#[test]
+fn download_rate_uses_sliding_window_instead_of_bursty_100ms_spikes() {
+    use std::time::{Duration, Instant};
+    let path = PathBuf::from("/tmp/file.bin");
+    let start = Instant::now();
+    let status = |transferred: u64, done: bool| TransferStatus {
+        transferred, total: 10_000_000, network_bytes: transferred, done, failure: None,
+    };
+    let mut dl = Download::new(status(0, false), path.clone());
+    dl.samples.clear();
+    dl.samples.push_back((start, 0));
+
+    // Alternating 16 KB and 350 KB bursts every 100 ms (average 1.83 MB/s).
+    let mut total = 0u64;
+    let mut rates = Vec::new();
+    for step in 1..=25u64 {
+        total += if step % 2 == 1 { 16_000 } else { 350_000 };
+        dl.update(status(total, false), path.clone(), start + Duration::from_millis(step * 100));
+        if step >= 15 {
+            rates.push(dl.bytes_per_second.unwrap());
+        }
+    }
+    let min = *rates.iter().min().unwrap();
+    let max = *rates.iter().max().unwrap();
+    assert!(min > 1_500_000 && max < 2_200_000, "expected steady ~1.83 MB/s window, got min={min} max={max}");
+
+    // Stalling for >2 s drops the rate cleanly to None.
+    dl.update(status(total, false), path.clone(), start + Duration::from_millis(4_600));
+    assert_eq!(dl.bytes_per_second, None);
+}

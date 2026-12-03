@@ -15,27 +15,39 @@ pub struct Download {
     pub status: tau_net::TransferStatus,
     pub path: PathBuf,
     pub bytes_per_second: Option<u64>,
-    last_progress: Option<(std::time::Instant, u64)>,
+    samples: std::collections::VecDeque<(std::time::Instant, u64)>,
 }
 impl Download {
     pub fn new(status: tau_net::TransferStatus, path: PathBuf) -> Self {
-        let last_progress = (!status.done).then(|| (std::time::Instant::now(), status.transferred));
-        Self { status, path, bytes_per_second: None, last_progress }
+        let mut samples = std::collections::VecDeque::new();
+        if !status.done {
+            samples.push_back((std::time::Instant::now(), status.transferred));
+        }
+        Self { status, path, bytes_per_second: None, samples }
     }
-    fn update(&mut self, status: tau_net::TransferStatus, path: PathBuf) {
-        let now = std::time::Instant::now();
+    fn update(&mut self, status: tau_net::TransferStatus, path: PathBuf, now: std::time::Instant) {
         if status.done || self.path != path || status.transferred < self.status.transferred {
             self.bytes_per_second = None;
-            self.last_progress = None;
-        } else if let Some((at, bytes)) = self.last_progress {
-            let elapsed = now.duration_since(at);
-            if elapsed >= std::time::Duration::from_millis(100) {
-                self.bytes_per_second = (status.transferred > bytes).then(||
-                    (u128::from(status.transferred - bytes) * 1000 / elapsed.as_millis().max(1)).min(u128::from(u64::MAX)) as u64);
+            self.samples.clear();
+            if !status.done {
+                self.samples.push_back((now, status.transferred));
             }
-        }
-        if !status.done && (self.last_progress.is_none() || now.duration_since(self.last_progress.unwrap().0) >= std::time::Duration::from_millis(100)) {
-            self.last_progress = Some((now, status.transferred));
+        } else {
+            if self.samples.back().is_none_or(|&(at, _)| now.saturating_duration_since(at) >= std::time::Duration::from_millis(100)) {
+                self.samples.push_back((now, status.transferred));
+            }
+            while self.samples.len() > 2
+                && now.saturating_duration_since(self.samples[1].0) >= std::time::Duration::from_secs(2)
+            {
+                self.samples.pop_front();
+            }
+            if let Some(&(at, bytes)) = self.samples.front() {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed >= std::time::Duration::from_millis(250) {
+                    self.bytes_per_second = (status.transferred > bytes).then(||
+                        (u128::from(status.transferred - bytes) * 1000 / elapsed.as_millis().max(1)).min(u128::from(u64::MAX)) as u64);
+                }
+            }
         }
         self.status = status;
         self.path = path;
@@ -1114,6 +1126,7 @@ impl Controller {
                 download.update(
                     tau_net::TransferStatus { transferred: size, total: size, network_bytes: download.status.network_bytes, done: true, failure: None },
                     path.clone(),
+                    std::time::Instant::now(),
                 );
             }
             return Ok(path);
@@ -1486,7 +1499,7 @@ impl Controller {
             }
             net::Event::Download { key, status, path } => {
                 if let Some(download) = self.downloads.get_mut(&key) {
-                    download.update(status, path);
+                    download.update(status, path, std::time::Instant::now());
                 } else {
                     self.downloads.insert(key, Download::new(status, path));
                 }
