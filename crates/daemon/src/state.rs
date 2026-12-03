@@ -707,6 +707,9 @@ impl StateStore {
         let response=serde_json::to_string(response)?;
         self.access(move |db| {ensure!(db.execute("UPDATE operations SET response=?2 WHERE id=?1 AND response IS NULL",params![id,response])?==1,"Operation ownership changed");Ok(())}).await
     }
+    pub(crate) async fn release_operation(&self,id:String)->Result<()> {
+        self.access(move |db| {db.execute("DELETE FROM operations WHERE id=?1 AND response IS NULL",params![id])?;Ok(())}).await
+    }
     pub(crate) async fn operation_outcome(&self,id:&str)->Result<ServerMessage> {
         ensure!(!id.is_empty() && id.len()<=128,"Invalid operation ID");let id=id.to_owned();
         self.read(move |db| {

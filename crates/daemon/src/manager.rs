@@ -285,12 +285,17 @@ impl AgentManager {
             creation.cwd.as_deref(),
             uuid::Uuid::parse_str(request_id).ok().as_ref().map(|_| request_id),
         ).await;
-        let response = match &result {
-            Ok(id) => ServerMessage::success(request_id.into(), Some(id.clone()), None),
-            Err(error) => ServerMessage::failure(request_id.into(), error.to_string()),
-        };
-        self.inner.state.finish_operation(request_id.into(), &response).await
-            .map_err(|error| crate::state::UncertainOutcome(format!("Creation outcome could not be saved: {error}")))?;
+        match &result {
+            Ok(id) => {
+                let response = ServerMessage::success(request_id.into(), Some(id.clone()), None);
+                self.inner.state.finish_operation(request_id.into(), &response).await
+                    .map_err(|error| crate::state::UncertainOutcome(format!("Creation outcome could not be saved: {error}")))?;
+            }
+            Err(_) => {
+                self.inner.state.release_operation(request_id.into()).await
+                    .map_err(|error| crate::state::UncertainOutcome(format!("Creation reservation could not be released: {error}")))?;
+            }
+        }
         result
     }
     pub async fn session_cwd(&self, id: &str) -> std::path::PathBuf {
@@ -331,9 +336,19 @@ impl AgentManager {
                     let p = std::path::Path::new(raw);
                     if p.is_absolute() { p.to_path_buf() } else { self.inner.config.cwd.join(p) }
                 };
-                let meta = std::fs::metadata(&expanded)
-                    .with_context(|| format!("Working directory {} is unavailable", expanded.display()))?;
-                anyhow::ensure!(meta.is_dir(), "Working directory {} is not a directory", expanded.display());
+                match std::fs::metadata(&expanded) {
+                    Ok(meta) => {
+                        anyhow::ensure!(meta.is_dir(), "Working directory {} is not a directory", expanded.display());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir_all(&expanded)
+                            .with_context(|| format!("Working directory {} could not be created", expanded.display()))?;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("Working directory {} is unavailable", expanded.display()));
+                    }
+                }
                 let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
                 let utf8 = canonical.to_str().context("Working directory must be valid UTF-8")?.to_owned();
                 Some(utf8)

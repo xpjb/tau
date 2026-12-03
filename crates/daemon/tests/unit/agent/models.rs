@@ -85,15 +85,54 @@ async fn creation_sets_custom_title_and_working_directory_and_rejects_invalid_cw
     manager.title_after_prompt(&id, "different prompt").await;
     assert_eq!(manager.inner.state.get(&id).await.unwrap().unwrap().title, "Release Checklist");
 
-    // Missing working directory is rejected cleanly.
-    let bad_id = uuid::Uuid::new_v4().to_string();
-    let bad = ChatCreation {
+    // Missing working directory is created automatically (including parents).
+    let auto_id = uuid::Uuid::new_v4().to_string();
+    let auto_create = ChatCreation {
+        project_id: "general".into(),
+        model: chosen.clone(),
+        title: None,
+        cwd: Some("created-on-demand/nested".into()),
+    };
+    assert_eq!(manager.create_session_operation(&auto_id, &auto_create).await.unwrap(), auto_id);
+    let created_dir = std::fs::canonicalize(root.path().join("created-on-demand/nested")).unwrap();
+    assert!(created_dir.is_dir());
+    assert_eq!(manager.session_cwd(&auto_id).await, created_dir);
+
+    // Non-directory path is rejected cleanly, and the failed draft ID is not
+    // permanently bricked once the path becomes valid (or cwd changes).
+    let blocked = root.path().join("blocked-path");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let retry_id = uuid::Uuid::new_v4().to_string();
+    let retry_create = ChatCreation {
+        project_id: "general".into(),
+        model: chosen.clone(),
+        title: None,
+        cwd: Some("blocked-path".into()),
+    };
+    assert!(manager.create_session_operation(&retry_id, &retry_create).await.is_err());
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(manager.create_session_operation(&retry_id, &retry_create).await.unwrap(), retry_id);
+    assert!(blocked.is_dir());
+
+    // Editing cwd after a failed creation on the same draft ID also succeeds.
+    let edited_blocked = root.path().join("still-a-file");
+    std::fs::write(&edited_blocked, b"file").unwrap();
+    let edited_id = uuid::Uuid::new_v4().to_string();
+    let first_attempt = ChatCreation {
+        project_id: "general".into(),
+        model: chosen.clone(),
+        title: None,
+        cwd: Some("still-a-file".into()),
+    };
+    assert!(manager.create_session_operation(&edited_id, &first_attempt).await.is_err());
+    let second_attempt = ChatCreation {
         project_id: "general".into(),
         model: chosen,
-        title: None,
-        cwd: Some("does-not-exist".into()),
+        title: Some("Recovered".into()),
+        cwd: Some("recovered-dir".into()),
     };
-    assert!(manager.create_session_operation(&bad_id, &bad).await.is_err());
+    assert_eq!(manager.create_session_operation(&edited_id, &second_attempt).await.unwrap(), edited_id);
+    assert_eq!(manager.session_cwd(&edited_id).await, std::fs::canonicalize(root.path().join("recovered-dir")).unwrap());
 
     manager.shutdown().await; server.abort();
 }

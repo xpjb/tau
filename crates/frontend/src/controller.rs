@@ -555,21 +555,16 @@ impl Controller {
                 }
                 anyhow::bail!("Send a message before running slash commands");
             }
-            let summary = self.account.sessions.iter().find(|s| s.id == session).context("Draft chat is missing")?;
-            let model = summary.model.clone().context("Choose a model first")?;
-            let project_id = summary.project_id.clone();
-            let title = (summary.title != "New chat" && !summary.title.trim().is_empty())
-                .then(|| summary.title.trim().to_owned());
-            let cwd = summary.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-            if self.account.last_model.as_ref() != Some(&model) || self.account.last_cwd != cwd {
+            let creation = self.draft_creation(&session)?;
+            if self.account.last_model.as_ref() != Some(&creation.model) || self.account.last_cwd != creation.cwd {
                 let mut account = self.account.clone();
-                account.last_model = Some(model.clone());
-                if cwd.is_some() {
-                    account.last_cwd = cwd.clone();
+                account.last_model = Some(creation.model.clone());
+                if creation.cwd.is_some() {
+                    account.last_cwd = creation.cwd.clone();
                 }
                 self.commit_account(account)?;
             }
-            Some(ChatCreation { project_id, model, title, cwd })
+            Some(creation)
         } else { None };
         let activity = self.next_local_activity();
         let chat = self.chats.get_mut(&session).unwrap();
@@ -804,14 +799,34 @@ impl Controller {
         }
         Ok(())
     }
+    fn draft_creation(&self, session: &str) -> Result<ChatCreation> {
+        let summary = self.account.sessions.iter().find(|s| s.id == session).context("Draft chat is missing")?;
+        let model = summary.model.clone().context("Choose a model first")?;
+        let project_id = summary.project_id.clone();
+        let title = (summary.title != "New chat" && !summary.title.trim().is_empty())
+            .then(|| summary.title.trim().to_owned());
+        let cwd = summary.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        Ok(ChatCreation { project_id, model, title, cwd })
+    }
     pub fn retry_pending(&mut self, id: &str) -> Result<()> {
         let session = self.account.selected.clone().context("Select a chat")?;
         ensure!(!self.account.missing_chats.contains(&session), "Copy this draft to a live chat first");
+        let draft = self.is_draft(&session);
         let mut local = self.chats[&session].local.clone();
         let pending = local.pending.iter_mut().find(|p| p.request.id == id).context("Saved message no longer exists")?;
         ensure!(matches!(pending.request.command, ClientCommand::Prompt { .. }), "Only messages can be retried here");
         ensure!(matches!(pending.status, Delivery::Rejected | Delivery::Unconfirmed), "This message is already being delivered");
-        pending.status = Delivery::WaitingForConnection;
+        if pending.status == Delivery::Rejected {
+            let refreshed = if draft { Some(self.draft_creation(&session)?) } else { None };
+            if let ClientCommand::Prompt { create, .. } = &mut pending.request.command {
+                *create = refreshed;
+            }
+        }
+        pending.status = if draft && !pending.files.is_empty() {
+            Delivery::WaitingForChat
+        } else {
+            Delivery::WaitingForConnection
+        };
         pending.detail = None;
         self.commit_chat(&session, local)?;
         self.send_waiting(&session)

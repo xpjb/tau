@@ -270,3 +270,44 @@ fn download_rate_uses_sliding_window_instead_of_bursty_100ms_spikes() {
     dl.update(status(total, false), path.clone(), start + Duration::from_millis(4_600));
     assert_eq!(dl.bytes_per_second, None);
 }
+
+#[test]
+fn retrying_rejected_draft_prompt_refreshes_creation_from_current_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Store::open(root.path().into()).unwrap(), Arc::new(|| {})).unwrap();
+    c.new_chat().unwrap();
+    let draft_id = c.account.draft_chat.clone().unwrap();
+    c.choose_model(&draft_id, "openai-codex/gpt-5").unwrap();
+    c.set_draft_cwd(&draft_id, "/tmp/bad-cwd").unwrap();
+    c.draft("first try".into()).unwrap();
+    c.send_prompt().unwrap();
+    let req_id = c.selected().unwrap().local.pending[0].request.id.clone();
+
+    c.message(ServerMessage::Response {
+        request_id: req_id.clone(),
+        ok: false,
+        session_id: None,
+        draft: None,
+        disposition: None,
+        uncertain: false,
+        outcome: None,
+        notice: None,
+        error: Some("Working directory /tmp/bad-cwd is unavailable".into()),
+    }).unwrap();
+    assert_eq!(c.selected().unwrap().local.pending[0].status, Delivery::Rejected);
+    assert!(c.quick_start(&draft_id));
+
+    c.set_draft_cwd(&draft_id, "/tmp/fixed-cwd").unwrap();
+    c.set_draft_title(&draft_id, "Fixed Draft").unwrap();
+    c.retry_pending(&req_id).unwrap();
+
+    let pending = &c.selected().unwrap().local.pending[0];
+    assert_eq!(pending.status, Delivery::WaitingForConnection);
+    match &pending.request.command {
+        ClientCommand::Prompt { create: Some(create), .. } => {
+            assert_eq!(create.cwd.as_deref(), Some("/tmp/fixed-cwd"));
+            assert_eq!(create.title.as_deref(), Some("Fixed Draft"));
+        }
+        other => panic!("expected refreshed draft prompt, got {other:?}"),
+    }
+}
