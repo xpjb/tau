@@ -79,7 +79,7 @@ impl App {
         (header, transcript, bottom)
     }
 
-    pub(super) fn navigate_chat(&mut self, id: &str) -> anyhow::Result<()> {
+    pub(in crate::app) fn navigate_chat(&mut self, id: &str) -> anyhow::Result<()> {
         self.save_transcript()?;
         let same = self.controller.account.selected.as_deref() == Some(id);
         let topic = self

@@ -117,6 +117,7 @@ pub struct Controller {
     catalog:Option<Catalog>,state_versions:HashMap<String,(u64,SessionStatus,Option<String>,Option<ContextUsage>)>,
     receipt_queue:std::collections::VecDeque<(String,Vec<String>)>,receipt_inflight:Option<(String,String,Vec<String>,std::time::Instant)>,
     pub restore_reviews:std::collections::HashSet<String>,
+    pub turn_alerts: crate::turn_alerts::TurnAlerts,
     wake: Wake,
 }
 impl Controller {
@@ -168,8 +169,10 @@ impl Controller {
             requests: HashMap::new(),
             retry_after: None,
             receipt_queue:Default::default(),receipt_inflight:None,control_check:None,control_cursor:0,catalog:None,state_versions:HashMap::new(),restore_reviews:Default::default(),
+            turn_alerts: crate::turn_alerts::TurnAlerts::default(),
             wake,
         };
+        c.turn_alerts.set_selected(c.account.selected.clone());
         c.local_activity = c.store.chat_activity(&c.identity)?;
         c.sort_sessions();
         c.account.age_recent_chats(crate::clock::now_ms().unwrap_or(0));
@@ -243,7 +246,13 @@ impl Controller {
         self.requests.clear();
         self.codex_usage.offline();
         self.antigravity_usage.offline();
-        self.network = Some(Network::start_cached(self.settings.clone(), self.wake.clone(),self.remote.clone(),self.store.root.clone()));
+        self.network = Some(Network::start_cached(
+            self.settings.clone(),
+            self.wake.clone(),
+            self.remote.clone(),
+            self.store.root.clone(),
+            Some(self.turn_alerts.clone()),
+        ));
     }
     pub fn configure(&mut self, settings: Settings) -> Result<()> {
         let settings = settings.normalized();
@@ -328,6 +337,7 @@ impl Controller {
         self.plan_dirty = true;
         self.ensure_chat(id)?;
         self.account.selected = Some(id.into());
+        self.turn_alerts.set_selected(self.viewing_chat.then(|| id.to_owned()));
         self.account.remember_chat(id,crate::clock::now_ms().unwrap_or(0));
         {
             #[cfg(not(target_os = "android"))]
@@ -361,6 +371,7 @@ impl Controller {
     pub fn viewing(&mut self, visible: bool) -> Result<()> {
         let changed = visible && !self.viewing_chat;
         self.viewing_chat = visible;
+        self.turn_alerts.set_selected(visible.then(|| self.account.selected.clone()).flatten());
         if changed && let Some(id) = &self.account.selected
             && let Some(s) = self.account.sessions.iter().find(|s| &s.id == id) {
             self.account.read_at.insert(id.clone(), s.updated_at_ms);
@@ -578,6 +589,7 @@ impl Controller {
                 create,
             },
         };
+        let request_id = request.id.clone();
         let pending = Pending {
             request,
             started_at_ms: crate::clock::now_ms(),
@@ -596,6 +608,7 @@ impl Controller {
         // Commit local work before attempting any network effect. A disk failure
         // leaves both the composer and server untouched.
         self.commit_chat(&session, replacement)?;
+        self.watch_turn(&session, Some(request_id));
         self.bumped_locally(&session, activity);
         self.send_waiting(&session)?;
         Ok(())
@@ -656,6 +669,11 @@ impl Controller {
             // cannot overwrite its newest result; codes never enter the outbox.
             self.requests.retain(|_, command| !Self::is_codex_login(command));
             self.codex_login_result = None;
+        }
+        match &request.command {
+            ClientCommand::DeleteSession { session_id } => self.turn_alerts.unwatch(session_id),
+            ClientCommand::RenameSession { session_id, title } => self.turn_alerts.update_title(session_id, title),
+            _ => {}
         }
         if durable || Self::is_codex_login(&request.command) || matches!(request.command,ClientCommand::GetSession {..}|ClientCommand::GetSettings|ClientCommand::RefreshModelCatalog {..}) {self.requests.insert(request.id.clone(),request.command.clone());}
         self.network.as_ref().unwrap().send(Command::Request {epoch,request:request.clone()})?;
@@ -793,11 +811,29 @@ impl Controller {
             detail: None,
         });
         self.commit_chat(&session, local)?;
+        match &request.command {
+            ClientCommand::Abort { .. } => self.turn_alerts.unwatch(&session),
+            ClientCommand::QueueControl { operation: QueueOperation::Resume { .. } | QueueOperation::Prefix { .. }, .. } => {
+                let title = self.account.sessions.iter().find(|s| s.id == session).map(|s| s.title.as_str()).unwrap_or("Tau");
+                self.turn_alerts.watch(&session, title, Some(request.id.clone()), false);
+            }
+            _ => {}
+        }
         self.requests.insert(request.id.clone(), request.command.clone());
         if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {
             self.not_sent(&request.id, &error.to_string(), true)?;
         }
         Ok(())
+    }
+    fn watch_turn(&self, session: &str, request_id: Option<String>) {
+        let summary = self.account.sessions.iter().find(|s| s.id == session);
+        let running = summary.is_some_and(|s| s.status == SessionStatus::Running);
+        let paused = !running && self.chats.get(session).is_some_and(|c| c.feed.queue.paused);
+        if paused {
+            return;
+        }
+        let title = summary.map(|s| s.title.as_str()).unwrap_or("Tau");
+        self.turn_alerts.watch(session, title, request_id, running);
     }
     fn draft_creation(&self, session: &str) -> Result<ChatCreation> {
         let summary = self.account.sessions.iter().find(|s| s.id == session).context("Draft chat is missing")?;
@@ -829,6 +865,7 @@ impl Controller {
         };
         pending.detail = None;
         self.commit_chat(&session, local)?;
+        self.watch_turn(&session, Some(id.to_owned()));
         self.send_waiting(&session)
     }
     pub fn restore_pending(&mut self, id: &str) -> Result<()> {
@@ -907,7 +944,8 @@ impl Controller {
         if summary.title == next {
             return Ok(());
         }
-        summary.title = next;
+        summary.title = next.clone();
+        self.turn_alerts.update_title(session, &next);
         self.commit_account(account)
     }
     pub fn set_draft_cwd(&mut self, session: &str, cwd: &str) -> Result<()> {
@@ -1587,6 +1625,7 @@ impl Controller {
         self.sort_sessions();
         let now=crate::clock::now_ms().unwrap_or(0);
         for s in &self.account.sessions {
+            self.turn_alerts.update_title(&s.id, &s.title);
             if s.status==SessionStatus::Running {self.account.prefetch_at.insert(s.id.clone(),now);}
         }
         self.account.age_recent_chats(now);

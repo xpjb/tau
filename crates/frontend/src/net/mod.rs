@@ -84,14 +84,26 @@ pub struct Network {
 
 impl Network {
     pub fn start(settings: Settings, wake: Wake) -> Self {
-        Self::start_inner(settings, wake, None, None)
+        Self::start_inner(settings, wake, None, None, None)
     }
 
-    pub fn start_cached(settings: Settings, wake: Wake, cache: Cache, crash_root: PathBuf) -> Self {
-        Self::start_inner(settings, wake, Some(cache), Some(crash_root))
+    pub fn start_cached(
+        settings: Settings,
+        wake: Wake,
+        cache: Cache,
+        crash_root: PathBuf,
+        turn_alerts: Option<crate::turn_alerts::TurnAlerts>,
+    ) -> Self {
+        Self::start_inner(settings, wake, Some(cache), Some(crash_root), turn_alerts)
     }
 
-    fn start_inner(settings: Settings, wake: Wake, cache: Option<Cache>, crash_root: Option<PathBuf>) -> Self {
+    fn start_inner(
+        settings: Settings,
+        wake: Wake,
+        cache: Option<Cache>,
+        crash_root: Option<PathBuf>,
+        turn_alerts: Option<crate::turn_alerts::TurnAlerts>,
+    ) -> Self {
         let (replica_tx, replicas) = mpsc::channel(64);
         let (file_updates, files) = watch::channel(None);
         let (index_updates, file_index) = watch::channel(None);
@@ -114,7 +126,7 @@ impl Network {
                 {
                     Ok(rt) => rt.block_on(run(
                         settings, rx, sink, cache, replica_tx, file_updates, index_updates,
-                        plan_rx, history_rx, worker_wake, files_rx, index_rx, crash_root,
+                        plan_rx, history_rx, worker_wake, files_rx, index_rx, crash_root, turn_alerts,
                     )),
                     Err(_) => {
                         sink.send(Event::Fatal("Cannot start network runtime".into()));
@@ -235,6 +247,7 @@ async fn run(
     files_rx: watch::Receiver<Option<files::FileInterest>>,
     index_rx: watch::Receiver<Option<files::IndexInterest>>,
     crash_root: Option<PathBuf>,
+    turn_alerts: Option<crate::turn_alerts::TurnAlerts>,
 ) {
     let (host, port) = match settings.host_port() {
         Ok(hp) => hp,
@@ -360,6 +373,7 @@ async fn run(
 
             // Dedicated linear reader task: recv_json uses non-cancel-safe read_exact and must never sit in select!.
             let reader_events = events.clone();
+            let reader_alerts = turn_alerts.clone();
             let mut reader = tokio::task::JoinSet::new();
             reader.spawn(async move {
                 while let Some(frame) = recv.recv_json::<ControlServer>().await? {
@@ -373,6 +387,9 @@ async fn run(
                                 let _ = delta_tx.send(DeltaFrame::Delta { session_id, prev_seq, head_seq, events: delta_events, removed, queue });
                             }
                             other => {
+                                if let Some(alerts) = &reader_alerts {
+                                    alerts.on_server_message(&other);
+                                }
                                 if !reader_events.send(Event::Message(epoch, Box::new(other))) {
                                     return Ok::<_, anyhow::Error>(());
                                 }

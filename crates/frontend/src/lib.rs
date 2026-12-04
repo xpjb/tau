@@ -22,6 +22,7 @@ mod fonts;
 mod icons;
 mod models;
 pub mod notice;
+pub mod turn_alerts;
 mod render;
 mod scroll;
 mod tooltip;

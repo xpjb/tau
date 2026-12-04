@@ -51,9 +51,10 @@ chad_java_dir=$chad/android/java
 test -d "$chad_java_dir" || { echo "Chad Android Java sources not found: $chad_java_dir" >&2; exit 1; }
 mapfile -t chad_java_sources < <(find "$chad_java_dir" -name '*.java' | sort)
 ((${#chad_java_sources[@]} > 0)) || { echo "No Chad Android Java sources found" >&2; exit 1; }
+mapfile -t app_java_sources < <(find "$app/android/java" -name '*.java' | sort)
 find "$out/classes" "$out/dex" -type f -delete
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$jar" \
-    -d "$out/classes" "${chad_java_sources[@]}" "$app/android/java/app/tau/rust/MainActivity.java"
+    -d "$out/classes" "${chad_java_sources[@]}" "${app_java_sources[@]}"
 mapfile -t classes < <(find "$out/classes" -name '*.class' | sort)
 "$tools/d8" --release --min-api 29 --lib "$jar" --output "$out/dex" "${classes[@]}"
 rm -f "$out/resources.zip" "$out/unsigned.apk" "$out/aligned.apk" \

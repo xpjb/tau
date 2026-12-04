@@ -14,20 +14,61 @@ import org.json.JSONObject;
 /** Tau-specific clipboard, document, URL and download bridges. Chad's WinitActivity
  * owns the UI Looper, Vulkan surface, IME viewport animation, Back, haptics and InputConnection. */
 public final class MainActivity extends WinitActivity {
-    private static native void nativeBindActivity(MainActivity activity);
+    private static native void nativeBindActivity(MainActivity activity, Context appContext, Class<?> serviceClass);
     private static native void nativeUnbindActivity();
     private static native void nativeResult(int kind, String first, String second);
+    private static native int nativeLifecycle(boolean foreground);
+    private static native void nativeOpenSession(String sessionId);
+
+    private boolean notificationPermissionAsked = false;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(Color.rgb(9,13,18));
         getWindow().setNavigationBarColor(Color.rgb(9,13,18));
         getWindow().setNavigationBarContrastEnforced(false);
-        nativeBindActivity(this);
+        TauService.ensureChannels(this);
+        nativeBindActivity(this, getApplicationContext(), TauService.class);
+        deliverLaunchIntent(getIntent());
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        deliverLaunchIntent(intent);
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        nativeLifecycle(true);
+        TauService.syncService(getApplicationContext(), 0, false);
+    }
+    @Override protected void onPause() {
+        int active = nativeLifecycle(false);
+        if (active > 0) {
+            TauService.syncService(getApplicationContext(), active, true);
+        }
+        super.onPause();
     }
     @Override protected void onDestroy() {
         nativeUnbindActivity();
         super.onDestroy();
+    }
+    private void deliverLaunchIntent(Intent intent) {
+        if (intent == null) return;
+        String sessionId = intent.getStringExtra(TauService.EXTRA_SESSION_ID);
+        if (sessionId != null && !sessionId.isEmpty()) {
+            intent.removeExtra(TauService.EXTRA_SESSION_ID);
+            nativeOpenSession(sessionId);
+        }
+    }
+    public void requestNotificationPermission() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 33 && !notificationPermissionAsked
+                    && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                notificationPermissionAsked = true;
+                requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 42);
+            }
+        });
     }
     public void copy(String text) { runOnUiThread(() -> ((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Tau",text))); }
     public void paste(long token) { runOnUiThread(() -> {

@@ -668,6 +668,16 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn open_session(&mut self, id: &str) {
+        if self.controller.account.sessions.iter().any(|s| s.id == id) {
+            self.modal = None;
+            let result = self.navigate_chat(id);
+            self.report(result);
+            self.ui.dirty = true;
+        }
+    }
+
     pub fn set_connection_visible(&mut self, visible: bool) {
         self.ui.visible = visible;
         if !visible {

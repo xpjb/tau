@@ -59,7 +59,7 @@ async fn private_diagnostics_upload_over_quic_control_without_leaking_secrets() 
     });
     let cache = crate::replica::Cache::open(&root.path().join("cache.sqlite3")).unwrap();
     let settings = crate::store::Settings { server_url: format!("http://{address}") };
-    let net = crate::net::Network::start_cached(settings, Arc::new(|| {}), cache, root.path().to_path_buf());
+    let net = crate::net::Network::start_cached(settings, Arc::new(|| {}), cache, root.path().to_path_buf(), None);
     let uploaded = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
     assert_eq!(uploaded.report_id, report.report_id);
     assert!(!serde_json::to_string(&uploaded).unwrap().contains(first_secret));

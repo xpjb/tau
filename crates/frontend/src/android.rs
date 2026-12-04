@@ -1,6 +1,7 @@
 use crate::{
     app::{App, PlatformAction},
     store::Store,
+    turn_alerts::{AlertEvent, TurnAlerts},
 };
 use chad::{
     ChadApp, Config, Ctx, Waker, wgpu,
@@ -15,7 +16,7 @@ use jni::{
     EnvUnowned, JavaVM,
     errors::ThrowRuntimeExAndDefault,
     objects::{Global, JClass, JObject, JString, JValue},
-    sys::jint,
+    sys::{jboolean, jint},
 };
 use sanscale::Vec2;
 use std::{
@@ -30,6 +31,7 @@ enum NativeEvent {
     Paste(u64, String),
     Saved(String, Result<crate::store::SavedDownload, String>),
     Missing(String, String, String, String),
+    OpenSession(String),
     Error(String),
 }
 struct Runtime {
@@ -40,8 +42,16 @@ struct ActivityBridge {
     vm: JavaVM,
     activity: Global<JObject<'static>>,
 }
+struct ServiceBridge {
+    vm: JavaVM,
+    app_context: Global<JObject<'static>>,
+    service_class: Global<JClass<'static>>,
+}
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 static ACTIVITY: Mutex<Option<ActivityBridge>> = Mutex::new(None);
+static SERVICE: Mutex<Option<ServiceBridge>> = Mutex::new(None);
+static ALERTS: Mutex<Option<TurnAlerts>> = Mutex::new(None);
+static PENDING_OPEN: Mutex<Option<String>> = Mutex::new(None);
 
 fn queue(event: NativeEvent) {
     if let Ok(mut guard) = RUNTIME.lock()
@@ -64,6 +74,76 @@ fn java(
         .attach_current_thread(|env| call(env, bridge.activity.as_obj()))
         .map_err(|error| format!("Android action: {error}"))
 }
+fn java_service(
+    call: impl for<'local> FnOnce(
+        &mut jni::Env<'local>,
+        &JObject<'local>,
+        &JClass<'local>,
+    ) -> jni::errors::Result<()>,
+) {
+    let Ok(guard) = SERVICE.lock() else { return };
+    let Some(bridge) = guard.as_ref() else { return };
+    let _ = bridge
+        .vm
+        .attach_current_thread(|env| call(env, bridge.app_context.as_obj(), &bridge.service_class));
+}
+fn dispatch_alert(event: AlertEvent) {
+    match event {
+        AlertEvent::RequestPermission => {
+            let _ = java(|env, activity| {
+                env.call_method(activity, jni::jni_str!("requestNotificationPermission"), jni::jni_sig!("()V"), &[])?;
+                Ok(())
+            });
+        }
+        AlertEvent::Notify { session_id, title, body, is_error } => {
+            java_service(|env, ctx, cls| {
+                let sid = env.new_string(&session_id)?;
+                let title = env.new_string(&title)?;
+                let body = env.new_string(&body)?;
+                env.call_static_method(
+                    cls,
+                    jni::jni_str!("postTurnNotification"),
+                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"),
+                    &[
+                        JValue::Object(ctx),
+                        JValue::Object(&sid),
+                        JValue::Object(&title),
+                        JValue::Object(&body),
+                        JValue::Bool(is_error),
+                    ],
+                )?;
+                Ok(())
+            });
+        }
+        AlertEvent::Cancel { session_id } => {
+            java_service(|env, ctx, cls| {
+                let sid = env.new_string(&session_id)?;
+                env.call_static_method(
+                    cls,
+                    jni::jni_str!("cancelTurnNotification"),
+                    jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)V"),
+                    &[JValue::Object(ctx), JValue::Object(&sid)],
+                )?;
+                Ok(())
+            });
+        }
+        AlertEvent::ServiceActive(count) => {
+            java_service(|env, ctx, cls| {
+                env.call_static_method(
+                    cls,
+                    jni::jni_str!("syncService"),
+                    jni::jni_sig!("(Landroid/content/Context;IZ)V"),
+                    &[
+                        JValue::Object(ctx),
+                        JValue::Int(count.min(i32::MAX as usize) as i32),
+                        JValue::Bool(false),
+                    ],
+                )?;
+                Ok(())
+            });
+        }
+    }
+}
 
 struct Android {
     app: App,
@@ -83,15 +163,25 @@ impl Android {
         crate::crash::install(root.clone());
         log::info!("tau-startup stage=storage-begin");
         let waker = ctx.waker();
+        let mut initial_events = vec![];
+        if let Ok(mut pending) = PENDING_OPEN.lock()
+            && let Some(session_id) = pending.take()
+        {
+            initial_events.push(NativeEvent::OpenSession(session_id));
+        }
         *RUNTIME.lock().map_err(|_| "Runtime lock poisoned")? = Some(Runtime {
             waker: waker.clone(),
-            events: vec![],
+            events: initial_events,
         });
         let store = Store::open(root)
             .map_err(|e| format!("Open authored local database: {e:#}"))?;
         log::info!("tau-startup stage=storage-ready elapsed_ms={}", startup.elapsed().as_millis());
         let app = App::new(ctx, store, Arc::new(move || waker.wake()), true)
             .map_err(|e| format!("Restore client UI: {e:#}"))?;
+        app.controller.turn_alerts.set_sink(dispatch_alert);
+        if let Ok(mut alerts) = ALERTS.lock() {
+            *alerts = Some(app.controller.turn_alerts.clone());
+        }
         log::info!("tau-startup stage=app-ready elapsed_ms={}", startup.elapsed().as_millis());
         let mut android = Self {
             app,
@@ -174,6 +264,7 @@ impl Android {
                     let result = self.app.controller.forget_download_for(&identity, &lineage, &session, &entry);
                     self.app.report(result.and_then(|_| Err(anyhow::anyhow!("The downloaded file no longer exists. Download it again."))));
                 }
+                NativeEvent::OpenSession(session_id) => self.app.open_session(&session_id),
                 NativeEvent::Error(error) => self.app.report(Err(anyhow::anyhow!(error))),
             }
         }
@@ -396,10 +487,17 @@ pub extern "system" fn Java_app_tau_rust_MainActivity_nativeBindActivity(
     mut env: EnvUnowned,
     _: JClass,
     activity: JObject,
+    app_context: JObject,
+    service_class: JClass,
 ) {
     env.with_env(|env| {
         let vm = env.get_java_vm()?;
         let activity = env.new_global_ref(activity)?;
+        let app_context = env.new_global_ref(app_context)?;
+        let service_class = env.new_global_ref(service_class)?;
+        if let Ok(mut guard) = SERVICE.lock() {
+            *guard = Some(ServiceBridge { vm: env.get_java_vm()?, app_context, service_class });
+        }
         if let Ok(mut guard) = ACTIVITY.lock() {
             *guard = Some(ActivityBridge { vm, activity });
         }
@@ -416,6 +514,40 @@ pub extern "system" fn Java_app_tau_rust_MainActivity_nativeUnbindActivity(
     if let Ok(mut guard) = ACTIVITY.lock() {
         *guard = None;
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_tau_rust_MainActivity_nativeLifecycle(
+    _: EnvUnowned,
+    _: JClass,
+    foreground: jboolean,
+) -> jint {
+    let alerts = ALERTS.lock().ok().and_then(|g| g.clone());
+    match alerts {
+        Some(alerts) => alerts.set_foreground(foreground).min(i32::MAX as usize) as jint,
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_tau_rust_MainActivity_nativeOpenSession(
+    mut env: EnvUnowned,
+    _: JClass,
+    session_id: JString,
+) {
+    env.with_env(|env| {
+        let id = session_id.try_to_string(env)?;
+        if let Ok(mut guard) = RUNTIME.lock()
+            && let Some(rt) = guard.as_mut()
+        {
+            rt.events.push(NativeEvent::OpenSession(id));
+            rt.waker.wake();
+        } else if let Ok(mut pending) = PENDING_OPEN.lock() {
+            *pending = Some(id);
+        }
+        Ok::<_, jni::errors::Error>(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]
