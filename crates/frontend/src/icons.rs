@@ -11,7 +11,12 @@ pub enum Icon {
     Close,
     Play,
     ChevronDown,
+    ChevronLeft,
     ChevronRight,
+    Minus,
+    Plus,
+    Fit,
+    Download,
     Gear,
     Autoscroll,
     Context(Option<f32>),
@@ -29,7 +34,12 @@ impl Icon {
             Self::Close => "close",
             Self::Play => "play",
             Self::ChevronDown => "chevron-down",
+            Self::ChevronLeft => "chevron-left",
             Self::ChevronRight => "chevron-right",
+            Self::Minus => "minus",
+            Self::Plus => "plus",
+            Self::Fit => "fit",
+            Self::Download => "download",
             Self::Gear => "gear",
             Self::Autoscroll => "autoscroll",
             Self::Context(_) => "context",
@@ -141,15 +151,23 @@ impl Icon {
                 p.line_to(7., 19.5);
                 p.close();
             }
-            Self::ChevronDown | Self::ChevronRight => {
-                if matches!(self, Self::ChevronRight) {
-                    p.move_to(9., 5.5);
-                    p.line_to(15.5, 12.);
-                    p.line_to(9., 18.5);
-                } else {
-                    p.move_to(5.5, 9.);
-                    p.line_to(12., 15.5);
-                    p.line_to(18.5, 9.);
+            Self::ChevronDown | Self::ChevronLeft | Self::ChevronRight => {
+                match self {
+                    Self::ChevronRight => {
+                        p.move_to(9., 5.5);
+                        p.line_to(15.5, 12.);
+                        p.line_to(9., 18.5);
+                    }
+                    Self::ChevronLeft => {
+                        p.move_to(15., 5.5);
+                        p.line_to(8.5, 12.);
+                        p.line_to(15., 18.5);
+                    }
+                    _ => {
+                        p.move_to(5.5, 9.);
+                        p.line_to(12., 15.5);
+                        p.line_to(18.5, 9.);
+                    }
                 }
                 pixmap.stroke_path(
                     &p.finish().unwrap(),
@@ -157,6 +175,60 @@ impl Icon {
                     &Stroke {
                         width: 2.5,
                         line_cap: LineCap::Round,
+                        line_join: tiny_skia::LineJoin::Round,
+                        ..Default::default()
+                    },
+                    transform,
+                    None,
+                );
+                return straight_alpha(pixmap);
+            }
+            Self::Minus | Self::Plus => {
+                p.move_to(5.5, 12.);
+                p.line_to(18.5, 12.);
+                if matches!(self, Self::Plus) {
+                    p.move_to(12., 5.5);
+                    p.line_to(12., 18.5);
+                }
+                pixmap.stroke_path(
+                    &p.finish().unwrap(),
+                    &paint,
+                    &Stroke { width: 2.2, line_cap: LineCap::Round, ..Default::default() },
+                    transform,
+                    None,
+                );
+                return straight_alpha(pixmap);
+            }
+            Self::Fit => {
+                p.move_to(4.5, 9.); p.line_to(4.5, 4.5); p.line_to(9., 4.5);
+                p.move_to(15., 4.5); p.line_to(19.5, 4.5); p.line_to(19.5, 9.);
+                p.move_to(19.5, 15.); p.line_to(19.5, 19.5); p.line_to(15., 19.5);
+                p.move_to(9., 19.5); p.line_to(4.5, 19.5); p.line_to(4.5, 15.);
+                pixmap.stroke_path(
+                    &p.finish().unwrap(),
+                    &paint,
+                    &Stroke {
+                        width: 2.,
+                        line_cap: LineCap::Round,
+                        line_join: tiny_skia::LineJoin::Round,
+                        ..Default::default()
+                    },
+                    transform,
+                    None,
+                );
+                return straight_alpha(pixmap);
+            }
+            Self::Download => {
+                p.move_to(12., 4.); p.line_to(12., 15.5);
+                p.move_to(7.5, 11.); p.line_to(12., 15.5); p.line_to(16.5, 11.);
+                p.move_to(4.5, 16.); p.line_to(4.5, 19.5); p.line_to(19.5, 19.5); p.line_to(19.5, 16.);
+                pixmap.stroke_path(
+                    &p.finish().unwrap(),
+                    &paint,
+                    &Stroke {
+                        width: 2.,
+                        line_cap: LineCap::Round,
+                        line_join: tiny_skia::LineJoin::Round,
                         ..Default::default()
                     },
                     transform,

@@ -311,3 +311,14 @@ fn retrying_rejected_draft_prompt_refreshes_creation_from_current_draft() {
         other => panic!("expected refreshed draft prompt, got {other:?}"),
     }
 }
+
+#[test]
+fn abort_control_sends_without_adding_pending_transcript_row() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = Controller::new(Store::open(root.path().into()).unwrap(), Arc::new(|| {})).unwrap();
+    let _mailbox = c.test_mailbox(Arc::new(|| {}));
+    c.epoch = Some(1);
+    c.select("chat").unwrap();
+    c.control(ClientCommand::Abort { session_id: "chat".into() }).unwrap();
+    assert!(c.selected().unwrap().local.pending.is_empty(), "Abort must not flash a pending transcript bubble");
+}

@@ -336,7 +336,11 @@ impl App {
             Event::Key { key: "Escape", .. } => {
                 if self.attachments.show {
                     self.go_back();
-                } else if let Some(session_id) = self.controller.account.selected.clone() {
+                } else if self.chat_visible()
+                    && let Some(session_id) = self.controller.account.selected.clone()
+                    && !self.controller.is_draft(&session_id)
+                    && self.controller.account.sessions.iter().any(|s| s.id == session_id && s.status == tau_net::SessionStatus::Running)
+                {
                     let result = self.controller.control(tau_net::ClientCommand::Abort { session_id });
                     self.report(result);
                 }

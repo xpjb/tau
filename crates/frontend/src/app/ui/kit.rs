@@ -385,14 +385,18 @@ pub(in crate::app) fn paint_button<A>(layer: &mut Layer, renderer: &mut Renderer
         if let Some((icon, size)) = icon {
             let sz = size * scale;
             renderer.clipped_icon(layer, icon, Rect::new(rect.x + (rect.width - sz) / 2., rect.y + (rect.height - sz) / 2., sz, sz), ink, hit.clip);
-        } else {
+        } else if !label.is_empty() {
             let st = sanscale::Style { chain: renderer.faces.prose[0], wrap_em: None, align: sanscale::Align::Left, line_spacing: 1. };
             if let Some(block) = renderer.text.shape_transient(label, &st) {
                 let m = renderer.text.measure(block);
-                let sz = (if label.chars().count() == 1 { 20. } else { 14. } * scale).min((rect.width - 12. * scale).max(1.) / m.width_em().max(1.));
+                let sz = (14. * scale).min((rect.width - 12. * scale).max(1.) / m.width_em().max(0.1));
+                let baseline = m.line(0).map_or(m.height_em() * 0.78, |l| l.baseline_em);
                 layer.draws.push(sanscale::Draw {
                     block,
-                    at: Vec2::new(rect.x + (rect.width - m.width_em() * sz) / 2., rect.y + (rect.height - m.height_em() * sz) / 2.),
+                    at: Vec2::new(
+                        rect.x + (rect.width - m.width_em() * sz) / 2.,
+                        rect.y + rect.height / 2. - (baseline - 0.36) * sz,
+                    ),
                     size: sz, color: color(ink), clip: Some(clip), ..Default::default()
                 });
             }

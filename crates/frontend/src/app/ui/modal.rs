@@ -10,6 +10,7 @@ use crate::{
     app::PlatformAction,
     controller::Controller,
     editor::Editor,
+    icons::Icon,
     notice::DownloadTarget,
     render::{Layer, Renderer, color, contains, intersect},
 };
@@ -630,35 +631,42 @@ fn route_form(modal: &mut FormModal, model: &mut Controller, ui: &mut Ui, servic
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum ViewerChoice { Back, Smaller, Fit, Larger, Save }
+enum ViewerChoice { Close, Smaller, Fit, Larger, Save }
 
 pub(in crate::app) struct ImageViewer {
     pub spec: ImageSpec,
     zoom: f32,
     pan: Vec2,
+    image_rect: Option<Rect>,
     pointer: Option<(u64, Vec2, Vec2, bool)>,
     second: Option<(u64, Vec2)>,
 }
 impl ImageViewer {
     fn new(spec: ImageSpec) -> Self {
-        Self { spec, zoom: 1., pan: Vec2::new(0., 0.), pointer: None, second: None }
+        Self { spec, zoom: 1., pan: Vec2::new(0., 0.), image_rect: None, pointer: None, second: None }
+    }
+    fn transformed(&self) -> bool {
+        self.zoom > 1.001 || self.pan.x.abs() > 0.5 || self.pan.y.abs() > 0.5
     }
 }
 
-fn viewer_buttons(bounds: Rect, scale: f32) -> Vec<(ButtonHit<ViewerChoice>, &'static str)> {
+fn viewer_buttons(bounds: Rect, scale: f32, viewer: &ImageViewer) -> Vec<(ButtonHit<ViewerChoice>, Icon)> {
     let s = scale;
-    let mut x = bounds.x + 12. * s;
+    let size = 40. * s;
+    let gap = 8. * s;
     let y = bounds.y + 8. * s;
+    let zoomed = viewer.transformed();
+    let left_x = bounds.x + 12. * s;
+    let right_x = bounds.x + bounds.width - 12. * s - size;
     [
-        (ViewerChoice::Back, "Back", 68.),
-        (ViewerChoice::Smaller, "-", 40.),
-        (ViewerChoice::Fit, "Fit", 48.),
-        (ViewerChoice::Larger, "+", 40.),
-        (ViewerChoice::Save, "Save", 68.),
-    ].into_iter().map(|(choice, label, w)| {
-        let r = Rect::new(x, y, w * s, 40. * s);
-        x += (w + 6.) * s;
-        (ButtonHit::pill(choice, key_pair(&"viewer-btn", &choice), r, bounds, true), label)
+        (ViewerChoice::Smaller, Icon::Minus, left_x, zoomed),
+        (ViewerChoice::Fit, Icon::Fit, left_x + size + gap, zoomed),
+        (ViewerChoice::Larger, Icon::Plus, left_x + 2. * (size + gap), viewer.zoom < 16.),
+        (ViewerChoice::Save, Icon::Download, right_x - size - gap, true),
+        (ViewerChoice::Close, Icon::Close, right_x, true),
+    ].into_iter().map(|(choice, icon, x, enabled)| {
+        let r = Rect::new(x, y, size, size);
+        (ButtonHit::pill(choice, key_pair(&"viewer-btn", &choice), r, bounds, enabled), icon)
     }).collect()
 }
 
@@ -666,26 +674,34 @@ fn paint_viewer(viewer: &mut ImageViewer, ui: &mut Ui, services: &mut Services, 
     let (scale, renderer, interact) = (ui.scale, &mut services.renderer, &mut ui.interact);
     layer.above();
     layer.rect(bounds, color(0x06090d));
+    let bar_h = 56. * scale;
+    let clip = Rect::new(bounds.x, bounds.y + bar_h, bounds.width, (bounds.height - bar_h).max(0.));
+    let pad = 12. * scale;
+    let avail_w = (clip.width - 2. * pad).max(1.);
+    let avail_h = (clip.height - 2. * pad).max(1.);
     match renderer.image_size(&viewer.spec.path) {
         Ok((w, h)) => {
-            let fit = (bounds.width / w as f32).min((bounds.height - 100. * scale) / h as f32);
+            let fit = (avail_w / w as f32).min(avail_h / h as f32);
             let width = w as f32 * fit * viewer.zoom;
             let height = h as f32 * fit * viewer.zoom;
             let rect = Rect::new(
-                bounds.x + (bounds.width - width) / 2. + viewer.pan.x,
-                bounds.y + 60. * scale + (bounds.height - 100. * scale - height) / 2. + viewer.pan.y,
-                width, height,
+                clip.x + (clip.width - width) / 2. + viewer.pan.x,
+                clip.y + (clip.height - height) / 2. + viewer.pan.y,
+                width,
+                height,
             );
-            let clip = Rect::new(bounds.x, bounds.y + 56. * scale, bounds.width, (bounds.height - 100. * scale).max(0.));
+            let visible = intersect(rect, clip);
+            viewer.image_rect = (visible.width > 0. && visible.height > 0.).then_some(visible);
             layer.images.push((viewer.spec.path.clone(), rect, clip));
         }
         Err(error) => {
+            viewer.image_rect = None;
             renderer.label(layer, &error, Rect::new(bounds.x + 20. * scale, bounds.y + 80. * scale, bounds.width - 40. * scale, 100. * scale), 15. * scale, color(0xffb4ab), false);
         }
     }
     layer.above();
-    for (hit, label) in viewer_buttons(bounds, scale) {
-        paint_button(layer, renderer, interact, &hit, label, None, ButtonStyle::Tonal, scale);
+    for (hit, icon) in viewer_buttons(bounds, scale, viewer) {
+        paint_button(layer, renderer, interact, &hit, "", Some((icon, 20.)), ButtonStyle::Tonal, scale);
     }
 }
 
@@ -695,12 +711,15 @@ fn route_viewer(viewer: &mut ImageViewer, ui: &mut Ui, bounds: Rect, event: &Eve
         return ModalAction::Close;
     }
     if viewer.pointer.is_none() {
-        let hits: Vec<ButtonHit<ViewerChoice>> = viewer_buttons(bounds, scale).into_iter().map(|(h, _)| h).collect();
+        let hits: Vec<ButtonHit<ViewerChoice>> = viewer_buttons(bounds, scale, viewer).into_iter().map(|(h, _)| h).collect();
         let (handled, clicked, _) = route_buttons(&hits, event, scale, interact);
         if let Some(choice) = clicked {
             match choice {
-                ViewerChoice::Back => return ModalAction::Close,
-                ViewerChoice::Smaller => viewer.zoom = (viewer.zoom * 0.8).max(1.),
+                ViewerChoice::Close => return ModalAction::Close,
+                ViewerChoice::Smaller => {
+                    viewer.zoom = (viewer.zoom * 0.8).max(1.);
+                    if viewer.zoom <= 1. { viewer.pan = Vec2::new(0., 0.); }
+                }
                 ViewerChoice::Larger => viewer.zoom = (viewer.zoom * 1.25).min(16.),
                 ViewerChoice::Fit => { viewer.zoom = 1.; viewer.pan = Vec2::new(0., 0.); }
                 ViewerChoice::Save => return ModalAction::SaveImage {
@@ -715,8 +734,11 @@ fn route_viewer(viewer: &mut ImageViewer, ui: &mut Ui, bounds: Rect, event: &Eve
     }
     match *event {
         Event::Down { pointer, point, .. } if interact.pressed.is_none() => {
-            if let Some((id, ..)) = viewer.pointer {
-                if id != pointer && viewer.second.is_none() { viewer.second = Some((pointer, point)); }
+            if let Some((id, _, _, dragged)) = &mut viewer.pointer {
+                if *id != pointer && viewer.second.is_none() {
+                    *dragged = true;
+                    viewer.second = Some((pointer, point));
+                }
             } else {
                 viewer.pointer = Some((pointer, point, point, false));
             }
@@ -729,6 +751,7 @@ fn route_viewer(viewer: &mut ImageViewer, ui: &mut Ui, bounds: Rect, event: &Eve
                     if pointer == *id { *last = point; } else if pointer == *second { *other = point; }
                     if old > 8. {
                         viewer.zoom = (viewer.zoom * dist(*last, *other) / old).clamp(1., 16.);
+                        if viewer.zoom <= 1. { viewer.pan = Vec2::new(0., 0.); }
                         *dragged = true;
                         interact.dirty = true;
                     }
@@ -743,9 +766,22 @@ fn route_viewer(viewer: &mut ImageViewer, ui: &mut Ui, bounds: Rect, event: &Eve
                 }
             }
         }
-        Event::Up { pointer, .. } => {
-            if viewer.second.is_some_and(|(id, _)| id == pointer) { viewer.second = None; }
-            else if viewer.pointer.is_some_and(|(id, ..)| id == pointer) { viewer.pointer = None; viewer.second = None; }
+        Event::Up { pointer, point } => {
+            if viewer.second.is_some_and(|(id, _)| id == pointer) {
+                viewer.second = None;
+            } else if let Some((id, start, _, dragged)) = viewer.pointer
+                && id == pointer
+            {
+                let single = viewer.second.is_none();
+                viewer.pointer = None;
+                viewer.second = None;
+                if single
+                    && !dragged
+                    && viewer.image_rect.is_none_or(|r| !contains(r, start) && !contains(r, point))
+                {
+                    return ModalAction::Close;
+                }
+            }
         }
         Event::Wheel { amount, .. } => {
             viewer.zoom = (viewer.zoom * if amount < 0. { 1.12 } else { 0.89 }).clamp(1., 16.);

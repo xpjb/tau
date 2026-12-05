@@ -363,7 +363,7 @@ fn layout_browser(app: &mut App, bounds: Rect, session: &str) -> BrowserLayout {
     let close_r = Rect::new(
         if side { bounds.x + bounds.width - 48. * s } else { bounds.x + 8. * s },
         bounds.y + 8. * s,
-        if side { 40. * s } else { 64. * s },
+        40. * s,
         40. * s,
     );
     let close_hit = ButtonHit::pill(BrowserChoice::Close, key_pair(&"att", &BrowserChoice::Close), close_r, bounds, true);
@@ -418,11 +418,12 @@ impl App {
             layer.rect(Rect::new(bounds.x, bounds.y, s, bounds.height), color(0x2a3541));
         }
         layer.rect(Rect::new(bounds.x, bounds.y + 56. * s, bounds.width, s), color(0x2a3541));
-        let tx = bounds.x + if layout.side { 14. * s } else { 80. * s };
-        let tw = bounds.width - if layout.side { 70. * s } else { 94. * s };
+        let tx = bounds.x + if layout.side { 14. * s } else { 58. * s };
+        let tw = bounds.width - if layout.side { 70. * s } else { 72. * s };
         self.services.renderer.label(layer, "Attachments", Rect::new(tx, bounds.y + 8. * s, tw, 22. * s), 16. * s, color(0xe5eaf0), true);
         self.services.renderer.label(layer, &format!("{} loaded · newest first", layout.files.len()), Rect::new(tx, bounds.y + 30. * s, tw, 18. * s), 12. * s, color(0x82909f), false);
-        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.close_hit, if layout.side { "×" } else { "Back" }, None, ButtonStyle::Tonal, s);
+        let close_icon = if layout.side { Icon::Close } else { Icon::ChevronLeft };
+        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.close_hit, "", Some((close_icon, 20.)), ButtonStyle::Tonal, s);
 
         let mut card_hints = vec![];
         for (_, entry, file, rect) in &layout.files {

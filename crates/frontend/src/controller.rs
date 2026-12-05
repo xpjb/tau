@@ -788,9 +788,20 @@ impl Controller {
     }
     pub fn control(&mut self, command: ClientCommand) -> Result<()> {
         let epoch = self.epoch.ok_or_else(|| anyhow::Error::from(net::ConnectionUnavailable))?;
+        if let ClientCommand::Abort { session_id } = &command {
+            let session = session_id.clone();
+            let request = ClientRequest { id: uuid::Uuid::new_v4().to_string(), command };
+            self.turn_alerts.unwatch(&session);
+            self.requests.insert(request.id.clone(), request.command.clone());
+            if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {
+                self.requests.remove(&request.id);
+                return Err(error);
+            }
+            return Ok(());
+        }
         let session = match &command {
             ClientCommand::Prompt { session_id, text, .. } if text.starts_with('/') => session_id.clone(),
-            ClientCommand::QueueControl { session_id, .. } | ClientCommand::Abort { session_id } => session_id.clone(),
+            ClientCommand::QueueControl { session_id, .. } => session_id.clone(),
             _ => anyhow::bail!("Not a durable control"),
         };
         let request = ClientRequest { id: uuid::Uuid::new_v4().to_string(), command };
@@ -803,7 +814,6 @@ impl Controller {
                 ClientCommand::QueueControl { operation: QueueOperation::Edit { text, .. }, .. } => text.clone(),
                 ClientCommand::QueueControl { operation: QueueOperation::Delete { .. }, .. } => "Delete queued message".into(),
                 ClientCommand::QueueControl { .. } => "Queue action".into(),
-                ClientCommand::Abort { .. } => "Stop requested".into(),
                 _ => unreachable!("Only durable controls reach this path"),
             },
             files: vec![],
@@ -811,13 +821,9 @@ impl Controller {
             detail: None,
         });
         self.commit_chat(&session, local)?;
-        match &request.command {
-            ClientCommand::Abort { .. } => self.turn_alerts.unwatch(&session),
-            ClientCommand::QueueControl { operation: QueueOperation::Resume { .. } | QueueOperation::Prefix { .. }, .. } => {
-                let title = self.account.sessions.iter().find(|s| s.id == session).map(|s| s.title.as_str()).unwrap_or("Tau");
-                self.turn_alerts.watch(&session, title, Some(request.id.clone()), false);
-            }
-            _ => {}
+        if let ClientCommand::QueueControl { operation: QueueOperation::Resume { .. } | QueueOperation::Prefix { .. }, .. } = &request.command {
+            let title = self.account.sessions.iter().find(|s| s.id == session).map(|s| s.title.as_str()).unwrap_or("Tau");
+            self.turn_alerts.watch(&session, title, Some(request.id.clone()), false);
         }
         self.requests.insert(request.id.clone(), request.command.clone());
         if let Err(error) = self.network.as_ref().unwrap().send(Command::Request { epoch, request: request.clone() }) {

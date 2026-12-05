@@ -48,7 +48,7 @@ fn layout_header(app: &App, bounds: Rect) -> Option<(String, HeaderLayout)> {
     )];
     if !wide {
         let r = Rect::new(bounds.x + 8. * s, header.y + (header.height - 40. * s) / 2., 40. * s, 40. * s);
-        hits.push((ButtonHit::pill(Choice::Back, key_pair(&"hdr", &Choice::Back), r, bounds, true), None, "‹", ButtonStyle::Tonal));
+        hits.push((ButtonHit::pill(Choice::Back, key_pair(&"hdr", &Choice::Back), r, bounds, true), Some((Icon::ChevronLeft, 20.)), "", ButtonStyle::Tonal));
     }
     let att_r = Rect::new(
         bounds.x + bounds.width - if running || paused { 96. * s } else { 52. * s },

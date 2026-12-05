@@ -279,13 +279,12 @@ impl App {
         }
         if let Some((add_r, hit)) = &layout.add_tab {
             self.ui.interact.highlight(layer, hit.key, *add_r, hit.corners, layout.tabs_bounds, true, false);
-            self.services.renderer.clipped_label(
+            let sz = 18. * s;
+            self.services.renderer.clipped_icon(
                 layer,
-                "+",
-                Rect::new(add_r.x + 10. * s, add_r.y + 3. * s, 24. * s, 28. * s),
-                22. * s,
-                color(0x67d4ff),
-                false,
+                Icon::Plus,
+                Rect::new(add_r.x + (add_r.width - sz) / 2., add_r.y + (add_r.height - sz) / 2., sz, sz),
+                0x67d4ff,
                 layout.tabs_bounds,
             );
         }

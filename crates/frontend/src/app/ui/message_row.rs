@@ -47,7 +47,7 @@ impl ItemId {
         if m.queue.is_some() { return EventRole::User; }
         if m.intent.as_ref().is_some_and(|id| {
             chat.local.pending.iter().any(|p| {
-                &p.request.id == id && matches!(p.request.command, ClientCommand::QueueControl { .. } | ClientCommand::Abort { .. })
+                &p.request.id == id && matches!(p.request.command, ClientCommand::QueueControl { .. })
             })
         }) { EventRole::System } else { EventRole::User }
     }
@@ -521,7 +521,7 @@ fn message_heading(chat: &Chat, id: &MessageId) -> (String, Option<String>, bool
     let prefix = match p.request.command {
         ClientCommand::QueueControl { operation: QueueOperation::Edit { .. }, .. } => "Queue edit · ",
         ClientCommand::QueueControl { operation: QueueOperation::Delete { .. }, .. } => "Queue delete · ",
-        ClientCommand::QueueControl { .. } | ClientCommand::Abort { .. } => "Queue action · ",
+        ClientCommand::QueueControl { .. } => "Queue action · ",
         _ => "",
     };
     (clock::label(p.started_at_ms), Some(format!("{prefix}{}", p.status.label())), matches!(p.status, crate::store::Delivery::Rejected | crate::store::Delivery::Unconfirmed))
