@@ -734,6 +734,14 @@ impl StateStore {
     pub(crate) async fn recover_operations(&self)->Result<()> {
         self.access(|db| {
             let tx=db.transaction()?;
+            let failed_creates=tx.prepare("SELECT id, payload, response FROM operations WHERE response IS NOT NULL")?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for (id, payload, response) in failed_creates {
+                if matches!(serde_json::from_str::<tau_net::ClientCommand>(&payload), Ok(tau_net::ClientCommand::CreateSession { .. }))
+                    && matches!(serde_json::from_str::<ServerMessage>(&response), Ok(ServerMessage::Response { ok: false, uncertain: false, .. }))
+                {
+                    tx.execute("DELETE FROM operations WHERE id=?1", params![id])?;
+                }
+            }
             let ids=tx.prepare("SELECT id FROM operations WHERE response IS NULL")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
                 let mut response=ServerMessage::failure(id.clone(),"Operation interrupted by daemon restart; reconcile its effects before issuing another ID");
