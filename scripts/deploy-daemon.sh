@@ -2,6 +2,9 @@
 # Deploy the isolated Tau 2 daemon without touching stable Tau.
 set -euo pipefail
 
+export HOME="${HOME:-/root}"
+export PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 [[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
