@@ -336,10 +336,17 @@ impl App {
     fn quick_models_rect(&self, session: &str, viewport: Rect) -> Option<Rect> {
         if !self.controller.quick_start(session) { return None; }
         let s = self.ui.scale;
-        let (x, width) = transcript_columns(viewport, s);
+        let empty = self.controller.chats[session].feed.order.is_empty();
+        let (x, width) = if empty {
+            let pad = 12. * s;
+            let width = (viewport.width - pad * 2.).max(160. * s).min(900. * s);
+            (viewport.x + (viewport.width - width) / 2., width)
+        } else {
+            transcript_columns(viewport, s)
+        };
         let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
         let quick_h = quick_models_height(&self.controller, &self.composer, cwd_focused, s, width);
-        let quick_top = if self.controller.chats[session].feed.order.is_empty() {
+        let quick_top = if empty {
             ((viewport.height - quick_h) / 2.).max(12. * s)
         } else { 12. * s };
         Some(Rect::new(x, quick_top, width, quick_h))
@@ -400,7 +407,7 @@ impl App {
         let bubble_width = width * 0.9;
         let quick = self.quick_models_rect(&session, viewport);
         let quick_models = quick.is_some();
-        let quick_end = quick.map_or(12. * s, |q| q.y + q.height);
+        let quick_end = quick.map_or(12. * s, |q| q.y + q.height + 12. * s);
         let signature = (self.controller.chats[&session].feed.revision, bubble_width.to_bits(), s.to_bits());
 
         if self.transcript.reconcile || self.transcript.measured != Some(signature) || self.transcript.generation != self.controller.chats[&session].feed.generation {
@@ -526,7 +533,9 @@ impl App {
         {
             self.ui.dirty |= self.services.renderer.extend_selection(caret);
         }
-        self.paint_minimap(&session, layer, viewport);
+        if !self.transcript.placed.is_empty() {
+            self.paint_minimap(&session, layer, viewport);
+        }
         if let Some(auto) = &self.transcript.autoscroll {
             let a = auto.anchor;
             layer.above();
@@ -601,16 +610,18 @@ impl App {
             }
             self.transcript.history_attempt = None;
         }
-        let (handled_map, scrolled_map) = minimap::route(&mut self.transcript, viewport, s, event, &mut self.ui.interact);
-        if handled_map {
-            if scrolled_map {
-                self.remember_scroll();
-                if matches!(event, Event::Up { .. }) {
-                    let result = self.save_transcript();
-                    self.report(result);
+        if !self.transcript.placed.is_empty() {
+            let (handled_map, scrolled_map) = minimap::route(&mut self.transcript, viewport, s, event, &mut self.ui.interact);
+            if handled_map {
+                if scrolled_map {
+                    self.remember_scroll();
+                    if matches!(event, Event::Up { .. }) {
+                        let result = self.save_transcript();
+                        self.report(result);
+                    }
                 }
+                return true;
             }
-            return true;
         }
         if let Event::Down { point, .. } = *event && contains(viewport, point) {
             self.transcript.minimap.jump = None;
@@ -853,6 +864,113 @@ mod headless_layout_tests {
                 write_png(&dir.join(name), (w, h), &headless.read_rgba8().unwrap());
             }
         }
+
+        drop(headless);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn headless_mobile_new_chat_scroll_selection_and_input_menu() {
+        let root = std::env::temp_dir().join(format!("tau-mobile-newchat-{}", uuid::Uuid::new_v4()));
+        let mut headless = chad::Headless::new(
+            Config {
+                size: (1080, 1200),
+                device_limits: wgpu::Limits { max_texture_dimension_2d: 4096, ..wgpu::Limits::downlevel_defaults() },
+                ..Default::default()
+            },
+            |ctx| {
+                let store = Store::open(root.clone()).map_err(|e| e.to_string())?;
+                Ok(Harness(App::new(ctx, store, Arc::new(|| {}), true).map_err(|e| e.to_string())?))
+            },
+        )
+        .expect("headless mobile init");
+        headless.set_scale_factor(2.5);
+        headless.app.0.back();
+        headless.app.0.controller.model_preferences.slugs = (0..6)
+            .map(|i| format!("antigravity/model-{i}"))
+            .collect();
+        headless.app.0.controller.account.default_cwd = Some("/root/robot/project".into());
+        headless.app.0.new_chat().expect("new chat");
+        for _ in 0..4 { headless.step(0.016); }
+
+        let s = headless.app.0.ui.scale;
+        let bounds = headless.app.0.ui.bounds();
+        let session = headless.app.0.controller.account.selected.clone().unwrap();
+        let (_, _, _, _, composer_top) = headless.app.0.composer.geometry(
+            &headless.app.0.controller, &mut headless.app.0.services.renderer, true, s, bounds, &session,
+        );
+        let tr_b = Rect::new(bounds.x, bounds.y + 57. * s, bounds.width, (composer_top - bounds.y - 57. * s).max(1.));
+        assert!(headless.app.0.transcript.scroll.max > 100. * s, "new chat should scroll on mobile");
+
+        // 1. Vertical touch drag starting on DraftTitle must scroll the New Chat screen.
+        let title_pt = Vec2::new(bounds.x + bounds.width * 0.5, tr_b.y + (12. + 22. + 20.) * s);
+        headless.app.0.press(1, title_pt, true);
+        headless.app.0.motion(1, Vec2::new(title_pt.x, title_pt.y - 40. * s));
+        headless.app.0.motion(1, Vec2::new(title_pt.x, title_pt.y - 90. * s));
+        headless.app.0.release(1, Vec2::new(title_pt.x, title_pt.y - 90. * s));
+        assert!(headless.app.0.transcript.scroll.value > 50. * s, "vertical drag on DraftTitle must scroll");
+
+        // 2. Vertical touch drag on the right edge (no empty minimap) scrolls naturally.
+        let before = headless.app.0.transcript.scroll.value;
+        let right_pt = Vec2::new(bounds.x + bounds.width - 16. * s, tr_b.y + tr_b.height * 0.5);
+        headless.app.0.press(2, right_pt, true);
+        headless.app.0.motion(2, Vec2::new(right_pt.x, right_pt.y - 50. * s));
+        headless.app.0.release(2, Vec2::new(right_pt.x, right_pt.y - 50. * s));
+        assert!(headless.app.0.transcript.scroll.value > before + 20. * s, "right edge drag on empty new chat must scroll down");
+
+        // 3. Focusing DraftTitle and scrolling it offscreen must keep it mounted (no IME drop/keyboard bounce).
+        headless.app.0.transcript.scroll.set(0.);
+        headless.step(0.016);
+        headless.app.0.press(3, title_pt, true);
+        headless.app.0.release(3, title_pt);
+        assert_eq!(headless.app.0.ui.interact.focus, Some(crate::app::ui::Field::DraftTitle));
+        headless.app.0.transcript.scroll.set(headless.app.0.transcript.scroll.max);
+        headless.step(0.016);
+        assert!(headless.app.0.composer.draft_title.is_mounted(), "scrolled-offscreen focused draft field must stay mounted");
+
+        // 4. Long-press on DraftCwd preserves selection_drag across all 3 editors, extends selection, and opens InputMenu.
+        headless.app.0.transcript.scroll.set(0.);
+        headless.step(0.016);
+        let cwd_pt = Vec2::new(bounds.x + 70. * s, tr_b.y + (12. + 74. + 22. + 20.) * s);
+        headless.app.0.actions();
+        headless.app.0.press(4, cwd_pt, true);
+        if let Some(p) = headless.app.0.ui.interact.pressed.as_mut() {
+            p.started = Instant::now() - std::time::Duration::from_millis(500);
+        }
+        headless.step(0.016);
+        assert!(headless.app.0.ui.interact.selection_drag.is_some(), "long-press selection_drag must survive sibling update_editor calls");
+        assert!(!headless.app.0.composer.draft_cwd.selected().is_empty(), "long-press must select a word");
+        let selected_before = headless.app.0.composer.draft_cwd.selected().to_owned();
+        headless.app.0.motion(4, Vec2::new(cwd_pt.x + 90. * s, cwd_pt.y));
+        assert!(headless.app.0.ui.interact.selection_drag.is_some(), "selection_drag must survive sibling route_editor calls");
+        assert_ne!(headless.app.0.composer.draft_cwd.selected(), selected_before, "dragging after long-press must extend selection");
+        headless.app.0.release(4, Vec2::new(cwd_pt.x + 90. * s, cwd_pt.y));
+        let acts = headless.app.0.actions();
+        assert!(acts.iter().any(|a| matches!(a, PlatformAction::InputMenu)), "release after selection drag must request InputMenu");
+
+        // 5. Grabbing a selection handle slightly below the 40dp DraftCwd box drags selection and opens InputMenu.
+        headless.step(0.016);
+        let handles = headless.app.0.composer.draft_cwd.selection_handles(&headless.app.0.services.renderer.text);
+        assert_eq!(handles.len(), 2, "focused DraftCwd selection must expose two handles");
+        let grab_pt = Vec2::new(handles[1].center().x, handles[1].knob.y + handles[1].knob.height + 4. * s);
+        headless.app.0.press(5, grab_pt, true);
+        assert!(headless.app.0.ui.interact.selection_drag.is_some(), "handle grab slightly below 40dp box must claim selection_drag");
+        headless.app.0.motion(5, Vec2::new(grab_pt.x - 80. * s, grab_pt.y));
+        headless.app.0.release(5, Vec2::new(grab_pt.x - 80. * s, grab_pt.y));
+        let acts = headless.app.0.actions();
+        assert!(acts.iter().any(|a| matches!(a, PlatformAction::InputMenu)), "handle drag release must request InputMenu");
+
+        // 6. Long-press on empty DraftTitle must also emit InputMenu (for Paste).
+        headless.app.0.actions();
+        headless.app.0.press(6, title_pt, true);
+        if let Some(p) = headless.app.0.ui.interact.pressed.as_mut() {
+            p.started = Instant::now() - std::time::Duration::from_millis(500);
+        }
+        headless.step(0.016);
+        assert!(headless.app.0.ui.interact.selection_drag.is_some(), "long-press on empty DraftTitle must hold selection_drag");
+        headless.app.0.release(6, title_pt);
+        let acts = headless.app.0.actions();
+        assert!(acts.iter().any(|a| matches!(a, PlatformAction::InputMenu)), "long-press release on empty field must request InputMenu for Paste");
 
         drop(headless);
         let _ = std::fs::remove_dir_all(root);

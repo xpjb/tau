@@ -55,7 +55,7 @@ impl Editor {
     }
     #[cfg(target_os = "android")]
     pub fn native_input(&self) -> Option<TextInputConfig> {
-        if !self.visible { return None; }
+        if !self.mounted { return None; }
         let view = self.view?;
         Some(TextInputConfig {
             id: self.native_id,

@@ -32,7 +32,12 @@ impl Editor {
             let diameter = (view.size * 0.9).min(view.rect.height);
             let x = (caret.x - if start { diameter } else { 0. })
                 .clamp(view.rect.x, (view.rect.x + view.rect.width - diameter).max(view.rect.x));
-            let y = (caret.y + caret.height).min(view.rect.y + view.rect.height - diameter).max(view.rect.y);
+            let max_y = if self.single_line {
+                view.rect.y + view.rect.height - diameter * 0.25
+            } else {
+                view.rect.y + view.rect.height - diameter
+            };
+            let y = (caret.y + caret.height).min(max_y).max(view.rect.y);
             Some(SelectionHandle { start, caret, knob: Rect::new(x, y, diameter, diameter) })
         }).collect()
     }
@@ -48,7 +53,7 @@ impl Editor {
     /// endpoint fixed even when the dragged endpoint crosses it or shrinks back.
     /// The offset keeps a press anywhere in the knob from jumping the caret.
     pub(crate) fn grab_selection_handle(&mut self, text: &TextService, point: Vec2) -> Option<Vec2> {
-        let radius = self.view?.size * 1.5;
+        let radius = self.view?.size * 1.8;
         let handle = self.selection_handles(text).into_iter().filter_map(|h| {
             let center = h.center();
             let distance = (center.x - point.x).powi(2) + (center.y - point.y).powi(2);

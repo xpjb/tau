@@ -152,9 +152,10 @@ struct Android {
     modifiers: ModifiersState,
     touches: HashSet<u64>,
     input: Option<(u64, u64)>,
+    connected_input: Option<u64>,
     last_input_key: Option<(u64, u64, TextInputOptions)>,
     last_caret: Option<PhysicalRect>,
-    input_menu: bool,
+    input_menu: Option<Instant>,
 }
 impl Android {
     fn init_android(ctx: &mut Ctx) -> Result<Self, String> {
@@ -190,9 +191,10 @@ impl Android {
             modifiers: ModifiersState::empty(),
             touches: HashSet::new(),
             input: None,
+            connected_input: None,
             last_input_key: None,
             last_caret: None,
-            input_menu: false,
+            input_menu: None,
         };
         android.layout(ctx);
         Ok(android)
@@ -203,7 +205,7 @@ impl Android {
                 let next = Some((input.id, request));
                 let show = self.input != next;
                 let key = (input.id, input.revision, input.options);
-                let caret_needed = show || self.input_menu || self.last_input_key != Some(key)
+                let caret_needed = show || self.input_menu.is_some() || self.last_input_key != Some(key)
                     || self.app.has_native_selection();
                 if !caret_needed && let Some(prev) = self.last_caret {
                     input.caret_rect = prev;
@@ -223,7 +225,12 @@ impl Android {
             None => (None, Ok(())),
         };
         match result {
-            Ok(()) => self.input = next,
+            Ok(()) => {
+                if next.map(|(id, _)| id) != self.input.map(|(id, _)| id) {
+                    self.connected_input = None;
+                }
+                self.input = next;
+            }
             Err(error) => self.app.report(Err(anyhow::Error::msg(error))),
         }
     }
@@ -273,7 +280,7 @@ impl Android {
         for action in self.app.actions() {
             let save_key = match &action { PlatformAction::SaveDownload { key, .. } => Some(key.clone()), _ => None };
             let result = match action {
-                PlatformAction::InputMenu => { self.input_menu = true; Ok(()) }
+                PlatformAction::InputMenu => { self.input_menu = Some(Instant::now()); Ok(()) }
                 PlatformAction::Haptic => { ctx.selection_haptic(); Ok(()) }
                 PlatformAction::Background => { ctx.move_task_to_back(); Ok(()) }
                 PlatformAction::PickFile { identity, session } => {
@@ -419,6 +426,7 @@ impl ChadApp for Android {
         session_id: TextInputSessionId,
         request: TextInputRequest,
     ) -> TextInputResponse {
+        self.connected_input = Some(session_id.into_raw());
         let response = self.app.text_input_request(session_id, request);
         ctx.request_redraw();
         response
@@ -459,9 +467,18 @@ impl ChadApp for Android {
             log::info!("tau-startup stage=first-frame-rendered elapsed_ms={}", startup.elapsed().as_millis());
         }
         self.sync_input(ctx);
-        if std::mem::take(&mut self.input_menu) && self.input.is_some() {
-            let result = ctx.show_text_menu();
-            self.app.report(result.map_err(anyhow::Error::msg));
+        if let Some(requested_at) = self.input_menu {
+            if let Some((id, _)) = self.input {
+                if self.connected_input == Some(id) || requested_at.elapsed() >= std::time::Duration::from_millis(250) {
+                    self.input_menu = None;
+                    let result = ctx.show_text_menu();
+                    self.app.report(result.map_err(anyhow::Error::msg));
+                } else {
+                    ctx.request_redraw();
+                }
+            } else {
+                self.input_menu = None;
+            }
         }
         if self.app.needs_redraw() {
             ctx.request_redraw();

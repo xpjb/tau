@@ -789,12 +789,17 @@ impl App {
             }
         }
 
+        let was_title_focused = self.ui.interact.focus == Some(Field::DraftTitle);
         let (title_handled, title_edited) = {
             let Self { controller, ui, services, composer, .. } = self;
             route_editor(&mut composer.draft_title, Field::DraftTitle, setup.title_box, clip, true, event, controller, ui, services)
         };
         if title_edited {
             self.draft_title_edited();
+        }
+        if (!was_title_focused && self.ui.interact.focus == Some(Field::DraftTitle)) || title_edited {
+            let top = setup.title_label.y - clip.y + self.transcript.scroll.value;
+            self.transcript.scroll.reveal((top - 12. * s).max(0.), setup.title_box.y + setup.title_box.height - setup.title_label.y + 24. * s, clip.height);
         }
         if title_handled {
             return true;
@@ -809,6 +814,10 @@ impl App {
             self.draft_cwd_edited();
         } else if !was_cwd_focused && self.ui.interact.focus == Some(Field::DraftCwd) {
             self.request_cwd_completions(&session);
+        }
+        if (!was_cwd_focused && self.ui.interact.focus == Some(Field::DraftCwd)) || cwd_edited {
+            let top = setup.cwd_label.y - clip.y + self.transcript.scroll.value;
+            self.transcript.scroll.reveal((top - 12. * s).max(0.), setup.cwd_box.y + setup.cwd_box.height - setup.cwd_label.y + 24. * s, clip.height);
         }
         if cwd_handled {
             return true;
@@ -837,6 +846,9 @@ impl App {
                 self.ui.dirty = true;
             }
             Some(ModelChoice::Select(s, slug)) if Some(&s) == self.controller.account.selected.as_ref() => {
+                if matches!(self.ui.interact.focus, Some(Field::DraftTitle | Field::DraftCwd)) {
+                    self.ui.clear_focus();
+                }
                 let result = self.controller.choose_model(&s, &slug);
                 self.report(result);
             }

@@ -68,6 +68,7 @@ pub struct Editor {
     layout: Option<CachedLayout>,
     view: Option<View>,
     visible: bool,
+    mounted: bool,
     scroll: Vec2, // em-space, independent of transcript scrolling and caret position
     pub(crate) follow_caret: bool,
     motion: [ScrollMotion; 2],
@@ -83,7 +84,7 @@ impl Editor {
             value, caret: Caret { byte_index: end, line_index: 0 }, anchor: end,
             single_line: false, center_one_line: false, goal: None, mouse_selection: None, after_edit: true, follow_caret: true,
             composition: None, undo: Vec::new(), redo: Vec::new(), layout: None,
-            view: None, visible: false, scroll: Vec2::new(0., 0.),
+            view: None, visible: false, mounted: false, scroll: Vec2::new(0., 0.),
             motion: [ScrollMotion::default(), ScrollMotion::default()],
         }
     }
@@ -262,7 +263,14 @@ impl Editor {
         } else { 0. };
         Vec2::new(inner.x - self.scroll.x * view.size, inner.y + center - self.scroll.y * view.size)
     }
-    pub fn hide(&mut self) { self.visible = false; }
+    pub fn hide(&mut self) { self.visible = false; self.mounted = false; }
+    #[cfg(test)]
+    pub(crate) fn is_mounted(&self) -> bool { self.mounted }
+    pub fn offscreen(&mut self, rect: Rect, size: f32, secret: bool) {
+        self.view = Some(View { rect, size, secret });
+        self.visible = false;
+        self.mounted = true;
+    }
     fn place(&mut self, caret: Caret, secret: bool, extend: bool) {
         self.caret = Caret { byte_index: self.source_byte(caret.byte_index, secret), ..caret };
         if !extend { self.anchor = self.caret.byte_index; }
@@ -415,6 +423,12 @@ impl Editor {
         Vec2::new((layout.width_em() + 1.5 / view.size - view.inner().width / view.size).max(0.) * view.size,
             (layout.height_em() - view.inner().height / view.size).max(0.) * view.size)
     }
+    pub(crate) fn can_scroll_axis(&self, text: &TextService, horizontal: bool) -> bool {
+        let Some(view) = self.view else { return false; };
+        let Some(cached) = &self.layout else { return false; };
+        let extent = Self::scroll_extent(text.measure(cached.block), view);
+        if horizontal { extent.x > 0.5 } else { extent.y > 0.5 }
+    }
     pub(crate) fn scroll_input(&mut self, text: &mut TextService, chain: FontChainHandle,
         amount: f32, horizontal: bool, precise: bool) -> bool {
         let Some(view) = self.view else { return false; };
@@ -518,6 +532,7 @@ impl Editor {
         }
         self.view = Some(view);
         self.visible = true;
+        self.mounted = true;
         let inner = view.inner();
         if self.value.is_empty() && self.composition.is_none() {
             let h = size * 1.3;
