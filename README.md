@@ -1,6 +1,6 @@
 # Tau
 
-Tau is a client-server agent harness written in Rust. The daemon (`taud`) runs on a remote host (typically over Tailscale) and owns sessions, SQLite state, file/attachment transfers, and model/agent execution. Native GPU-rendered clients run on Windows and Android over QUIC. Tailnet policy controls daemon reachability; Tau does not add a separate access token.
+Tau is a client-server agent harness written in Rust. The daemon (`taud`) runs on a remote host (typically over Tailscale) and owns sessions, SQLite state, file/attachment transfers, and model/agent execution. Native GPU-rendered clients run on Windows and Android. Tailnet policy controls daemon reachability; Tau does not add a separate access token.
 
 ## Architecture
 
