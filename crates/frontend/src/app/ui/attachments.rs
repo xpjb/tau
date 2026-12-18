@@ -29,7 +29,7 @@ enum BrowserChoice {
 }
 
 struct CardLayout {
-    preview: Option<(Rect, Rect, bool, Option<Rect>)>, // preview_rect, clip, cached_ok, image_rect
+    preview: Option<(Rect, Rect, bool, bool, Option<Rect>)>, // preview_rect, clip, cached_ok, loading, image_rect
     panel: Rect,
     display: AttachmentDisplay,
     exported: bool,
@@ -44,15 +44,18 @@ fn layout_card(
     surface: &'static str,
     rect: Rect,
     viewport: Rect,
+    #[cfg_attr(target_os = "android", allow(unused_variables))]
+    verify_export: bool,
 ) -> CardLayout {
     let s = app.ui.scale;
     let image = file.kind == AttachmentKind::Image;
     let path = app.controller.attachment_path(session, entry);
     let key = Controller::download_key(session, entry);
-    let cached = path.is_file() && app.controller.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none());
+    let download_done = app.controller.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none());
+    let cached = download_done && ((image && app.services.renderer.has_image(&path)) || path.is_file());
     let exported = app.controller.saved_download(session, entry);
     #[cfg(not(target_os = "android"))]
-    let exported = if exported.as_ref().is_some_and(|saved| !std::path::Path::new(&saved.reference).is_file()) {
+    let exported = if verify_export && exported.as_ref().is_some_and(|saved| !std::path::Path::new(&saved.reference).is_file()) {
         if let Err(error) = app.controller.forget_download(session, entry) {
             app.controller.notice = Some(error.to_string().into());
         }
@@ -67,26 +70,36 @@ fn layout_card(
     let caption = file.caption.as_deref().filter(|t| !t.is_empty());
 
     let mut preview_available = false;
+    let mut preview_loading = false;
     let mut preview = None;
     let mut actions_hits = vec![];
     if image {
         let pr = Rect::new(x, panel.y - (224. + if caption.is_some() { 24. } else { 0. }) * s, width, 216. * s);
         let pclip = intersect(pr, viewport);
-        let img_rect = if cached && let Ok((w, h)) = app.services.renderer.image_size(&path) {
-            preview_available = true;
-            let fit = (width / w as f32).min(pr.height / h as f32);
-            let ir = Rect::new(x + (width - w as f32 * fit) / 2., pr.y + (pr.height - h as f32 * fit) / 2., w as f32 * fit, h as f32 * fit);
-            if pclip.width > 0. && pclip.height > 0. {
-                actions_hits.push((
-                    ButtonHit::rounded(CardChoice::Acquire, key_pair(&(&info_key, "preview"), &0u8), pr, viewport, 0., true),
-                    "",
-                ));
+        let img_rect = if cached {
+            match app.services.renderer.image_size(&path) {
+                Ok(Some((w, h))) => {
+                    preview_available = true;
+                    let fit = (width / w as f32).min(pr.height / h as f32);
+                    let ir = Rect::new(x + (width - w as f32 * fit) / 2., pr.y + (pr.height - h as f32 * fit) / 2., w as f32 * fit, h as f32 * fit);
+                    if pclip.width > 0. && pclip.height > 0. {
+                        actions_hits.push((
+                            ButtonHit::rounded(CardChoice::Acquire, key_pair(&(&info_key, "preview"), &0u8), pr, viewport, 0., true),
+                            "",
+                        ));
+                    }
+                    Some(ir)
+                }
+                Ok(None) => {
+                    preview_loading = true;
+                    None
+                }
+                Err(_) => None,
             }
-            Some(ir)
         } else {
             None
         };
-        preview = Some((pr, pclip, cached, img_rect));
+        preview = Some((pr, pclip, cached, preview_loading, img_rect));
     }
 
     let mut display = AttachmentDisplay::new(
@@ -97,11 +110,11 @@ fn layout_card(
         app.services.transfers.saving_downloads.contains(&key),
         app.services.transfers.export_errors.get(&key).map(String::as_str),
     );
-    if display.control == Control::View && !preview_available {
+    if display.control == Control::View && !preview_available && !preview_loading {
         display.status = format!("{}Preview unavailable", file.size.map(|n| format!("{} · ", format_bytes(n))).unwrap_or_default());
         display.failed = true;
     }
-    let control = if display.control == Control::View && !preview_available { Control::Save } else { display.control };
+    let control = if display.control == Control::View && !preview_available && !preview_loading { Control::Save } else { display.control };
     let primary = match control {
         Control::Download | Control::Retry if image && app.services.transfers.export_errors.contains_key(&key) => Some(CardChoice::Save),
         Control::Download | Control::Retry | Control::View => Some(CardChoice::Acquire),
@@ -175,24 +188,24 @@ impl App {
     ) {
         let offscreen = hints.is_none();
         let s = self.ui.scale;
-        let layout = layout_card(self, session, entry, file, surface, rect, viewport);
+        let layout = layout_card(self, session, entry, file, surface, rect, viewport, !offscreen);
         let x = rect.x + 14. * s;
         let width = (rect.width - 28. * s).max(1.);
         let path = self.controller.attachment_path(session, entry);
         let key = Controller::download_key(session, entry);
 
-        if let Some((pr, pclip, cached, img_rect)) = layout.preview {
+        if let Some((pr, pclip, cached, loading, img_rect)) = layout.preview {
             layer.clipped_rounded_rect(pr, 8. * s, color(0x101820), viewport);
             if let Some(ir) = img_rect {
                 layer.images.push((path, ir, pclip));
             } else {
                 let download = self.controller.downloads.get(&key);
-                let label = if cached {
+                let label = if loading || download.is_some_and(|d| !d.status.done) {
+                    "Loading preview…"
+                } else if cached {
                     "Preview unavailable · save original"
                 } else if download.is_some_and(|d| d.status.failure.is_some()) {
                     "Preview unavailable"
-                } else if download.is_some_and(|d| !d.status.done) {
-                    "Loading preview…"
                 } else {
                     "Download to preview"
                 };
@@ -266,7 +279,7 @@ impl App {
         viewport: Rect,
         event: &Event<'_>,
     ) -> bool {
-        let layout = layout_card(self, session, entry, file, surface, rect, viewport);
+        let layout = layout_card(self, session, entry, file, surface, rect, viewport, false);
         let hits: Vec<_> = layout.actions.into_iter().map(|(h, _)| h).collect();
         if let Event::Context(point) = *event
             && let Some(hit) = hits.iter().rev().find(|h| h.contains(point))

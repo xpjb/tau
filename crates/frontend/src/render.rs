@@ -238,6 +238,13 @@ pub struct Selection {
     pub anchor: TextPoint,
     pub focus: TextPoint,
 }
+enum ImageEntry {
+    Pending,
+    Ready(Image),
+    Failed(String),
+}
+type DecodedImage = (PathBuf, Result<(Vec<u8>, u32, u32), String>);
+
 pub struct Renderer {
     pub(crate) trace: Option<trace::Trace>,
     device: wgpu::Device,
@@ -253,7 +260,10 @@ pub struct Renderer {
     image_pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    images: HashMap<PathBuf, Image>,
+    images: HashMap<PathBuf, ImageEntry>,
+    image_bytes: usize,
+    image_tx: std::sync::mpsc::Sender<(PathBuf, u32)>,
+    image_rx: std::sync::mpsc::Receiver<DecodedImage>,
     minimap: HashMap<PathBuf, Image>,
     minimap_bytes: usize,
     icons: HashMap<PathBuf, (u64, Image)>,
@@ -263,7 +273,7 @@ pub struct Renderer {
     tooltip_labels: HashMap<&'static str, crate::tooltip::RichLabel>,
 }
 impl Renderer {
-    pub fn new(ctx: &Ctx) -> Result<Self, String> {
+    pub fn new(ctx: &Ctx, wake: crate::net::Wake) -> Result<Self, String> {
         let mut text = TextService::new();
         let faces = crate::fonts::load(&mut text)?;
         text.set_target(&ctx.device, ctx.surface_format);
@@ -376,6 +386,17 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let (image_tx, req_rx) = std::sync::mpsc::channel::<(PathBuf, u32)>();
+        let (res_tx, image_rx) = std::sync::mpsc::channel::<DecodedImage>();
+        let _ = std::thread::Builder::new().name("tau-image-decode".into()).spawn(move || {
+            while let Ok((path, max_dim)) = req_rx.recv() {
+                let decoded = Self::decode_image(&path, max_dim);
+                if res_tx.send((path, decoded)).is_err() {
+                    break;
+                }
+                wake();
+            }
+        });
         Ok(Self {
             trace: trace::Trace::from_env(&ctx.device, ctx.surface_format),
             device: ctx.device.clone(),
@@ -392,6 +413,9 @@ impl Renderer {
             image_layout,
             sampler,
             images: HashMap::new(),
+            image_bytes: 0,
+            image_tx,
+            image_rx,
             minimap: HashMap::new(),
             minimap_bytes: 0,
             icons: HashMap::new(),
@@ -709,7 +733,7 @@ impl Renderer {
         reader.limits(limits);
         let decoded = reader.decode().map_err(|e| e.to_string())?;
         let decoded = if decoded.width() > max_dim || decoded.height() > max_dim {
-            decoded.thumbnail(max_dim, max_dim)
+            decoded.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
         } else {
             decoded
         };
@@ -717,26 +741,65 @@ impl Renderer {
         let (width, height) = rgba.dimensions();
         Ok((rgba.into_raw(), width, height))
     }
+    pub fn has_image(&self, path: &Path) -> bool {
+        self.images.contains_key(path)
+    }
+    pub fn image_settled(&self, path: &Path) -> bool {
+        matches!(self.images.get(path), Some(ImageEntry::Ready(_) | ImageEntry::Failed(_)))
+    }
+    pub fn poll_images(&mut self) -> bool {
+        const IMAGE_VRAM_LIMIT: usize = if cfg!(target_os = "android") { 64 * 1024 * 1024 } else { 384 * 1024 * 1024 };
+        let mut changed = false;
+        for _ in 0..2 {
+            let Ok((path, decoded)) = self.image_rx.try_recv() else { break; };
+            changed = true;
+            match decoded {
+                Ok((rgba, width, height)) => {
+                    self.image_clock += 1;
+                    let image = self.upload_image(&rgba, width, height, self.image_clock);
+                    let bytes = (width as usize) * (height as usize) * 4;
+                    if let Some(ImageEntry::Ready(old)) = self.images.remove(&path) {
+                        self.image_bytes = self.image_bytes.saturating_sub((old.width as usize) * (old.height as usize) * 4);
+                    }
+                    while self.image_bytes + bytes > IMAGE_VRAM_LIMIT {
+                        let Some(oldest) = self.images.iter()
+                            .filter_map(|(k, v)| match v { ImageEntry::Ready(img) => Some((img.used, k)), _ => None })
+                            .min_by_key(|(used, _)| *used)
+                            .map(|(_, k)| k.clone()) else { break; };
+                        if let Some(ImageEntry::Ready(old)) = self.images.remove(&oldest) {
+                            self.image_bytes = self.image_bytes.saturating_sub((old.width as usize) * (old.height as usize) * 4);
+                        }
+                    }
+                    self.image_bytes += bytes;
+                    self.images.insert(path, ImageEntry::Ready(image));
+                }
+                Err(error) => {
+                    self.images.insert(path, ImageEntry::Failed(error));
+                }
+            }
+        }
+        changed
+    }
     pub fn image_size(
         &mut self,
         path: &Path,
-    ) -> Result<(u32, u32), String> {
+    ) -> Result<Option<(u32, u32)>, String> {
         self.image_clock += 1;
         let clock = self.image_clock;
-        if let Some(image) = self.images.get_mut(path) {
-            image.used = clock;
-            return Ok((image.width, image.height));
+        match self.images.get_mut(path) {
+            Some(ImageEntry::Ready(image)) => {
+                image.used = clock;
+                Ok(Some((image.width, image.height)))
+            }
+            Some(ImageEntry::Failed(error)) => Err(error.clone()),
+            Some(ImageEntry::Pending) => Ok(None),
+            None => {
+                let max_dim = self.device.limits().max_texture_dimension_2d.min(4096);
+                self.images.insert(path.to_owned(), ImageEntry::Pending);
+                let _ = self.image_tx.send((path.to_owned(), max_dim));
+                Ok(None)
+            }
         }
-        let (rgba, width, height) = Self::decode_image(path, 2048)?;
-        let image = self.upload_image(&rgba, width, height, clock);
-        // Bound decoded GPU images with LRU eviction, not the verified originals on disk.
-        if self.images.len() >= 16
-            && let Some(oldest) = self.images.iter().min_by_key(|(_, img)| img.used).map(|(k, _)| k.clone())
-        {
-            self.images.remove(&oldest);
-        }
-        self.images.insert(path.to_owned(), image);
-        Ok((width, height))
     }
     fn make_bind_group(&self, texture: &wgpu::Texture) -> wgpu::BindGroup {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -912,11 +975,11 @@ impl Renderer {
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
             ));
-            let buffers = layer
+            let image_verts: Vec<[f32; 4]> = layer
                 .images
                 .iter()
-                .map(|(_, r, _)| {
-                    let verts = [
+                .flat_map(|(_, r, _)| {
+                    [
                         [r.x, r.y, 0., 0.],
                         [r.x + r.width, r.y, 1., 0.],
                         [r.x, r.y + r.height, 0., 1.],
@@ -927,15 +990,17 @@ impl Renderer {
                     .map(|[x, y, u, v]| {
                         let p = ndc(x, y);
                         [p[0], p[1], u, v]
-                    });
-                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: None,
-                        contents: bytemuck::cast_slice(&verts),
-                        usage: wgpu::BufferUsages::VERTEX,
                     })
                 })
-                .collect::<Vec<_>>();
-            image_buffers.push(buffers);
+                .collect();
+            let image_buf = (!image_verts.is_empty()).then(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&image_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            });
+            image_buffers.push(image_buf);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -961,20 +1026,24 @@ impl Renderer {
                     commands.shape_draws += 1;
                     commands.shape_vertices += u64::from(shapes[i].0);
                 }
-                for (j, (path, _, clip)) in layer.images.iter().enumerate() {
-                    if let Some(image) = self
-                        .images
-                        .get(path)
-                        .or_else(|| self.minimap.get(path))
-                        .or_else(|| self.icons.get(path).map(|(_, image)| image))
-                        && let Some([x, y, w, h]) = scissor(scale_clip(*clip), width, height)
-                    {
-                        pass.set_scissor_rect(x, y, w, h);
-                        pass.set_pipeline(&self.image_pipeline);
-                        pass.set_bind_group(0, &image.bind, &[]);
-                        pass.set_vertex_buffer(0, image_buffers[i][j].slice(..));
-                        pass.draw(0..6, 0..1);
-                        commands.image_draws += 1;
+                if let Some(image_buf) = &image_buffers[i] {
+                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_vertex_buffer(0, image_buf.slice(..));
+                    for (j, (path, _, clip)) in layer.images.iter().enumerate() {
+                        if let Some(image) = self
+                            .images
+                            .get(path)
+                            .and_then(|entry| match entry { ImageEntry::Ready(img) => Some(img), _ => None })
+                            .or_else(|| self.minimap.get(path))
+                            .or_else(|| self.icons.get(path).map(|(_, image)| image))
+                            && let Some([x, y, w, h]) = scissor(scale_clip(*clip), width, height)
+                        {
+                            pass.set_scissor_rect(x, y, w, h);
+                            pass.set_bind_group(0, &image.bind, &[]);
+                            let start = (j * 6) as u32;
+                            pass.draw(start..start + 6, 0..1);
+                            commands.image_draws += 1;
+                        }
                     }
                 }
                 for (index, segment) in batches[i].segments().iter().enumerate() {

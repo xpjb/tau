@@ -93,7 +93,7 @@ impl App {
         let nav = ui::workspace::Navigation::from_model(&controller);
         let show_chats = controller.account.selected.is_none();
         let services = ui::Services {
-            renderer: Renderer::new(ctx).map_err(anyhow::Error::msg)?,
+            renderer: Renderer::new(ctx, wake.clone()).map_err(anyhow::Error::msg)?,
             platform: vec![],
             wake: CounterTicker::new(wake),
             dot_color: controller.health.color(),
@@ -247,6 +247,7 @@ impl App {
             self.ui.dirty |= self.controller.poll();
         }
         let poll_us = poll_started.map_or(0, |s| s.elapsed().as_micros() as u64);
+        self.ui.dirty |= self.services.renderer.poll_images();
         if self.services.transfers.download_identity != self.controller.identity {
             self.services.transfers.download_identity = self.controller.identity.clone();
             self.services.transfers.export_errors.clear();

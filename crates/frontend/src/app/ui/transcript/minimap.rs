@@ -141,13 +141,16 @@ impl App {
             let p_exact = self.transcript.placed[index].exact;
             let p_sender = self.transcript.placed[index].sender;
             let p_error = self.transcript.placed[index].error;
-            let attach_ready = self.controller.chats.get(session)
+            let image_path = self.controller.chats.get(session)
                 .and_then(|chat| row_attachment(chat, &self.transcript.placed[index].item))
-                .is_some_and(|(entry, _)| {
+                .filter(|(_, file)| file.kind == tau_net::AttachmentKind::Image)
+                .and_then(|(entry, _)| {
                     let key = Controller::download_key(session, entry);
-                    self.controller.attachment_path(session, entry).is_file()
-                        && self.controller.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none())
-                }) as u8;
+                    let done = self.controller.downloads.get(&key).is_none_or(|d| d.status.done && d.status.failure.is_none());
+                    done.then(|| self.controller.attachment_path(session, entry))
+                })
+                .filter(|path| self.services.renderer.has_image(path) || path.is_file());
+            let attach_ready = image_path.is_some() as u8;
 
             let row_tex_h = ((p_height * tex_scale).ceil() as u32).max(2);
             let tiles = row_tex_h.div_ceil(MAX_SLICE_H);
@@ -165,7 +168,11 @@ impl App {
                 continue;
             }
 
-            if bake_budget > 0 {
+            let image_pending = image_path.as_ref().is_some_and(|path| !self.services.renderer.image_settled(path));
+            if image_pending && !scrolling && let Some(path) = &image_path {
+                let _ = self.services.renderer.image_size(path);
+            }
+            if bake_budget > 0 && !image_pending {
                 if !p_exact {
                     self.measure_row(index, bubble_w, session);
                     if (self.transcript.placed[index].height - p_height).abs() > 0.5 {
@@ -201,7 +208,7 @@ impl App {
                     else if p_error { rgba(0x3b1c22, 0.8) }
                     else { rgba(0x18212b, 0.75) };
                 layer.clipped_rounded_rect(Rect::new(bx, y0, g.track.width * 0.9, h.max(2.)), 2. * s, fill, clip);
-                pending_bake = true;
+                pending_bake |= !image_pending;
             }
         }
         if pending_bake { self.ui.dirty = true; }

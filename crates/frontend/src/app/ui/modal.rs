@@ -680,7 +680,7 @@ fn paint_viewer(viewer: &mut ImageViewer, ui: &mut Ui, services: &mut Services, 
     let avail_w = (clip.width - 2. * pad).max(1.);
     let avail_h = (clip.height - 2. * pad).max(1.);
     match renderer.image_size(&viewer.spec.path) {
-        Ok((w, h)) => {
+        Ok(Some((w, h))) => {
             let fit = (avail_w / w as f32).min(avail_h / h as f32);
             let width = w as f32 * fit * viewer.zoom;
             let height = h as f32 * fit * viewer.zoom;
@@ -693,6 +693,10 @@ fn paint_viewer(viewer: &mut ImageViewer, ui: &mut Ui, services: &mut Services, 
             let visible = intersect(rect, clip);
             viewer.image_rect = (visible.width > 0. && visible.height > 0.).then_some(visible);
             layer.images.push((viewer.spec.path.clone(), rect, clip));
+        }
+        Ok(None) => {
+            viewer.image_rect = None;
+            renderer.label(layer, "Loading image…", Rect::new(bounds.x + 20. * scale, bounds.y + 80. * scale, bounds.width - 40. * scale, 100. * scale), 15. * scale, color(0x9eaebd), false);
         }
         Err(error) => {
             viewer.image_rect = None;
