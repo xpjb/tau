@@ -1,6 +1,6 @@
 use super::composer::quick_models_height;
 use super::kit::{Cursor, PointerPress, Scroll, key_of, key_pair};
-use super::message_row::{ItemId, is_detail, item_anchor, measure_item};
+use super::message_row::{ItemId, inner_span, is_detail, item_anchor, measure_item};
 use super::{Event, Menu, ModalSpec, Operation};
 use crate::{
     app::{App, Autoscroll, Info, PlatformAction, attachments},
@@ -22,27 +22,11 @@ pub(super) fn minimap_strip_width(viewport_width: f32, scale: f32) -> f32 {
 
 pub(super) fn transcript_columns(viewport: Rect, s: f32) -> (f32, f32) {
     let map_w = minimap::strip_width(viewport.width, s);
-    let gap = 8. * s;
-    let left_pad = 12. * s;
-    let right_limit = viewport.x + viewport.width - map_w - gap;
-    let max_w = (right_limit - (viewport.x + left_pad)).max(160. * s);
-    let width = max_w.min(900. * s);
-    let centered_x = viewport.x + (viewport.width - width) / 2.;
-    let x = centered_x.min(right_limit - width).max(viewport.x + left_pad);
-    (x, width)
+    (viewport.x, (viewport.width - map_w).max(160. * s))
 }
 
-pub(super) fn row_corners(placed: &[Placed], index: usize, s: f32) -> [f32; 4] {
-    let sender = placed[index].sender;
-    let upper = if index > 0 && placed[index - 1].sender == sender { 0. } else { 12. * s };
-    let lower = if placed.get(index + 1).is_some_and(|next| next.sender == sender) { 0. } else { 12. * s };
-    [upper, upper, lower, lower]
-}
-
-fn row_rect(p: &Placed, viewport: Rect, x: f32, width: f32, bubble_width: f32, scroll: f32) -> Rect {
-    let screen_top = viewport.y + p.top - scroll;
-    let rx = x + if p.sender == tau_net::EventRole::User { width - bubble_width } else { 0. };
-    Rect::new(rx, screen_top, bubble_width, p.height)
+fn row_rect(p: &Placed, viewport: Rect, x: f32, width: f32, scroll: f32) -> Rect {
+    Rect::new(x, viewport.y + p.top - scroll, width, p.height)
 }
 
 pub(in crate::app) struct Placed {
@@ -307,13 +291,10 @@ impl App {
         }
     }
     fn place_window(&mut self, session: &str, viewport: Rect, start: f32, quick_models: bool) {
-        let s = self.ui.scale;
         let mut y = start;
-        for index in 0..self.transcript.placed.len() {
-            let joins = self.transcript.placed.get(index + 1).is_some_and(|next| next.sender == self.transcript.placed[index].sender);
-            let p = &mut self.transcript.placed[index];
+        for p in &mut self.transcript.placed {
             p.top = y;
-            y += p.height + if joins { 0. } else { 12. * s };
+            y += p.height;
         }
         self.transcript.scroll.max = (y - viewport.height).max(0.);
         if y < viewport.height {
@@ -338,11 +319,10 @@ impl App {
         let s = self.ui.scale;
         let empty = self.controller.chats[session].feed.order.is_empty();
         let (x, width) = if empty {
-            let pad = 12. * s;
-            let width = (viewport.width - pad * 2.).max(160. * s).min(900. * s);
-            (viewport.x + (viewport.width - width) / 2., width)
+            inner_span(viewport.x, viewport.width, s)
         } else {
-            transcript_columns(viewport, s)
+            let (col_x, col_w) = transcript_columns(viewport, s);
+            inner_span(col_x, col_w, s)
         };
         let cwd_focused = self.ui.interact.focus == Some(super::kit::Field::DraftCwd);
         let quick_h = quick_models_height(&self.controller, &self.composer, cwd_focused, s, width);
@@ -376,12 +356,11 @@ impl App {
             && let Some(index) = self.transcript.placed.iter().position(|p| key_pair(&"row", &p.key) == press.key)
         {
             let (x, width) = transcript_columns(viewport, s);
-            let rect = row_rect(&self.transcript.placed[index], viewport, x, width, width * 0.9, self.transcript.scroll.value);
+            let rect = row_rect(&self.transcript.placed[index], viewport, x, width, self.transcript.scroll.value);
             if rect.y + rect.height >= viewport.y && rect.y <= viewport.y + viewport.height {
-                let corners = row_corners(&self.transcript.placed, index, s);
                 let item = self.transcript.placed[index].item.clone();
                 let key = self.transcript.placed[index].key.clone();
-                self.check_placed_long_press(&item, &key, rect, corners, viewport);
+                self.check_placed_long_press(&item, &key, rect, viewport);
             }
         }
         let now_scrolling = self.transcript.scroll.moving() || self.transcript.minimap.jump.is_some();
@@ -404,11 +383,10 @@ impl App {
         self.transcript.hints.clear();
         let s = self.ui.scale;
         let (x, width) = transcript_columns(viewport, s);
-        let bubble_width = width * 0.9;
         let quick = self.quick_models_rect(&session, viewport);
         let quick_models = quick.is_some();
-        let quick_end = quick.map_or(12. * s, |q| q.y + q.height + 12. * s);
-        let signature = (self.controller.chats[&session].feed.revision, bubble_width.to_bits(), s.to_bits());
+        let quick_end = quick.map_or(0., |q| q.y + q.height + 12. * s);
+        let signature = (self.controller.chats[&session].feed.revision, width.to_bits(), s.to_bits());
 
         if self.transcript.reconcile || self.transcript.measured != Some(signature) || self.transcript.generation != self.controller.chats[&session].feed.generation {
             let chat = &self.controller.chats[&session];
@@ -479,7 +457,7 @@ impl App {
                 Reading::Disclosure(p) => p.key.as_deref().and_then(|key| {
                     (0..self.transcript.placed.len()).find(|&idx| {
                         let item = self.transcript.placed[idx].item.clone();
-                        item_anchor(&item, key, bubble_width, &session, &self.controller, &mut self.services.renderer, s).is_some()
+                        item_anchor(&item, key, width, &session, &self.controller, &mut self.services.renderer, s).is_some()
                     })
                 }),
                 _ => None,
@@ -495,7 +473,7 @@ impl App {
                     .map(|(i, _)| i)
             });
             let Some(index) = candidate else { break; };
-            self.measure_row(index, bubble_width, &session);
+            self.measure_row(index, width, &session);
         }
         self.transcript.scroll.shift_wheel(self.transcript.scroll.value - old_scroll);
         self.transcript.horizontal.max = self.transcript.placed.iter().map(|p| p.overflow).fold(0., f32::max);
@@ -516,12 +494,11 @@ impl App {
             let p = &self.transcript.placed[index];
             if p.top + p.height < top || p.top > bottom { continue; }
             for k in &p.text_keys { pinned.insert(k.clone()); }
-            let rect = row_rect(p, viewport, x, width, bubble_width, self.transcript.scroll.value);
+            let rect = row_rect(p, viewport, x, width, self.transcript.scroll.value);
             if rect.y + rect.height >= viewport.y && rect.y <= viewport.y + viewport.height {
-                let corners = row_corners(&self.transcript.placed, index, s);
                 let item = p.item.clone();
                 let key = p.key.clone();
-                self.paint_placed(&item, &key, &session, rect, corners, viewport, horizontal, false, layer, Some(&mut hints));
+                self.paint_placed(&item, &key, &session, rect, viewport, horizontal, false, layer, Some(&mut hints));
             }
         }
         self.transcript.hints = hints;
@@ -635,15 +612,13 @@ impl App {
         let mut toggle = None;
         if !child {
             let (x, width) = transcript_columns(viewport, s);
-            let bubble_width = width * 0.9;
             let scroll = self.transcript.scroll.value;
             for index in (0..self.transcript.placed.len()).rev() {
-                let rect = row_rect(&self.transcript.placed[index], viewport, x, width, bubble_width, scroll);
+                let rect = row_rect(&self.transcript.placed[index], viewport, x, width, scroll);
                 if rect.y + rect.height < viewport.y || rect.y > viewport.y + viewport.height { continue; }
-                let corners = row_corners(&self.transcript.placed, index, s);
                 let item = self.transcript.placed[index].item.clone();
                 let key = self.transcript.placed[index].key.clone();
-                let (handled, t) = self.route_placed(&item, &key, &session, rect, corners, viewport, event);
+                let (handled, t) = self.route_placed(&item, &key, &session, rect, viewport, event);
                 if t.is_some() { toggle = t; }
                 if handled { child = true; break; }
             }
@@ -848,9 +823,9 @@ mod headless_layout_tests {
         let map_left = bounds.x + bounds.width - minimap_strip_width(bounds.width, s);
         assert!(headless.app.0.transcript.scroll.max > 0., "fixture should scroll");
         for p in &headless.app.0.transcript.placed {
-            let rect = row_rect(p, viewport, col_x, col_w, col_w * 0.9, headless.app.0.transcript.scroll.value);
+            let rect = row_rect(p, viewport, col_x, col_w, headless.app.0.transcript.scroll.value);
             if rect.y + rect.height >= viewport.y && rect.y <= viewport.y + viewport.height {
-                assert!(rect.x + rect.width < map_left, "mobile row right {} overlapped minimap left {}", rect.x + rect.width, map_left);
+                assert!(rect.x + rect.width <= map_left + 0.01, "mobile row right {} overlapped minimap left {}", rect.x + rect.width, map_left);
             }
         }
         if let Ok(dir) = std::env::var("TAU_DUMP_MINIMAP_DIR") {

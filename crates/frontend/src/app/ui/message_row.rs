@@ -217,6 +217,12 @@ fn message_source(chat: &Chat, id: &MessageId, user: bool) -> String {
     source
 }
 
+pub(super) fn inner_span(rect_x: f32, band_w: f32, s: f32) -> (f32, f32) {
+    let pad = if band_w / s < 700. { 12. * s } else { 24. * s };
+    let w = (band_w - pad * 2.).max(120. * s).min(960. * s);
+    (rect_x + (band_w - w) * 0.5, w)
+}
+
 pub(super) fn measure_item(
     item: &ItemId,
     row_key: &str,
@@ -226,7 +232,7 @@ pub(super) fn measure_item(
     renderer: &mut Renderer,
     s: f32,
 ) -> (f32, Vec<String>, f32) {
-    let text_width = width - 28. * s;
+    let (_, text_width) = inner_span(0., width, s);
     match item {
         ItemId::Tool(id) => {
             let tool_w = text_width - 16. * s;
@@ -274,7 +280,8 @@ pub(super) fn item_anchor(
         ItemId::Details { key: k, .. } => (k == key).then_some(26. * s),
         ItemId::Tool(id) => {
             if key == format!("tool:{id}") { return Some(0.); }
-            let tl = tool_layout(id, width - 44. * s, session, model, renderer, s, false);
+            let (_, text_width) = inner_span(0., width, s);
+            let tl = tool_layout(id, text_width - 16. * s, session, model, renderer, s, false);
             tl.sections.iter().find(|sec| sec.open.is_some() && sec.key == key).map(|sec| sec.heading_top)
         }
         ItemId::Message(_) => None,
@@ -301,8 +308,8 @@ impl App {
         let _ = self.open_modal(ModalSpec::Menu(menu));
     }
 
-    pub(super) fn check_placed_long_press(&mut self, item: &ItemId, row_key: &str, rect: Rect, corners: [f32; 4], clip: Rect) -> bool {
-        let hits = [row_hit(row_key, rect, corners, clip)];
+    pub(super) fn check_placed_long_press(&mut self, item: &ItemId, row_key: &str, rect: Rect, clip: Rect) -> bool {
+        let hits = [row_hit(row_key, rect, [0.; 4], clip)];
         if let Some(((), point)) = held_hit(&hits, &self.ui.interact) {
             self.ui.interact.pressed = None;
             self.open_row_menu(item, row_key, point);
@@ -318,7 +325,6 @@ impl App {
         row_key: &str,
         session: &str,
         rect: Rect,
-        corners: [f32; 4],
         clip: Rect,
         horizontal: f32,
         offscreen: bool,
@@ -326,18 +332,33 @@ impl App {
         hints: Option<&mut Vec<(Rect, Info)>>,
     ) {
         let s = self.ui.scale;
-        let user = item.sender(&self.controller.chats[session]) == EventRole::User;
-        layer.clipped_corners(rect, corners, color(if user { 0x164e63 } else { 0x18212b }), clip);
-        if !offscreen {
-            let pinned = self.modal.as_ref().and_then(super::Modal::menu_section) == Some(row_key);
-            self.ui.interact.highlight(layer, key_pair(&"row", &row_key), rect, corners, clip, true, pinned);
+        let chat = &self.controller.chats[session];
+        let user = item.sender(chat) == EventRole::User;
+        let is_err = match item {
+            ItemId::Message(id) => message_heading(chat, id).2,
+            _ => false,
+        };
+        let (bg, accent, divider) = match item {
+            ItemId::Details { .. } | ItemId::Tool(_) => (0x101720, None, 0x1d2733),
+            ItemId::Message(_) if is_err => (0x2b1820, Some(0xe07078), 0x452430),
+            ItemId::Message(_) if user => (0x1b2b3f, Some(0x4ca6d6), 0x25374c),
+            ItemId::Message(_) => (0x131b24, None, 0x1d2733),
+        };
+        layer.clipped_rect(rect, color(bg), clip);
+        if let Some(bar) = accent {
+            layer.clipped_rect(Rect::new(rect.x, rect.y, (2.5 * s).max(2.), rect.height), color(bar), clip);
         }
-        let x = rect.x + 14. * s;
-        let width = rect.width - 28. * s;
+        if !offscreen {
+            let hairline = s.max(1.);
+            layer.clipped_rect(Rect::new(rect.x, rect.y + rect.height - hairline, rect.width, hairline), color(divider), clip);
+            let pinned = self.modal.as_ref().and_then(super::Modal::menu_section) == Some(row_key);
+            self.ui.interact.highlight(layer, key_pair(&"row", &row_key), rect, [0.; 4], clip, true, pinned);
+        }
+        let (x, width) = inner_span(rect.x, rect.width, s);
         match item {
             ItemId::Tool(id) => {
                 let tl = tool_layout(id, width - 16. * s, session, &self.controller, &mut self.services.renderer, s, false);
-                layer.clipped_rect(Rect::new(x + 4. * s, rect.y, width - 4. * s, rect.height), color(0x111922), clip);
+                layer.clipped_rect(Rect::new(x + 4. * s, rect.y, width - 4. * s, rect.height), color(0x0d131a), clip);
                 paint_disclosure(row_key, &tl.heading_key, &tl.heading_label, Some(tl.open), tl.error, x + 8. * s, rect.y, 0., width - 8. * s, clip, s, offscreen, layer, &mut self.services.renderer, &mut self.ui.interact);
                 for sec in &tl.sections {
                     paint_disclosure(row_key, &sec.key, sec.label, sec.open, sec.error, x + 16. * s, rect.y, sec.heading_top, width - 16. * s, clip, s, offscreen, layer, &mut self.services.renderer, &mut self.ui.interact);
@@ -368,7 +389,7 @@ impl App {
                 let (timestamp, title, error) = message_heading(chat, id);
                 let attachment = row_attachment(chat, item).map(|(e, f)| (e.to_owned(), f.clone()));
                 if !thinking {
-                    self.services.renderer.clipped_label(layer, &timestamp, Rect::new(x, rect.y + 8. * s, width, 16. * s), 11. * s, color(if user { 0xa7bdc9 } else { 0x82909f }), false, clip);
+                    self.services.renderer.clipped_label(layer, &timestamp, Rect::new(x, rect.y + 8. * s, width, 16. * s), 11. * s, color(if user { 0x9bb5cc } else { 0x82909f }), false, clip);
                 }
                 let text_top = rect.y + if thinking { 0. } else if title.is_some() { 50. * s } else { 28. * s };
                 if let Some(title) = title {
@@ -376,7 +397,8 @@ impl App {
                 }
                 self.services.renderer.message(layer, row_key, Vec2::new(x, text_top), intersect(clip, Rect::new(x, clip.y, width, clip.height)), horizontal, offscreen);
                 if let Some((entry, file)) = attachment {
-                    self.paint_attachment_card(layer, session, &entry, &file, "chat", rect, clip, hints);
+                    let card_rect = Rect::new(x - 14. * s, rect.y, width + 28. * s, rect.height);
+                    self.paint_attachment_card(layer, session, &entry, &file, "chat", card_rect, clip, hints);
                 }
             }
         }
@@ -389,20 +411,19 @@ impl App {
         row_key: &str,
         session: &str,
         rect: Rect,
-        corners: [f32; 4],
         clip: Rect,
         event: &Event<'_>,
     ) -> (bool, Option<(String, bool)>) {
         if rect.width <= 0. || rect.height <= 0. { return (false, None); }
-        let attachment = row_attachment(&self.controller.chats[session], item).map(|(e, f)| (e.to_owned(), f.clone()));
-        if let Some((entry, file)) = attachment
-            && self.route_attachment_card(session, &entry, &file, "chat", rect, clip, event)
-        {
-            return (true, None);
-        }
         let s = self.ui.scale;
-        let x = rect.x + 14. * s;
-        let width = rect.width - 28. * s;
+        let (x, width) = inner_span(rect.x, rect.width, s);
+        let attachment = row_attachment(&self.controller.chats[session], item).map(|(e, f)| (e.to_owned(), f.clone()));
+        if let Some((entry, file)) = attachment {
+            let card_rect = Rect::new(x - 14. * s, rect.y, width + 28. * s, rect.height);
+            if self.route_attachment_card(session, &entry, &file, "chat", card_rect, clip, event) {
+                return (true, None);
+            }
+        }
         let mut disc_hits = Vec::new();
         match item {
             ItemId::Details { key, first } => {
@@ -437,7 +458,7 @@ impl App {
             let (handled, toggled, _) = route_buttons(&disc_hits, event, s, &mut self.ui.interact);
             if toggled.is_some() || handled { return (true, toggled); }
         }
-        let hit = row_hit(row_key, rect, corners, clip);
+        let hit = row_hit(row_key, rect, [0.; 4], clip);
         if let Some((_, point)) = context_hit(&[hit.clone()], event, &self.ui.interact) {
             if matches!(event, Event::Up { .. }) { self.ui.interact.pressed = None; }
             self.open_row_menu(item, row_key, point);

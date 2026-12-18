@@ -1,4 +1,4 @@
-use super::{Transcript, row_corners, transcript_columns};
+use super::{Transcript, transcript_columns};
 use super::super::message_row::row_attachment;
 use crate::{
     app::{
@@ -15,12 +15,14 @@ use sanscale::{Color, Rect, Vec2};
 use std::{path::PathBuf, time::Instant};
 use tau_net::EventRole;
 
-const STRIP_WIDTH_DP: f32 = 58.;
+const MOBILE_STRIP_WIDTH_DP: f32 = 64.;
+const DESKTOP_STRIP_WIDTH_DP: f32 = 88.;
 const MAX_SLICE_H: u32 = 1024;
 const JUMP_TAU_SECS: f32 = 0.035;
 
 pub(super) fn strip_width(viewport_width: f32, scale: f32) -> f32 {
-    (STRIP_WIDTH_DP * scale).min(viewport_width * 0.15).max(32. * scale)
+    let dp = if viewport_width / scale < 760. { MOBILE_STRIP_WIDTH_DP } else { DESKTOP_STRIP_WIDTH_DP };
+    (dp * scale).min(viewport_width * 0.22).max(32. * scale)
 }
 
 fn rgba(hex: u32, alpha: f32) -> Color {
@@ -121,7 +123,6 @@ impl App {
         if clip.width <= 0. || clip.height <= 0. { return; }
 
         let (_, col_w) = transcript_columns(viewport, s);
-        let bubble_w = col_w * 0.9;
         let tex_w = (g.track.width * 1.5).round().clamp(96., 320.) as u32;
         let tex_scale = tex_w as f32 / col_w.max(1.);
         let scrolling = self.transcript.scroll.moving() || dragging || self.transcript.minimap.jump.is_some();
@@ -129,6 +130,7 @@ impl App {
         let mut pending_bake = false;
 
         layer.above();
+        layer.clipped_rect(g.track, color(0x0b1016), clip);
         for index in 0..self.transcript.placed.len() {
             let p_top = self.transcript.placed[index].top;
             let p_height = self.transcript.placed[index].height;
@@ -174,7 +176,7 @@ impl App {
             }
             if bake_budget > 0 && !image_pending {
                 if !p_exact {
-                    self.measure_row(index, bubble_w, session);
+                    self.measure_row(index, col_w, session);
                     if (self.transcript.placed[index].height - p_height).abs() > 0.5 {
                         self.ui.dirty = true;
                     }
@@ -183,8 +185,6 @@ impl App {
                 let row_tex_h = ((exact_h * tex_scale).ceil() as u32).max(2);
                 let tiles = row_tex_h.div_ceil(MAX_SLICE_H);
                 let item = self.transcript.placed[index].item.clone();
-                let corners = row_corners(&self.transcript.placed, index, s);
-                let bx = if p_sender == EventRole::User { col_w - bubble_w } else { 0. };
                 for t in 0..tiles {
                     let tile_tex_h = (row_tex_h - t * MAX_SLICE_H).min(MAX_SLICE_H);
                     let slice_top = (t * MAX_SLICE_H) as f32 / tex_scale;
@@ -192,8 +192,8 @@ impl App {
                     let mut tile_layer = Layer::default();
                     self.paint_placed(
                         &item, &p_key, session,
-                        Rect::new(bx, -slice_top, bubble_w, exact_h),
-                        corners, Rect::new(0., 0., col_w, slice_h),
+                        Rect::new(0., -slice_top, col_w, exact_h),
+                        Rect::new(0., 0., col_w, slice_h),
                         0., true, &mut tile_layer, None,
                     );
                     let k = tile_key(t);
@@ -203,17 +203,17 @@ impl App {
                 }
                 bake_budget -= 1;
             } else {
-                let bx = g.track.x + if p_sender == EventRole::User { g.track.width * 0.1 } else { 0. };
-                let fill = if p_sender == EventRole::User { rgba(0x164e63, 0.75) }
-                    else if p_error { rgba(0x3b1c22, 0.8) }
-                    else { rgba(0x18212b, 0.75) };
-                layer.clipped_rounded_rect(Rect::new(bx, y0, g.track.width * 0.9, h.max(2.)), 2. * s, fill, clip);
+                let fill = if p_error { rgba(0x2b1820, 0.9) }
+                    else if p_sender == EventRole::User { rgba(0x1b2b3f, 0.9) }
+                    else { rgba(0x131b24, 0.85) };
+                layer.clipped_rect(Rect::new(g.track.x, y0, g.track.width, h.max(2.)), fill, clip);
                 pending_bake |= !image_pending;
             }
         }
         if pending_bake { self.ui.dirty = true; }
 
         layer.above();
+        layer.clipped_rect(Rect::new(g.track.x, clip.y, s.max(1.), clip.height), color(0x24303d), clip);
         let slider_fill = if dragging { rgba(0x67d4ff, 0.24) } else if hovered { rgba(0x94a3b8, 0.22) } else { rgba(0x94a3b8, 0.13) };
         let edge_color = if dragging { rgba(0x67d4ff, 0.92) } else if hovered { rgba(0x67d4ff, 0.68) } else { rgba(0x94a3b8, 0.42) };
         layer.clipped_rect(g.slider, slider_fill, clip);
@@ -358,7 +358,7 @@ mod tests {
     fn short_transcript_uses_direct_scale_and_jumps_to_clicked_document_position() {
         let viewport = Rect::new(0., 0., 1000., 800.);
         let g = Geometry::compute(viewport, 0., 1600., 1.).unwrap();
-        assert_eq!(g.track.width, 58.);
+        assert_eq!(g.track.width, DESKTOP_STRIP_WIDTH_DP);
         assert_eq!(g.map_scroll, 0.);
         assert!((g.slider.height - viewport.height * g.scale_y).abs() < 0.01);
         assert_eq!(g.slider.y, 0.);

@@ -127,9 +127,17 @@ impl Composer {
     }
     pub fn geometry(&mut self, model: &crate::controller::Controller, renderer: &mut Renderer, mobile: bool, scale: f32, b: Rect, session: &str) -> (f32, f32, f32, f32, f32) {
         let s = scale;
-        let files = &model.chats[session].local.files;
-        let width = (b.width - 28. * s).min(900. * s).max(160. * s);
-        let x = b.x + (b.width - width) / 2.;
+        let chat = &model.chats[session];
+        let files = &chat.local.files;
+        let desktop_map = b.width / s >= 760. && !chat.feed.order.is_empty();
+        let avail_w = if desktop_map {
+            (b.width - super::transcript::minimap_strip_width(b.width, s)).max(160. * s)
+        } else {
+            b.width
+        };
+        let pad = if b.width / s < 760. { 12. * s } else { 24. * s };
+        let width = (avail_w - pad * 2.).min(960. * s).max(160. * s);
+        let x = b.x + (avail_w - width) * 0.5;
         let editor_h = self.editor.height(renderer, width - 132. * s, 16. * s);
         let queue = &model.chats[session].feed.queue;
         let controls = queue.control.as_ref().is_some_and(|c| matches!(c.status.as_str(), "waiting" | "applying"));
