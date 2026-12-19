@@ -352,6 +352,13 @@ impl App {
             let hairline = s.max(1.);
             layer.clipped_rect(Rect::new(rect.x, rect.y + rect.height - hairline, rect.width, hairline), color(divider), clip);
             let pinned = self.modal.as_ref().and_then(super::Modal::menu_section) == Some(row_key);
+            if !pinned
+                && self.ui.interact.hovered.is_some_and(|(k, _)| k == key_pair(&"row-hover", &row_key))
+                && self.ui.interact.pressed.is_none()
+                && self.ui.interact.hover.is_some_and(|p| contains(clip, p) && contains(rect, p))
+            {
+                layer.clipped_rect(rect, sanscale::Color([1., 1., 1., 0.003]), clip);
+            }
             self.ui.interact.highlight(layer, key_pair(&"row", &row_key), rect, [0.; 4], clip, true, pinned);
         }
         let (x, width) = inner_span(rect.x, rect.width, s);
@@ -466,7 +473,7 @@ impl App {
         }
         if let Event::Hover(Some(point)) = *event && hit.contains(point) {
             let text = matches!(item, ItemId::Message(_)) && self.services.renderer.hit_link(point).is_none();
-            self.ui.interact.hovered = Some((hit.key, if text { Cursor::Text } else { Cursor::Pointer }));
+            self.ui.interact.hovered = Some((key_pair(&"row-hover", &row_key), if text { Cursor::Text } else { Cursor::Pointer }));
             return (true, None);
         }
         if matches!(event, Event::Down { touch: false, .. }) { return (false, None); }
