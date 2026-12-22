@@ -628,6 +628,73 @@ impl Renderer {
         }
         nearest.map(|(point, _, _)| point)
     }
+    pub fn text_at(&self, point: Vec2, max_dy: f32, max_dx: f32) -> Option<TextPoint> {
+        let mut best: Option<(TextPoint, f32, f32)> = None;
+        for key in &self.message_order {
+            let Some((scene, clip)) = self.scenes.get(key) else {
+                continue;
+            };
+            if !contains(*clip, point) {
+                continue;
+            }
+            let m = &self.messages[key];
+            if let Some((byte, dy, dx)) = m.view.nearest_source(scene, point, &self.text, &m.doc)
+                && dy <= max_dy
+                && dx <= max_dx
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, y, x)| dy < *y || dy == *y && dx < *x)
+            {
+                best = Some((
+                    TextPoint {
+                        key: key.clone(),
+                        byte,
+                    },
+                    dy,
+                    dx,
+                ));
+            }
+        }
+        best.map(|(point, _, _)| point)
+    }
+    pub fn select_word_at(&mut self, point: &TextPoint) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(entry) = self.messages.get(&point.key) else {
+            return;
+        };
+        let byte = point.byte.min(entry.source.len());
+        let range = entry
+            .source
+            .split_word_bound_indices()
+            .find(|(at, word)| *at <= byte && byte < at + word.len())
+            .or_else(|| entry.source.split_word_bound_indices().next_back())
+            .map_or(byte..byte, |(at, word)| at..at + word.len());
+        self.selection = Some(Selection {
+            anchor: TextPoint {
+                key: point.key.clone(),
+                byte: range.start,
+            },
+            focus: TextPoint {
+                key: point.key.clone(),
+                byte: range.end,
+            },
+        });
+    }
+    pub fn select_message(&mut self, key: &str) {
+        let Some(entry) = self.messages.get(key) else {
+            return;
+        };
+        self.selection = Some(Selection {
+            anchor: TextPoint {
+                key: key.to_owned(),
+                byte: 0,
+            },
+            focus: TextPoint {
+                key: key.to_owned(),
+                byte: entry.source.len(),
+            },
+        });
+    }
     pub fn begin_selection(&mut self, point: TextPoint) {
         self.selection = Some(Selection {
             anchor: point.clone(),

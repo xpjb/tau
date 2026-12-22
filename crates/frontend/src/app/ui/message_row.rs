@@ -480,10 +480,18 @@ impl App {
         let (handled, clicked, _) = route_buttons(&[hit], event, s, &mut self.ui.interact);
         if clicked.is_some()
             && let Event::Up { point, .. } = *event
-            && let Some(link) = self.services.renderer.hit_link(point)
         {
-            let result = self.open_modal(ModalSpec::Operation(Operation::Link(link)));
-            self.report(result);
+            let clicks = self.ui.interact.clicks.press(key_pair(&"row", &row_key), self.ui.input_serial, point, s * 4., std::time::Instant::now());
+            if clicks == 2 && let Some(caret) = self.services.renderer.text_at(point, 10. * s, 16. * s) {
+                self.services.renderer.select_word_at(&caret);
+                self.open_row_menu(item, row_key, point);
+            } else if clicks >= 3 && let Some(caret) = self.services.renderer.text_at(point, 10. * s, 16. * s) {
+                self.services.renderer.select_message(&caret.key);
+                self.open_row_menu(item, row_key, point);
+            } else if let Some(link) = self.services.renderer.hit_link(point) {
+                let result = self.open_modal(ModalSpec::Operation(Operation::Link(link)));
+                self.report(result);
+            }
         }
         (handled, None)
     }

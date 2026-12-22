@@ -629,8 +629,13 @@ impl App {
         match *event {
             Event::Down { pointer, point, touch: false } if !child && contains(viewport, point) => {
                 if let Some(caret) = self.services.renderer.nearest_text(point) {
-                    self.services.renderer.begin_selection(caret);
-                    self.transcript.selecting = true;
+                    let clicks = self.ui.interact.clicks.press(sel_key, self.ui.input_serial, point, s, Instant::now());
+                    match clicks {
+                        2 => self.services.renderer.select_word_at(&caret),
+                        3.. => self.services.renderer.select_message(&caret.key),
+                        _ => self.services.renderer.begin_selection(caret),
+                    }
+                    self.transcript.selecting = clicks == 1;
                     self.ui.interact.focus = None;
                     self.ui.interact.pressed = Some(PointerPress::new(sel_key, pointer, point, false, true, Instant::now()));
                     child = true;
@@ -946,6 +951,17 @@ mod headless_layout_tests {
         headless.app.0.release(6, title_pt);
         let acts = headless.app.0.actions();
         assert!(acts.iter().any(|a| matches!(a, PlatformAction::InputMenu)), "long-press release on empty field must request InputMenu for Paste");
+
+        // 7. Double-tap on a word in DraftCwd selects the whole word and opens InputMenu.
+        headless.app.0.actions();
+        headless.app.0.press(7, cwd_pt, true);
+        headless.app.0.release(7, cwd_pt);
+        assert!(headless.app.0.composer.draft_cwd.selected().is_empty(), "single tap places caret without selecting");
+        headless.app.0.press(8, Vec2::new(cwd_pt.x + 2. * s, cwd_pt.y), true);
+        headless.app.0.release(8, Vec2::new(cwd_pt.x + 2. * s, cwd_pt.y));
+        assert!(!headless.app.0.composer.draft_cwd.selected().is_empty(), "double-tap must select whole word");
+        let acts = headless.app.0.actions();
+        assert!(acts.iter().any(|a| matches!(a, PlatformAction::InputMenu)), "double-tap word select must request InputMenu");
 
         drop(headless);
         let _ = std::fs::remove_dir_all(root);

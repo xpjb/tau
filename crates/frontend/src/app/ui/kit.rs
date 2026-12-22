@@ -595,6 +595,7 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
                     }
                 }
                 if p.claimed || p.past_drag(point, scale) {
+                    interact.clicks.last = None;
                     editor.sample_scroll(point, scale, now);
                     if let Some(pr) = interact.pressed.as_mut() { pr.dragged = true; pr.claimed = true; pr.point = point; }
                     let amount = if editor.single_line { p.point.x - point.x } else { p.point.y - point.y };
@@ -614,10 +615,19 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
         super::Event::Up { pointer, point } if press.is_some_and(|p| p.pointer == pointer) => {
             let p = interact.pressed.take().unwrap();
             let mut focus_native = false;
-            if enabled && !p.dragged && inside(point) && mobile {
+            if enabled && !p.dragged && inside(point) && (p.touch || mobile) {
                 interact.focus = Some(field);
-                editor.hit(&mut renderer.text, renderer.faces.prose[0], point, false);
-                if p.held() { editor.select_word(); services.platform.push(PlatformAction::InputMenu); }
+                if p.held() {
+                    editor.hit(&mut renderer.text, renderer.faces.prose[0], point, false);
+                    editor.select_word();
+                    services.platform.push(PlatformAction::InputMenu);
+                } else {
+                    let clicks = interact.clicks.press(editor.native_id(), input_serial, point, scale * 4., now);
+                    editor.mouse_down(&mut renderer.text, renderer.faces.prose[0], point, clicks, false);
+                    if clicks >= 2 {
+                        services.platform.push(PlatformAction::InputMenu);
+                    }
+                }
                 focus_native = true;
             }
             interact.dirty = true;
