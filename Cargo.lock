@@ -402,7 +402,7 @@ dependencies = [
 [[package]]
 name = "barkdown"
 version = "0.1.0"
-source = "git+https://github.com/xpjb/barkdown?rev=f7accf5f57c65963992b8a4b06d3f87ea5e85b90#f7accf5f57c65963992b8a4b06d3f87ea5e85b90"
+source = "git+https://github.com/xpjb/barkdown?rev=2341737766f6ac9c39ed29f4735ab7172d9efe4b#2341737766f6ac9c39ed29f4735ab7172d9efe4b"
 dependencies = [
  "ropey",
  "sanscale",
@@ -631,7 +631,7 @@ dependencies = [
 [[package]]
 name = "chad"
 version = "0.3.0"
-source = "git+https://github.com/xpjb/chad?rev=17e142cfc04b1008c19af5ed656e2dc19299b57e#17e142cfc04b1008c19af5ed656e2dc19299b57e"
+source = "git+https://github.com/xpjb/chad?rev=c3bb7e50809676242ed87e8701c8c2636a6e7e80#c3bb7e50809676242ed87e8701c8c2636a6e7e80"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
@@ -934,7 +934,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dpi"
 version = "0.1.2"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 
 [[package]]
 name = "endi"
@@ -3011,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "sanscale"
 version = "0.1.0"
-source = "git+https://github.com/xpjb/sanscale?rev=fd019322ce7066c11f1be3d8b40c2fea1c72f245#fd019322ce7066c11f1be3d8b40c2fea1c72f245"
+source = "git+https://github.com/xpjb/sanscale?rev=43d8754f8b97c78b513d710cd67e7e0c0ed61b53#43d8754f8b97c78b513d710cd67e7e0c0ed61b53"
 dependencies = [
  "bytemuck",
  "glam",
@@ -4705,7 +4705,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "cfg_aliases",
@@ -4731,7 +4731,7 @@ dependencies = [
 [[package]]
 name = "winit-android"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "dpi",
@@ -4746,7 +4746,7 @@ dependencies = [
 [[package]]
 name = "winit-appkit"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "block2",
@@ -4768,7 +4768,7 @@ dependencies = [
 [[package]]
 name = "winit-common"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "block2",
  "dpi",
@@ -4786,7 +4786,7 @@ dependencies = [
 [[package]]
 name = "winit-core"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "cursor-icon",
@@ -4800,7 +4800,7 @@ dependencies = [
 [[package]]
 name = "winit-orbital"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "dpi",
@@ -4816,7 +4816,7 @@ dependencies = [
 [[package]]
 name = "winit-uikit"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "block2",
@@ -4836,7 +4836,7 @@ dependencies = [
 [[package]]
 name = "winit-wayland"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "calloop",
@@ -4863,7 +4863,7 @@ dependencies = [
 [[package]]
 name = "winit-web"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "atomic-waker",
  "bitflags 2.13.1",
@@ -4885,7 +4885,7 @@ dependencies = [
 [[package]]
 name = "winit-win32"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "cursor-icon",
@@ -4903,7 +4903,7 @@ dependencies = [
 [[package]]
 name = "winit-x11"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=0b41e88e78a7e6fc909f0c4271af5c1741619aac#0b41e88e78a7e6fc909f0c4271af5c1741619aac"
 dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
