@@ -101,11 +101,11 @@ impl Composer {
             }
             ui.dirty = true;
         } else {
-            if self.editor.value != value {
+            if self.editor.text != value {
                 self.replace(value, ui);
             }
             if ui.interact.focus != Some(Field::DraftCwd)
-                && self.draft_cwd.value.is_empty()
+                && self.draft_cwd.text.is_empty()
                 && !cwd_value.is_empty()
                 && model.account.selected.as_deref().is_some_and(|id| model.quick_start(id))
             {
@@ -188,7 +188,7 @@ fn layout_composer(app: &mut App, bounds: Rect, session: &str) -> ComposerLayout
         .filter(|c| matches!(c.status.as_str(), "waiting" | "applying"));
     let summary = app.controller.account.sessions.iter().find(|s| s.id == session);
     let ratio = context_usage_display(summary.and_then(|s| s.context_usage)).0;
-    let can_send = (!app.composer.editor.value.trim().is_empty() || !files.is_empty()) && (!in_code || code_ready);
+    let can_send = (!app.composer.editor.text.trim().is_empty() || !files.is_empty()) && (!in_code || code_ready);
 
     let mut buttons = vec![];
     let mut push = |choice: Choice, label: String, icon: Option<(Icon, f32)>, rect: Rect, style: ButtonStyle, enabled: bool| {
@@ -219,11 +219,11 @@ fn layout_composer(app: &mut App, bounds: Rect, session: &str) -> ComposerLayout
         push(Choice::RemoveFile(file.id.clone()), label, None, Rect::new(fx, row_y, fw, 30. * s), ButtonStyle::Tonal, true);
         fx += fw + 6. * s;
     }
-    if app.composer.editor.value.starts_with('/')
-        && !app.composer.editor.value.contains('\n')
+    if app.composer.editor.text.starts_with('/')
+        && !app.composer.editor.text.contains('\n')
         && app.ui.interact.focus == Some(Field::Composer)
     {
-        for (i, text) in slash_suggestions(&app.composer.editor.value[1..], &app.controller.model_catalog).into_iter().take(5).enumerate() {
+        for (i, text) in slash_suggestions(&app.composer.editor.text[1..], &app.controller.model_catalog).into_iter().take(5).enumerate() {
             let label = text.trim().to_owned();
             push(Choice::Suggest(text), label, None, Rect::new(x, composer_top - (i + 1) as f32 * 36. * s, width, 34. * s), ButtonStyle::Tonal, true);
         }
@@ -234,7 +234,7 @@ fn layout_composer(app: &mut App, bounds: Rect, session: &str) -> ComposerLayout
 impl App {
     pub(in crate::app) fn composer_edited(&mut self) {
         if self.composer.bound(&self.controller) {
-            let result = self.controller.draft(self.composer.editor.value.clone());
+            let result = self.controller.draft(self.composer.editor.text.clone());
             self.report(result);
         }
     }
@@ -242,7 +242,7 @@ impl App {
         if let Some(session) = self.controller.account.selected.clone()
             && self.controller.quick_start(&session)
         {
-            let result = self.controller.set_draft_title(&session, &self.composer.draft_title.value);
+            let result = self.controller.set_draft_title(&session, &self.composer.draft_title.text);
             self.report(result);
         }
     }
@@ -251,7 +251,7 @@ impl App {
             && self.controller.quick_start(&session)
         {
             self.composer.cwd_selected = 0;
-            let result = self.controller.set_draft_cwd(&session, &self.composer.draft_cwd.value);
+            let result = self.controller.set_draft_cwd(&session, &self.composer.draft_cwd.text);
             self.report(result);
             self.request_cwd_completions(&session);
         }
@@ -260,7 +260,7 @@ impl App {
         if self.code.view.is_some() || self.controller.epoch.is_none() {
             return;
         }
-        let (dir_req, _) = split_cwd_input(&self.composer.draft_cwd.value);
+        let (dir_req, _) = split_cwd_input(&self.composer.draft_cwd.text);
         if self.composer.cwd_dir.as_ref() == Some(&dir_req) {
             return;
         }
@@ -285,7 +285,7 @@ impl App {
             match &update.response {
                 Ok(tau_net::files::FileReply::Directory { entries, .. }) => {
                     self.composer.cwd_entries = entries.iter().filter(|e| e.directory).cloned().collect();
-                    let count = cwd_suggestions(&self.composer.draft_cwd.value, &self.composer.cwd_entries).len();
+                    let count = cwd_suggestions(&self.composer.draft_cwd.text, &self.composer.cwd_entries).len();
                     if count == 0 {
                         self.composer.cwd_selected = 0;
                     } else {
@@ -525,7 +525,7 @@ fn draft_setup_layout(
     let cwd_box = Rect::new(bounds.x, y + 22. * s, bounds.width, 40. * s);
     y += 66. * s;
     let suggestions = if cwd_focused {
-        cwd_suggestions(&composer.draft_cwd.value, &composer.cwd_entries)
+        cwd_suggestions(&composer.draft_cwd.text, &composer.cwd_entries)
     } else {
         vec![]
     };
@@ -757,7 +757,7 @@ impl App {
                                     .unwrap_or(0);
                                 common = &common[..shared];
                             }
-                            let current = self.composer.draft_cwd.value.trim_start();
+                            let current = self.composer.draft_cwd.text.trim_start();
                             let next = if suggestions.len() > 1
                                 && common.len() > current.len()
                                 && common.starts_with(current)
@@ -774,7 +774,7 @@ impl App {
                     }
                     "Enter" => {
                         let picked = suggestions.get(self.composer.cwd_selected).map(|(_, p)| p.clone());
-                        let cur = self.composer.draft_cwd.value.trim();
+                        let cur = self.composer.draft_cwd.text.trim();
                         if let Some(path) = picked
                             && !cur.ends_with('/')
                             && cur != path.trim_end_matches('/')

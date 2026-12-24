@@ -202,14 +202,14 @@ impl SettingsModal {
         for (i, def) in defs.iter().enumerate() {
             if def.kind == Kind::PromptModel && let Some(ed) = self.daemon_editors.get(i) {
                 draft.field = i;
-                draft.apply(&ed.value)?;
+                draft.apply(&ed.text)?;
             }
         }
         for (i, def) in defs.iter().enumerate() {
             if def.kind == Kind::PromptModel || (def.kind == Kind::PromptOverride && draft.inherit) { continue; }
             if let Some(ed) = self.daemon_editors.get(i) {
                 draft.field = i;
-                draft.apply(&ed.value)?;
+                draft.apply(&ed.text)?;
             }
         }
         Ok(())
@@ -516,9 +516,9 @@ fn walk_settings(
             y += card_h + 14. * s;
 
             // Card 2: Model catalog
-            let query = modal.model_search.value.to_lowercase();
+            let query = modal.model_search.text.to_lowercase();
             let slugs: Vec<String> = model.model_catalog.models.iter().filter(|m| m.value.to_lowercase().contains(&query)).map(|m| m.value.clone()).collect();
-            let prefs = crate::models::Preferences::parse(&modal.models.value).ok();
+            let prefs = crate::models::Preferences::parse(&modal.models.text).ok();
             let list_h = if slugs.is_empty() { 28. * s } else { slugs.len() as f32 * 36. * s };
             let card_h = pad * 2. + 128. * s + list_h;
             card(&mut layer, Rect::new(x, y, inner_w, card_h), body, 12. * s);
@@ -579,7 +579,7 @@ fn walk_settings(
                     label(&mut layer, renderer, &help, Rect::new(cx, cy, cw, help_h), body, 12. * s, 0x9eaebd, false);
                     cy += help_h + 10. * s;
                     if matches!(def.kind, Kind::Bool | Kind::PromptOverride) {
-                        let on = if def.kind == Kind::Bool { modal.daemon_editors.get(i).is_some_and(|e| e.value == "true") } else { draft.inherit };
+                        let on = if def.kind == Kind::Bool { modal.daemon_editors.get(i).is_some_and(|e| e.text == "true") } else { draft.inherit };
                         let text = if def.kind == Kind::Bool {
                             if on { "✓ Enabled — click to disable" } else { "Disabled — click to enable" }
                         } else if draft.inherit {
@@ -683,7 +683,7 @@ pub(in crate::app) fn route_settings(modal: &mut SettingsModal, model: &mut Cont
 
 fn submit_connect(modal: &mut SettingsModal, model: &mut Controller, interact: &mut UiInteract) -> Result<()> {
     if modal.connect_attempt.is_some() && model.connection == "Connecting…" { return Ok(()); }
-    model.configure(Settings { server_url: modal.url.value.clone() })?;
+    model.configure(Settings { server_url: modal.url.text.clone() })?;
     modal.connect_attempt = Some(model.identity.clone());
     interact.focus = None;
     interact.dirty = true;
@@ -750,14 +750,14 @@ fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut
             report_inline(result, model, interact);
         }
         Action::ModelsSave => {
-            let result = crate::models::Preferences::parse(&modal.models.value).and_then(|p| model.save_model_preferences(p));
+            let result = crate::models::Preferences::parse(&modal.models.text).and_then(|p| model.save_model_preferences(p));
             if result.is_ok() { model.notice = Some("Quick models saved".into()); }
             report_inline(result, model, interact);
         }
         Action::ModelsPresets => { modal.models = Editor::new(crate::models::Preferences::default().text()); interact.dirty = true; }
         Action::CatalogRefresh => {
             let result = (|| -> Result<()> {
-                let provider = modal.catalog_provider.value.trim();
+                let provider = modal.catalog_provider.text.trim();
                 anyhow::ensure!(!provider.is_empty() && provider.len() <= 120 && !provider.chars().any(char::is_whitespace), "Enter a configured provider name");
                 model.request(ClientCommand::RefreshModelCatalog { provider: provider.into() })?;
                 model.notice = Some(format!("Refreshing {provider} model catalog…").into());
@@ -767,7 +767,7 @@ fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut
         }
         Action::ToggleSuggestion(slug) => {
             let result = (|| -> Result<()> {
-                let mut prefs = crate::models::Preferences::parse(&modal.models.value)?;
+                let mut prefs = crate::models::Preferences::parse(&modal.models.text)?;
                 if prefs.slugs.contains(&slug) { prefs.slugs.retain(|s| s != &slug); }
                 else { anyhow::ensure!(prefs.slugs.len() < 12, "Choose at most 12 quick models"); prefs.slugs.push(slug); }
                 modal.models = Editor::new(prefs.text());
@@ -792,7 +792,7 @@ fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut
                     for (j, d) in fields(draft.section).iter().enumerate() {
                         if d.kind == Kind::PromptModel && let Some(ed) = modal.daemon_editors.get(j) {
                             draft.field = j;
-                            draft.apply(&ed.value)?;
+                            draft.apply(&ed.text)?;
                         }
                     }
                     draft.inherit = !draft.inherit;
@@ -800,7 +800,7 @@ fn handle_settings_action(modal: &mut SettingsModal, action: Action, model: &mut
                         *ed = Editor::new(draft.default_prompt().into()).at_top();
                     }
                 } else if let Some(ed) = modal.daemon_editors.get_mut(idx) {
-                    *ed = Editor::line((ed.value != "true").to_string());
+                    *ed = Editor::line((ed.text != "true").to_string());
                 }
                 interact.focus = None;
                 Ok(())

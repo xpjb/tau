@@ -534,7 +534,7 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
         editor.end_scroll(now, scale);
         interact.dirty = true;
     }
-    let before = editor.value.clone();
+    let before = editor.text.clone();
     match *event {
         super::Event::Hover(Some(point)) if inside(point) => {
             if enabled { interact.hovered = Some((key, Cursor::Text)); }
@@ -642,8 +642,8 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
             }
         }
         super::Event::Preedit(text, cursor) if focused => { editor.preedit(text.into(), cursor); interact.dirty = true; return (true, false); }
-        super::Event::Text(text) if focused && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.value != before); }
-        super::Event::PasteField { field: owner, text } if owner == field && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.value != before); }
+        super::Event::Text(text) if focused && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.text != before); }
+        super::Event::PasteField { field: owner, text } if owner == field && enabled => { editor.replace(text); interact.dirty = true; return (true, editor.text != before); }
         super::Event::Key { key: k, ctrl, shift } if focused && enabled => {
             let mut want_paste = false;
             if editor.composing() {
@@ -658,7 +658,7 @@ pub(in crate::app) fn route_editor(editor: &mut Editor, field: Field, rect: Rect
             }
             interact.dirty = true;
             if want_paste { ui.request_paste(model, field, &mut services.platform); }
-            return (true, editor.value != before);
+            return (true, editor.text != before);
         }
         _ => {}
     }

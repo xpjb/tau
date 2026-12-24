@@ -402,7 +402,7 @@ dependencies = [
 [[package]]
 name = "barkdown"
 version = "0.1.0"
-source = "git+https://github.com/xpjb/barkdown?rev=e1b2fde0ec1ae28c6aedd0604ff134f572eb2ee5#e1b2fde0ec1ae28c6aedd0604ff134f572eb2ee5"
+source = "git+https://github.com/xpjb/barkdown?rev=f7accf5f57c65963992b8a4b06d3f87ea5e85b90#f7accf5f57c65963992b8a4b06d3f87ea5e85b90"
 dependencies = [
  "ropey",
  "sanscale",
@@ -3011,7 +3011,7 @@ dependencies = [
 [[package]]
 name = "sanscale"
 version = "0.1.0"
-source = "git+https://github.com/xpjb/sanscale?rev=4cbb1bae9c279d82d95d21e2f7380775f6afea97#4cbb1bae9c279d82d95d21e2f7380775f6afea97"
+source = "git+https://github.com/xpjb/sanscale?rev=fd019322ce7066c11f1be3d8b40c2fea1c72f245#fd019322ce7066c11f1be3d8b40c2fea1c72f245"
 dependencies = [
  "bytemuck",
  "glam",

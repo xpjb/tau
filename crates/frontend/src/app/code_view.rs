@@ -462,7 +462,7 @@ impl App {
     pub(super) fn code_query(&mut self) {
         let Some(c) = &mut self.code.view else { return; };
         let Some(search) = &c.search else { return; };
-        let q: String = search.value.chars().take(256).collect();
+        let q: String = search.text.chars().take(256).collect();
         c.highlighter.query(&q);
         c.match_generation = if let Some(idx) = c.index_seen.as_ref().and_then(|u| u.index.clone()) {
             c.matcher.query(idx, q, c.show_hidden)

@@ -365,7 +365,7 @@ impl FormModal {
 
     fn submit(&mut self, mode: Option<DeleteProjectMode>, model: &mut Controller, interact: &mut UiInteract, platform: &mut Vec<PlatformAction>) -> Result<bool> {
         if self.request.is_some() { return Ok(false); }
-        let val = |i: usize| self.fields.get(i).map(|f| f.editor.value.clone()).unwrap_or_default();
+        let val = |i: usize| self.fields.get(i).map(|f| f.editor.text.clone()).unwrap_or_default();
         match &self.kind {
             FormKind::TopicDelete(project) => {
                 let p = project.clone();
