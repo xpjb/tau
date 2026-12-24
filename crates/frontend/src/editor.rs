@@ -630,36 +630,15 @@ fn reveal(offset: f32, at: f32, extent: f32, visible: f32) -> f32 {
 // Word policy belongs to Tau, not shaping. Skip whitespace, then cross a run of
 // Unicode alphanumeric/underscore graphemes or punctuation/emoji graphemes.
 // Masked fields act as one word rather than exposing the secret's word structure.
-struct Words<'a> { text: &'a str, secret_len: Option<usize> }
-fn word_kind(grapheme: &str) -> u8 {
-    if grapheme.chars().all(char::is_whitespace) { 0 }
-    else if grapheme.chars().any(|c| c.is_alphanumeric() || c == '_') { 1 }
-    else { 2 }
-}
+struct Words<'a> { text: &'a String, secret_len: Option<usize> }
 impl WordBoundaries for Words<'_> {
     fn prev_word(&self, byte: usize) -> Option<usize> {
         if self.secret_len.is_some() { return Some(0); }
-        let mut result = byte;
-        let mut kind = 0;
-        for (at, g) in self.text[..byte].grapheme_indices(true).rev() {
-            let next = word_kind(g);
-            if kind != 0 && next != kind { break; }
-            result = at;
-            kind = next;
-        }
-        Some(result)
+        sanscale::edit::StoreWords(self.text).prev_word(byte)
     }
     fn next_word(&self, byte: usize) -> Option<usize> {
         if let Some(len) = self.secret_len { return Some(len); }
-        let mut result = byte;
-        let mut kind = 0;
-        for (at, g) in self.text[byte..].grapheme_indices(true) {
-            let next = word_kind(g);
-            if kind != 0 && next != kind { break; }
-            result = byte + at + g.len();
-            kind = next;
-        }
-        Some(result)
+        sanscale::edit::StoreWords(self.text).next_word(byte)
     }
 }
 

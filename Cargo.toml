@@ -4,4 +4,4 @@ exclude = ["crates/windows"]
 resolver = "2"
 
 [workspace.dependencies]
-sanscale = { git = "https://github.com/xpjb/sanscale", rev = "c9f70ad7c500ffc91ae448d82a52aca963f0ee72" }
+sanscale = { git = "https://github.com/xpjb/sanscale", rev = "4cbb1bae9c279d82d95d21e2f7380775f6afea97", features = ["edit"] }

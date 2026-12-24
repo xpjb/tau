@@ -10,48 +10,33 @@ pub(super) fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[cfg(target_os = "android")]
-fn byte_to_utf16(text: &str, byte: usize) -> Option<usize> {
-    (byte <= text.len() && text.is_char_boundary(byte))
-        .then(|| text[..byte].encode_utf16().count())
-}
+#[cfg(any(target_os = "android", test))]
+use sanscale::edit::{EditState, TextStore};
 
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn utf16_to_byte(text: &str, index: usize) -> Option<usize> {
-    let mut units = 0;
-    for (byte, character) in text.char_indices() {
-        if units == index { return Some(byte); }
-        units += character.len_utf16();
-        if units > index { return None; }
+pub(crate) fn utf16_to_byte(text: &String, index: usize) -> Option<usize> {
+    if index > text.utf16_len() {
+        return None;
     }
-    (units == index).then_some(text.len())
-}
-
-#[cfg(any(target_os = "android", test))]
-fn utf16_read_boundary(text: &str, index: usize, round_up: bool) -> Option<(usize, usize)> {
-    let mut units = 0;
-    for (byte, character) in text.char_indices() {
-        if units == index { return Some((units, byte)); }
-        let next = units + character.len_utf16();
-        if index < next {
-            return Some(if round_up { (next, byte + character.len_utf8()) } else { (units, byte) });
-        }
-        units = next;
-    }
-    (units == index).then_some((units, text.len()))
+    let byte = text.utf16_to_byte(index);
+    (text.byte_to_utf16(byte) == index).then_some(byte)
 }
 
 impl Editor {
     pub fn native_id(&self) -> u64 { self.native_id }
     #[cfg(target_os = "android")]
     pub fn utf16_state(&self) -> Option<(usize, usize, usize, Option<Range<usize>>)> {
-        let anchor = byte_to_utf16(&self.value, self.anchor)?;
-        let focus = byte_to_utf16(&self.value, self.caret.byte_index)?;
-        let composition = match &self.native_composition {
-            Some(range) => Some(byte_to_utf16(&self.value, range.start)?..byte_to_utf16(&self.value, range.end)?),
-            None => None,
-        };
-        Some((self.value.encode_utf16().count(), anchor, focus, composition))
+        if self.anchor > self.value.len() || !self.value.is_char_boundary(self.anchor)
+            || self.caret.byte_index > self.value.len() || !self.value.is_char_boundary(self.caret.byte_index)
+        {
+            return None;
+        }
+        let mut state = EditState::new();
+        state.caret = self.caret;
+        state.anchor = (self.anchor != self.caret.byte_index).then_some(self.anchor);
+        state.composing = self.native_composition.clone();
+        let s = state.read_utf16_state(&self.value);
+        Some((s.len, s.anchor, s.focus, s.composing_start.zip(s.composing_end).map(|(a, b)| a..b)))
     }
     #[cfg(target_os = "android")]
     pub fn native_input(&self) -> Option<TextInputConfig> {
@@ -66,10 +51,8 @@ impl Editor {
     }
     #[cfg(any(target_os = "android", test))]
     pub fn read_utf16(&self, range: Range<usize>) -> Option<(Range<usize>, String)> {
-        if range.start > range.end || range.end > self.value.encode_utf16().count() { return None; }
-        let (actual_start, start) = utf16_read_boundary(&self.value, range.start, false)?;
-        let (actual_end, end) = utf16_read_boundary(&self.value, range.end, true)?;
-        Some((actual_start..actual_end, self.value[start..end].to_owned()))
+        if range.start > range.end || range.end > self.value.utf16_len() { return None; }
+        Some(EditState::new().read_utf16(&self.value, range))
     }
     #[cfg(any(target_os = "android", test))]
     pub fn apply_utf16(

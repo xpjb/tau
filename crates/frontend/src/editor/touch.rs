@@ -22,24 +22,28 @@ impl Editor {
         let origin = self.origin(layout, view);
         let inner = view.inner();
         let range = self.range();
-        [(true, range.start), (false, range.end)].into_iter().filter_map(|(start, byte)| {
-            let caret = layout.caret_rect(layout.caret_after_edit(self.display_byte(byte, view.secret)));
-            let caret = Rect::new(origin.x + caret.x_em * view.size, origin.y + caret.y_em * view.size,
-                1.5, caret.height_em * view.size);
-            // Offscreen endpoints have no fake handle on the viewport edge.
-            if caret.x < inner.x - 1. || caret.x > inner.x + inner.width + 1.
-                || caret.y + caret.height <= inner.y || caret.y >= inner.y + inner.height { return None; }
-            let diameter = (view.size * 0.9).min(view.rect.height);
-            let x = (caret.x - if start { diameter } else { 0. })
-                .clamp(view.rect.x, (view.rect.x + view.rect.width - diameter).max(view.rect.x));
-            let max_y = if self.single_line {
-                view.rect.y + view.rect.height - diameter * 0.25
-            } else {
-                view.rect.y + view.rect.height - diameter
-            };
-            let y = (caret.y + caret.height).min(max_y).max(view.rect.y);
-            Some(SelectionHandle { start, caret, knob: Rect::new(x, y, diameter, diameter) })
-        }).collect()
+        let caret_px = |byte: usize| {
+            let c = layout.caret_rect(layout.caret_after_edit(self.display_byte(byte, view.secret)));
+            Rect::new(origin.x + c.x_em * view.size, origin.y + c.y_em * view.size, 1.5, c.height_em * view.size)
+        };
+        let diameter = (view.size * 0.9).min(view.rect.height);
+        let max_y = if self.single_line {
+            view.rect.y + view.rect.height - diameter * 0.25
+        } else {
+            view.rect.y + view.rect.height - diameter
+        };
+        sanscale::edit::handles(caret_px(range.start), caret_px(range.end), inner, diameter * 0.5, 1.5)
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                let start = h.handle == sanscale::edit::Handle::Start;
+                let caret = Rect::new(h.stem.x + h.stem.width * 0.5, h.stem.y, h.stem.width, h.stem.height);
+                let x = (caret.x - if start { diameter } else { 0. })
+                    .clamp(view.rect.x, (view.rect.x + view.rect.width - diameter).max(view.rect.x));
+                let y = (caret.y + caret.height).min(max_y).max(view.rect.y);
+                SelectionHandle { start, caret, knob: Rect::new(x, y, diameter, diameter) }
+            })
+            .collect()
     }
     pub(crate) fn draw_selection_handles(&self, text: &TextService, layer: &mut Layer) {
         for handle in self.selection_handles(text) {
