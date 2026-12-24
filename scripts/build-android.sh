@@ -43,14 +43,14 @@ printf '[android] build Tau Beta %s for %s\n' "$version" "$abi"
 mkdir -p "$out/classes" "$out/dex" "$root/dist"
 cp "$target/$triple/release/libtau_frontend.so" "$out/libtau_frontend.so"
 "$llvm/llvm-strip" --strip-unneeded "$out/libtau_frontend.so"
-chad=$("$cargo" metadata --locked --format-version 1 --config net.git-fetch-with-cli=true | python3 -c '
+winit_android=$("$cargo" metadata --locked --format-version 1 --filter-platform "$triple" --config net.git-fetch-with-cli=true | python3 -c '
 import json,sys
-print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "chad").rsplit("/",1)[0])
+print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "winit-android").rsplit("/",1)[0])
 ')
-chad_java_dir=$chad/android/java
-test -d "$chad_java_dir" || { echo "Chad Android Java sources not found: $chad_java_dir" >&2; exit 1; }
+chad_java_dir=$winit_android/java
+test -d "$chad_java_dir" || { echo "winit-android Java sources not found: $chad_java_dir" >&2; exit 1; }
 mapfile -t chad_java_sources < <(find "$chad_java_dir" -name '*.java' | sort)
-((${#chad_java_sources[@]} > 0)) || { echo "No Chad Android Java sources found" >&2; exit 1; }
+((${#chad_java_sources[@]} > 0)) || { echo "No winit-android Java sources found" >&2; exit 1; }
 mapfile -t app_java_sources < <(find "$app/android/java" -name '*.java' | sort)
 find "$out/classes" "$out/dex" -type f -delete
 javac -encoding UTF-8 -source 8 -target 8 -Xlint:-options -classpath "$jar" \
