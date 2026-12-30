@@ -186,18 +186,16 @@ impl Scroll {
         Self { value: 0., max: 0., motion: ScrollMotion::default(), horizontal, candidate: None, drag: None }
     }
     pub fn update(&mut self, dt: f32, scale: f32) -> bool {
-        let old = self.value;
-        let active = self.motion.active();
         if self.candidate.is_none() {
             self.value = self.motion.advance(self.value, self.max, dt, scale, Instant::now());
         }
-        active || self.value != old
+        self.motion.active()
     }
     pub fn stop(&mut self) { self.motion.stop(); self.candidate = None; self.drag = None; }
     pub fn set(&mut self, value: f32) { self.value = value.clamp(0., self.max); }
     pub fn clamp_max(&mut self, max: f32) { self.max = max.max(0.); self.value = self.value.clamp(0., self.max); }
     pub fn shift_wheel(&mut self, delta: f32) {
-        if let Some((target, _)) = &mut self.motion.wheel { *target = (*target + delta).clamp(0., self.max); }
+        self.motion.wheel.shift(delta, self.max);
     }
     pub fn moving(&self) -> bool {
         self.motion.active() || self.candidate.is_some_and(|c| c.dragged) || self.drag.is_some()

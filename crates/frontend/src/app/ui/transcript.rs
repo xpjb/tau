@@ -337,7 +337,11 @@ impl App {
         let old_scroll = self.transcript.scroll.value;
         let was_scrolling = self.transcript.scroll.moving() || self.transcript.minimap.jump.is_some();
         if let Some(auto) = &self.transcript.autoscroll {
-            self.transcript.scroll.set(self.transcript.scroll.value + auto.speed(s) * dt.min(0.05));
+            let speed = auto.speed(s);
+            if speed != 0. {
+                self.transcript.scroll.set(self.transcript.scroll.value + speed * dt.min(0.05));
+                self.ui.dirty = true;
+            }
         }
         if self.transcript.selecting
             && let Some(p) = self.ui.interact.pressed.filter(|p| p.key == Transcript::selection_key() && p.dragged)
@@ -347,7 +351,10 @@ impl App {
             let speed = if y < viewport.y + margin { (y - viewport.y - margin) * 20. }
                 else if y > viewport.y + viewport.height - margin { (y - viewport.y - viewport.height + margin) * 20. }
                 else { 0. };
-            self.transcript.scroll.set(self.transcript.scroll.value + speed.clamp(-1800. * s, 1800. * s) * dt.min(0.05));
+            if speed != 0. {
+                self.transcript.scroll.set(self.transcript.scroll.value + speed.clamp(-1800. * s, 1800. * s) * dt.min(0.05));
+                self.ui.dirty = true;
+            }
         }
         self.ui.dirty |= minimap::update(&mut self.transcript, viewport, s, dt);
         self.ui.dirty |= self.transcript.scroll.update(dt, s);
@@ -367,10 +374,12 @@ impl App {
         if self.transcript.scroll.value != old_scroll || was_scrolling && !now_scrolling {
             self.remember_scroll();
             if was_scrolling && !now_scrolling {
-                let result = self.save_transcript();
-                self.report(result);
+                if let Err(error) = self.save_transcript() {
+                    self.controller.report_error(error);
+                    self.ui.dirty = true;
+                }
             }
-            self.ui.dirty = true;
+            self.ui.dirty |= now_scrolling;
         }
     }
 

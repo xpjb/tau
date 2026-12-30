@@ -186,7 +186,7 @@ impl Editor {
         let now = Instant::now();
         self.field.scroll.x = self.motion[0].advance(self.field.scroll.x * view.size, max.x, dt, scale, now) / view.size;
         self.field.scroll.y = self.motion[1].advance(self.field.scroll.y * view.size, max.y, dt, scale, now) / view.size;
-        true
+        self.motion.iter().any(ScrollMotion::active)
     }
 
     pub fn drag_scroll(&mut self, text: &mut TextService, chain: FontChainHandle, point: Vec2, dt: f32) -> bool {

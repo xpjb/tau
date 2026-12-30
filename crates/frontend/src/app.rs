@@ -310,17 +310,21 @@ impl App {
             }
             self.ui.dirty = true;
         }
+        self.sync_notice();
+        self.update_timers();
+        // State polled above is about to render in this frame; only ongoing
+        // animations or pending holds below require requesting a follow-up frame.
+        let _ = std::mem::take(&mut self.ui.dirty);
+        let _ = std::mem::take(&mut self.ui.interact.dirty);
         self.code_tick(dt);
         self.update_workspace(dt);
         self.ui.dirty |= self.tooltips.update();
-        self.sync_notice();
         if let Some(mut modal) = self.modal.take() {
             let action = modal.update(dt, &mut self.controller, &mut self.ui, &mut self.services);
             self.modal = Some(modal);
             self.apply_modal_action(action);
         }
 
-        self.update_timers();
         self.ui.interact.prune_ripples();
         let waiting = self.ui.interact.pressed.is_some_and(ui::kit::PointerPress::waiting_hold);
         let wants_redraw =

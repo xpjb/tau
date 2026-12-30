@@ -7,13 +7,13 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 #[derive(Default)]
 pub(crate) struct ScrollMotion {
     pub velocity: f32,
-    pub wheel: Option<(f32, Instant)>,
+    pub wheel: chad::WheelScroll,
     fling: Option<Fling>,
     samples: VecDeque<(Instant, f32)>,
     direction: f32,
 }
 impl ScrollMotion {
-    pub fn active(&self) -> bool { self.wheel.is_some() || self.fling.is_some() }
+    pub fn active(&self) -> bool { self.wheel.active() || self.fling.is_some() }
     pub fn stop(&mut self) { *self = Self::default(); }
     pub fn begin_drag(&mut self, position: f32, now: Instant) {
         self.stop();
@@ -62,28 +62,18 @@ impl ScrollMotion {
     }
     /// Precision deltas already include the platform's touchpad momentum. Pass
     /// them through; animate only discrete wheel notches, never a second fling.
-    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool, now: Instant) -> f32 {
+    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool, _now: Instant) -> f32 {
         if !amount.is_finite() || amount == 0. { return value; }
-        let target = self.wheel.map_or(value, |(target, _)| target);
-        self.stop();
-        if precise { return (value + amount).clamp(0., max); }
-        let base = if (target - value) * amount < 0. { value } else { target };
-        let target = (base + amount).clamp(0., max);
-        if target != value { self.wheel = Some((target, now)); }
-        value
+        self.fling = None;
+        self.velocity = 0.;
+        self.samples.clear();
+        self.direction = 0.;
+        self.wheel.scroll(value, max, amount, precise)
     }
     /// Exact displacement integration: no Euler drift, frame-rate dependence or
     /// "too little moved" cutoff that would kill a fling on a zero-time frame.
-    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32, now: Instant) -> f32 {
-        let mut next = value;
-        if let Some((target, last)) = self.wheel {
-            let target = target.clamp(0., max);
-            let elapsed = now.saturating_duration_since(last).as_secs_f32().min(0.1);
-            next += (target - value) * (1. - (-elapsed / 0.065).exp());
-            let settled = (target - next).abs() < 0.25 * scale;
-            if settled { next = target; }
-            self.wheel = (!settled).then_some((target, now));
-        }
+    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32, _now: Instant) -> f32 {
+        let mut next = self.wheel.advance(value, max, dt, scale);
         if let Some(fling) = &mut self.fling {
             let delta = fling.advance(if dt.is_finite() { dt.max(0.) } else { 0. });
             next = (next + delta).clamp(0., max);

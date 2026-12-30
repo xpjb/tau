@@ -114,13 +114,36 @@ fn wheel_bursts_accumulate_but_reversal_interrupts_the_old_target() {
     let mut motion = ScrollMotion::default();
     let mut value = motion.scroll(500., 1000., 48., false, now);
     value = motion.scroll(value, 1000., 48., false, now);
-    assert_eq!(motion.wheel.unwrap().0, 596.);
+    assert_eq!(motion.wheel.target().unwrap(), 596.);
     value = motion.advance(value, 1000., 0.016, 1., now + Duration::from_millis(16));
     assert!(value > 500. && value < 596.);
     motion.scroll(value, 1000., -48., false, now + Duration::from_millis(16));
-    assert_eq!(motion.wheel.unwrap().0, value - 48.);
+    assert_eq!(motion.wheel.target().unwrap(), value - 48.);
     for ms in (116..1116).step_by(100) {
         value = motion.advance(value, 1000., 0.1, 1., now + Duration::from_millis(ms));
     }
     assert!(!motion.active());
+}
+
+#[test]
+fn wheel_curve_moves_immediately_and_midflight_notch_never_dips() {
+    let now = Instant::now();
+    let dt = 1. / 60.;
+    let mut motion = ScrollMotion::default();
+    let mut value = motion.scroll(0., 5000., 144., false, now);
+    let mut deltas = Vec::new();
+    for frame in 0..8 {
+        let next = motion.advance(value, 5000., dt, 1., now + Duration::from_millis(frame * 16));
+        deltas.push(next - value);
+        value = next;
+    }
+    assert!(deltas[0] > 50., "frame 1 must move immediately, got {deltas:?}");
+    for pair in deltas.windows(2) {
+        assert!(pair[0] >= pair[1] - 0.01, "expected strictly monotonic decay, got {deltas:?}");
+    }
+    // Second notch mid-flight must increase step size rather than resetting elapsed time.
+    let step_before = deltas.last().copied().unwrap();
+    motion.scroll(value, 5000., 144., false, now + Duration::from_millis(127));
+    let next = motion.advance(value, 5000., dt, 1., now + Duration::from_millis(128));
+    assert!(next - value > step_before * 2., "mid-flight notch must not dip");
 }

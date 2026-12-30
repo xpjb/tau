@@ -1,5 +1,6 @@
 use super::*;
 use chad::winit::dpi::PhysicalPosition;
+use std::time::Duration;
 #[test]
 fn notches_and_shift_keep_the_existing_line_units() {
     let mut decoder = WheelDecoder::default();

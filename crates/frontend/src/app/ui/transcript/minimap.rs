@@ -108,7 +108,7 @@ pub(super) fn update(transcript: &mut Transcript, viewport: Rect, scale: f32, dt
         let alpha = 1. - (-dt.clamp(0.001, 0.05) / JUMP_TAU_SECS).exp();
         transcript.scroll.set(transcript.scroll.value + diff * alpha);
     }
-    true
+    transcript.minimap.jump.is_some()
 }
 
 impl App {

@@ -40,10 +40,21 @@ pub enum DeltaOutcome {
     Gap,
 }
 
+#[derive(Clone)]
+struct CachedCommitted {
+    lineage: String,
+    head_seq: u64,
+    queue: QueueState,
+    before: Option<u64>,
+    events: Vec<Event>,
+}
+
 #[derive(Default)]
 struct LiveState {
     synced_seq: HashMap<String, u64>,
     events: HashMap<String, Vec<Event>>,
+    committed: HashMap<String, CachedCommitted>,
+    committed_gen: u64,
     dirty: HashSet<String>,
 }
 
@@ -169,6 +180,8 @@ impl Cache {
         running: bool,
     ) {
         let mut live = self.live.lock().unwrap();
+        live.committed.remove(&scope);
+        live.committed_gen = live.committed_gen.wrapping_add(1);
         live.synced_seq.insert(scope.clone(), head_seq);
         let prune_live = live_events.is_empty() && !running;
         if let Some(entry) = if !live_events.is_empty() { Some(live.events.entry(scope.clone()).or_default()) } else { live.events.get_mut(&scope) } {
@@ -269,7 +282,10 @@ impl Cache {
         upsert_events(&tx, scope, events)?;
         tx.execute("UPDATE cached_sessions SET before_order=?2 WHERE session_id=?1", params![scope, before_order])?;
         tx.commit()?;
-        self.live.lock().unwrap().dirty.insert(scope.to_owned());
+        let mut live = self.live.lock().unwrap();
+        live.committed.remove(scope);
+        live.committed_gen = live.committed_gen.wrapping_add(1);
+        live.dirty.insert(scope.to_owned());
         Ok(())
     }
 
@@ -311,25 +327,46 @@ impl Cache {
             tx.execute("UPDATE cached_events SET data=?3 WHERE session_id=?1 AND position=?2", params![scope, pos, serde_json::to_string(&event)?])?;
         }
         tx.commit()?;
-        self.live.lock().unwrap().dirty.insert(scope.to_owned());
+        let mut live = self.live.lock().unwrap();
+        live.committed.remove(scope);
+        live.committed_gen = live.committed_gen.wrapping_add(1);
+        live.dirty.insert(scope.to_owned());
         Ok(())
     }
 
     pub fn snapshot(&self, scope: &str) -> Result<Option<View>> {
-        let scope_owned = scope.to_owned();
-        let (lineage, session, mut saved_events) = self.read(move |db| {
-            let lineage: String = db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get(0)).optional()?.unwrap_or_default();
-            let session: Option<(u64, String, Option<u64>)> = db
-                .query_row("SELECT head_seq,queue,before_order FROM cached_sessions WHERE session_id=?1", [&scope_owned], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()?;
-            let Some(session) = session else { return Ok((lineage, None, vec![])) };
-            let mut stmt = db.prepare("SELECT data FROM cached_events WHERE session_id=?1 ORDER BY position ASC")?;
-            let raws: Vec<String> = stmt.query_map([&scope_owned], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            let events = raws.into_iter().map(|s| Ok(serde_json::from_str::<Event>(&s)?)).collect::<Result<Vec<_>>>()?;
-            Ok((lineage, Some(session), events))
-        })?;
-        let Some((head_seq, queue_raw, before)) = session else { return Ok(None); };
-        let queue: QueueState = serde_json::from_str(&queue_raw)?;
+        let (cached, gen_before) = {
+            let live = self.live.lock().unwrap();
+            (live.committed.get(scope).cloned(), live.committed_gen)
+        };
+        let CachedCommitted { lineage, head_seq, queue, before, events: mut saved_events } = match cached {
+            Some(cached) => cached,
+            None => {
+                let scope_owned = scope.to_owned();
+                let (lineage, session, saved_events) = self.read(move |db| {
+                    let lineage: String = db.query_row("SELECT lineage FROM cache_meta WHERE singleton=1", [], |r| r.get(0)).optional()?.unwrap_or_default();
+                    let session: Option<(u64, String, Option<u64>)> = db
+                        .query_row("SELECT head_seq,queue,before_order FROM cached_sessions WHERE session_id=?1", [&scope_owned], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .optional()?;
+                    let Some(session) = session else { return Ok((lineage, None, vec![])) };
+                    let mut stmt = db.prepare("SELECT data FROM cached_events WHERE session_id=?1 ORDER BY position ASC")?;
+                    let raws: Vec<String> = stmt.query_map([&scope_owned], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                    let events = raws.into_iter().map(|s| Ok(serde_json::from_str::<Event>(&s)?)).collect::<Result<Vec<_>>>()?;
+                    Ok((lineage, Some(session), events))
+                })?;
+                let Some((head_seq, queue_raw, before)) = session else { return Ok(None); };
+                let queue: QueueState = serde_json::from_str(&queue_raw)?;
+                let fresh = CachedCommitted { lineage, head_seq, queue, before, events: saved_events };
+                let mut live = self.live.lock().unwrap();
+                if live.committed_gen == gen_before {
+                    if live.committed.len() >= 8 && !live.committed.contains_key(scope) {
+                        live.committed.clear();
+                    }
+                    live.committed.insert(scope.to_owned(), fresh.clone());
+                }
+                fresh
+            }
+        };
         let live_events = self.live.lock().unwrap().events.get(scope).cloned().unwrap_or_default();
         if !live_events.is_empty() {
             let mut by_order: BTreeMap<u64, Event> = saved_events.into_iter().map(|e| (e.order, e)).collect();

@@ -24,7 +24,7 @@ libc = "0.2"
 tempfile = "3"
 tau-net = { path = "../net", features = ["quic"] }
 barkdown = { git = "https://github.com/xpjb/barkdown", rev = "2341737766f6ac9c39ed29f4735ab7172d9efe4b" }
-chad = { git = "https://github.com/xpjb/chad", rev = "c3bb7e50809676242ed87e8701c8c2636a6e7e80" }
+chad = { git = "https://github.com/xpjb/chad", rev = "44b135e479da4c7606833105d32aa7dea360615f" }
 chad-ops = { git = "https://github.com/xpjb/chad-ops", rev = "e3855fa54cf2ec2da1a81f6ce50d48d54e3646c8", features = ["clipboard"] }
 sanscale = { workspace = true }
 anyhow = "1"
