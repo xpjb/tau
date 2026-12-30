@@ -4,6 +4,7 @@ fn main() {
     if tau_frontend::run_watchdog_from_args() {
         return;
     }
+    chad_ops::updater::cleanup_old_binaries();
     if let Err(error) = tau_frontend::run() {
         #[cfg(windows)]
         {

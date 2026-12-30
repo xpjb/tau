@@ -82,6 +82,7 @@ pub(in crate::app) enum ModalSpec {
     CodexLogin(Option<String>),
     Topic(TopicEdit),
     Operation(Operation),
+    Feedback,
     Image(ImageSpec),
     Menu(Menu),
 }
@@ -96,6 +97,7 @@ pub(in crate::app) enum ModalAction {
 pub(in crate::app) enum Modal {
     Settings(Box<SettingsModal>),
     Form(Box<FormModal>),
+    Feedback(Box<FeedbackModal>),
     Image(ImageViewer),
     Menu(Box<Menu>),
 }
@@ -113,6 +115,7 @@ impl Modal {
                 Self::Settings(Box::new(SettingsModal::new(SettingsTab::Connection, Some(session), model, interact)))
             }
             ModalSpec::Operation(op) => Self::Form(Box::new(FormModal::operation(op, model, interact)?)),
+            ModalSpec::Feedback => Self::Feedback(Box::new(FeedbackModal::new(interact))),
             ModalSpec::Image(spec) => {
                 interact.focus = None;
                 Self::Image(ImageViewer::new(spec))
@@ -136,6 +139,7 @@ impl Modal {
         match self {
             Self::Settings(s) => s.editor(field),
             Self::Form(f) => match field { Field::ModalField(i) => f.fields.get_mut(i).map(|x| &mut x.editor), _ => None },
+            Self::Feedback(fb) => (field == Field::ModalField(0)).then_some(&mut fb.editor),
             Self::Image(_) | Self::Menu(_) => None,
         }
     }
@@ -143,6 +147,7 @@ impl Modal {
         match self {
             Self::Settings(s) => s.editor_ref(field),
             Self::Form(f) => match field { Field::ModalField(i) => f.fields.get(i).map(|x| &x.editor), _ => None },
+            Self::Feedback(fb) => (field == Field::ModalField(0)).then_some(&fb.editor),
             Self::Image(_) | Self::Menu(_) => None,
         }
     }
@@ -150,6 +155,7 @@ impl Modal {
         match self {
             Self::Settings(s) => { s.scroll.stop(); s.for_each_editor(Editor::stop_scrolling); }
             Self::Form(f) => { f.scroll.stop(); for x in &mut f.fields { x.editor.stop_scrolling(); } }
+            Self::Feedback(fb) => { fb.editor.stop_scrolling(); }
             Self::Image(v) => { v.pointer = None; v.second = None; }
             Self::Menu(m) => { m.scroll.stop(); if let Some(p) = &mut m.parent { p.scroll.stop(); } }
         }
@@ -158,6 +164,18 @@ impl Modal {
         match self {
             Self::Settings(s) => s.update(dt, model, ui, services),
             Self::Form(f) => f.update(dt, model, ui, services),
+            Self::Feedback(fb) => {
+                update_editor(
+                    &mut fb.editor,
+                    Field::ModalField(0),
+                    !services.feedback.is_busy(),
+                    dt,
+                    model,
+                    ui,
+                    services,
+                );
+                ModalAction::None
+            }
             Self::Image(_) => ModalAction::None,
             Self::Menu(m) => {
                 ui.interact.dirty |= m.scroll.update(dt, ui.scale);
@@ -170,6 +188,7 @@ impl Modal {
         match self {
             Self::Settings(s) => paint_settings(s, model, ui, services, layer, bounds),
             Self::Form(f) => paint_form(f, model, ui, services, layer, bounds),
+            Self::Feedback(fb) => paint_feedback(fb, ui, services, layer, bounds),
             Self::Image(v) => paint_viewer(v, ui, services, layer, bounds),
             Self::Menu(m) => paint_menu(m, ui, services, layer, bounds),
         }
@@ -178,6 +197,7 @@ impl Modal {
         match self {
             Self::Settings(s) => route_settings(s, model, ui, services, bounds, event),
             Self::Form(f) => route_form(f, model, ui, services, bounds, event),
+            Self::Feedback(fb) => route_feedback(fb, model, ui, services, bounds, event),
             Self::Image(v) => route_viewer(v, ui, bounds, event),
             Self::Menu(m) => route_menu(m, model, ui, services, bounds, event),
         }
@@ -1032,4 +1052,298 @@ fn execute_menu_choice(menu: &mut Menu, choice: MenuChoice, model: &mut Controll
         MenuChoice::Dismiss(id) => { model.dismiss_pending(&id)?; None }
     };
     Ok(next.map_or(ModalAction::Close, ModalAction::Open))
+}
+
+// ---------------------------------------------------------------------------
+// Feedback modal (KCP+FEC via chad-ops)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum FeedbackChoice {
+    Submit,
+    Close,
+    RemoveAttachment(usize),
+}
+
+pub(in crate::app) struct FeedbackModal {
+    pub editor: Editor,
+    pub attachments: Vec<chad_ops::feedback::FeedbackAttachment>,
+    pub error: Option<String>,
+}
+
+impl FeedbackModal {
+    fn new(interact: &mut UiInteract) -> Self {
+        interact.focus = Some(Field::ModalField(0));
+        Self {
+            editor: Editor::new(String::new()),
+            attachments: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn attach_png(&mut self, png: Vec<u8>, width: u32, height: u32) {
+        if self.attachments.len() >= chad_ops::protocol::MAX_ATTACHMENTS {
+            self.error = Some(format!(
+                "At most {} screenshots allowed.",
+                chad_ops::protocol::MAX_ATTACHMENTS
+            ));
+            return;
+        }
+        let idx = self.attachments.len() + 1;
+        self.attachments.push(chad_ops::feedback::FeedbackAttachment {
+            filename: format!("screenshot-{idx}.png"),
+            png,
+            width,
+            height,
+        });
+        self.error = None;
+    }
+
+    fn submit(&mut self, services: &mut Services) {
+        if services.feedback.is_busy() {
+            return;
+        }
+        let body = self.editor.text.clone();
+        if body.trim().is_empty() && self.attachments.is_empty() {
+            self.error = Some("Write feedback or paste a screenshot first.".into());
+            return;
+        }
+        if services.ops_server.is_empty() {
+            self.error = Some("No ops server configured.".into());
+            return;
+        }
+        self.error = None;
+        services.feedback.submit(
+            services.ops_server.clone(),
+            "tau".to_owned(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            body,
+            self.attachments.clone(),
+            services.wake_cb.clone(),
+        );
+    }
+}
+
+struct FeedbackGeometry {
+    card: Rect,
+    title_rect: Rect,
+    hint_rect: Rect,
+    editor_rect: Rect,
+    chips: Vec<(Rect, String, ButtonHit<FeedbackChoice>)>,
+    error_rect: Option<Rect>,
+    buttons: Vec<(ButtonHit<FeedbackChoice>, &'static str, ButtonStyle)>,
+}
+
+fn feedback_geometry(
+    modal: &FeedbackModal,
+    renderer: &mut Renderer,
+    bounds: Rect,
+    s: f32,
+    busy: bool,
+) -> FeedbackGeometry {
+    let pad = 18. * s;
+    let w = (bounds.width - 28. * s).clamp(260. * s, 500. * s);
+    let inner_w = (w - pad * 2.).max(40. * s);
+    let title_h = 24. * s;
+    let hint_h = 18. * s;
+    let editor_h = 148. * s;
+    let chip_h = 26. * s;
+    let chip_gap = 6. * s;
+
+    let mut chip_rows = 0usize;
+    if !modal.attachments.is_empty() {
+        chip_rows = 1;
+        let mut cx = 0.0f32;
+        for att in &modal.attachments {
+            let label = format!("{} ({}×{})", att.filename, att.width, att.height);
+            let cw = (renderer.label_width(&label, 12. * s, false) + 34. * s).min(inner_w);
+            if cx > 0. && cx + cw > inner_w + 0.5 {
+                chip_rows += 1;
+                cx = cw + chip_gap;
+            } else {
+                cx += cw + chip_gap;
+            }
+        }
+    }
+    let chips_h = if chip_rows == 0 {
+        0.
+    } else {
+        chip_rows as f32 * chip_h + (chip_rows - 1) as f32 * chip_gap + 10. * s
+    };
+    let error_h = if modal.error.is_some() { 22. * s } else { 0. };
+    let btn_h = 36. * s;
+    let card_h = pad + title_h + 4. * s + hint_h + 10. * s + editor_h + 10. * s + chips_h + error_h + btn_h + pad;
+    let card = Rect::new(
+        bounds.x + (bounds.width - w) / 2.,
+        bounds.y + (bounds.height - card_h).max(20. * s) / 2.,
+        w,
+        card_h.min((bounds.height - 20. * s).max(160. * s)),
+    );
+    let x = card.x + pad;
+    let title_rect = Rect::new(x, card.y + pad, inner_w, title_h);
+    let hint_rect = Rect::new(x, title_rect.y + title_rect.height + 4. * s, inner_w, hint_h);
+    let editor_rect = Rect::new(x, hint_rect.y + hint_rect.height + 10. * s, inner_w, editor_h);
+
+    let mut chips = Vec::with_capacity(modal.attachments.len());
+    if !modal.attachments.is_empty() {
+        let mut cx = x;
+        let mut cy = editor_rect.y + editor_rect.height + 10. * s;
+        let x_sz = 20. * s;
+        for (i, att) in modal.attachments.iter().enumerate() {
+            let label = format!("{} ({}×{})", att.filename, att.width, att.height);
+            let cw = (renderer.label_width(&label, 12. * s, false) + 34. * s).min(inner_w);
+            if cx > x && cx + cw > x + inner_w + 0.5 {
+                cx = x;
+                cy += chip_h + chip_gap;
+            }
+            let r = Rect::new(cx, cy, cw, chip_h);
+            let xr = Rect::new(r.x + r.width - x_sz - 3. * s, r.y + (r.height - x_sz) / 2., x_sz, x_sz);
+            let choice = FeedbackChoice::RemoveAttachment(i);
+            let hit = ButtonHit::pill(choice.clone(), key_pair(&"fb-chip", &choice), xr, card, !busy);
+            chips.push((r, label, hit));
+            cx += cw + chip_gap;
+        }
+    }
+
+    let btn_y = card.y + card.height - pad - btn_h;
+    let error_rect = modal.error.as_ref().map(|_| Rect::new(x, btn_y - error_h, inner_w, error_h));
+    let submit_w = 104. * s;
+    let cancel_w = 92. * s;
+    let submit_r = Rect::new(x + inner_w - submit_w, btn_y, submit_w, btn_h);
+    let cancel_r = Rect::new(submit_r.x - 8. * s - cancel_w, btn_y, cancel_w, btn_h);
+    let buttons = vec![
+        (
+            ButtonHit::pill(FeedbackChoice::Submit, key_pair(&"fb-btn", &FeedbackChoice::Submit), submit_r, card, !busy),
+            if busy { "Sending…" } else { "Send" },
+            ButtonStyle::Primary,
+        ),
+        (
+            ButtonHit::pill(FeedbackChoice::Close, key_pair(&"fb-btn", &FeedbackChoice::Close), cancel_r, card, !busy),
+            "Cancel",
+            ButtonStyle::Tonal,
+        ),
+    ];
+
+    FeedbackGeometry {
+        card,
+        title_rect,
+        hint_rect,
+        editor_rect,
+        chips,
+        error_rect,
+        buttons,
+    }
+}
+
+fn paint_feedback(
+    modal: &mut FeedbackModal,
+    ui: &mut Ui,
+    services: &mut Services,
+    layer: &mut Layer,
+    bounds: Rect,
+) {
+    let s = ui.scale;
+    let busy = services.feedback.is_busy();
+    layer.above();
+    layer.rect(bounds, sanscale::Color([0., 0., 0., 0.8]));
+    let g = feedback_geometry(modal, &mut services.renderer, bounds, s, busy);
+    layer.rounded_rect(g.card, 16. * s, color(0x111b25));
+    services.renderer.clipped_label(layer, "Send Feedback", g.title_rect, 17. * s, color(0xe5eaf0), true, g.card);
+    services.renderer.clipped_label(
+        layer,
+        "Ctrl+V pastes a screenshot · Ctrl+Enter sends",
+        g.hint_rect,
+        12. * s,
+        color(0x8c9cb3),
+        false,
+        g.card,
+    );
+    paint_editor(
+        layer,
+        &mut services.renderer,
+        &mut modal.editor,
+        g.editor_rect,
+        g.card,
+        15. * s,
+        !busy && ui.interact.focus == Some(Field::ModalField(0)),
+        "Write feedback…",
+        true,
+        ui.mobile,
+    );
+    for (chip_rect, label, x_hit) in &g.chips {
+        layer.rounded_rect(*chip_rect, 13. * s, color(0x1b2735));
+        let label_r = Rect::new(
+            chip_rect.x + 10. * s,
+            chip_rect.y + (chip_rect.height - 15. * s) / 2.,
+            (x_hit.rect.x - chip_rect.x - 12. * s).max(1.),
+            16. * s,
+        );
+        services.renderer.clipped_label(layer, label, label_r, 12. * s, color(0xcfe4fa), false, *chip_rect);
+        paint_button(layer, &mut services.renderer, &mut ui.interact, x_hit, "", Some((Icon::Close, 12.)), ButtonStyle::Quiet, s);
+    }
+    if let (Some(err), Some(r)) = (&modal.error, g.error_rect) {
+        services.renderer.clipped_label(layer, err, r, 12. * s, color(0xffb4ab), false, g.card);
+    }
+    for (hit, label, style) in &g.buttons {
+        paint_button(layer, &mut services.renderer, &mut ui.interact, hit, label, None, *style, s);
+    }
+}
+
+fn route_feedback(
+    modal: &mut FeedbackModal,
+    model: &mut Controller,
+    ui: &mut Ui,
+    services: &mut Services,
+    bounds: Rect,
+    event: &Event<'_>,
+) -> ModalAction {
+    let busy = services.feedback.is_busy();
+    let composing = modal.editor.composing();
+    if matches!(event, Event::Back) && composing {
+        modal.editor.preedit(String::new(), None);
+        ui.interact.dirty = true;
+        return ModalAction::None;
+    }
+    if matches!(event, Event::Back | Event::Key { key: "Escape", .. }) && !composing && !busy {
+        return ModalAction::Close;
+    }
+    if matches!(event, Event::Key { key: "Enter", ctrl: true, .. }) && !composing && !busy {
+        modal.submit(services);
+        ui.interact.dirty = true;
+        return ModalAction::None;
+    }
+    let s = ui.scale;
+    let g = feedback_geometry(modal, &mut services.renderer, bounds, s, busy);
+
+    let mut all_hits: Vec<ButtonHit<FeedbackChoice>> = g.buttons.iter().map(|(h, ..)| h.clone()).collect();
+    for (_, _, x_hit) in &g.chips {
+        all_hits.push(x_hit.clone());
+    }
+    let (btn_handled, clicked, _) = route_buttons(&all_hits, event, s, &mut ui.interact);
+    if let Some(choice) = clicked {
+        match choice {
+            FeedbackChoice::Close if !busy => return ModalAction::Close,
+            FeedbackChoice::Submit => modal.submit(services),
+            FeedbackChoice::RemoveAttachment(i) if !busy && i < modal.attachments.len() => {
+                modal.attachments.remove(i);
+            }
+            _ => {}
+        }
+        ui.interact.dirty = true;
+        return ModalAction::None;
+    }
+    if btn_handled {
+        return ModalAction::None;
+    }
+    if route_editor(&mut modal.editor, Field::ModalField(0), g.editor_rect, g.card, !busy, event, model, ui, services).0 {
+        return ModalAction::None;
+    }
+    if let Event::Down { point, .. } = *event
+        && !contains(g.card, point)
+        && !busy
+    {
+        return ModalAction::Close;
+    }
+    ModalAction::None
 }

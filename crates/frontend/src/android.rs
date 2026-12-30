@@ -451,6 +451,7 @@ impl ChadApp for Android {
     fn resumed(&mut self, ctx: &mut Ctx) {
         self.layout(ctx);
         self.app.set_connection_visible(true);
+        self.app.check_update_if_stale();
         ctx.request_redraw();
     }
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {

@@ -72,7 +72,11 @@ pub(super) struct Services {
     pub(super) platform: Vec<PlatformAction>,
     pub(super) transfers: super::attachments::Transfers,
     pub(super) wake: super::CounterTicker,
+    pub(super) wake_cb: super::Wake,
     pub(super) dot_color: u32,
+    pub(super) ops_server: String,
+    pub(super) updater: chad_ops::updater::Updater,
+    pub(super) feedback: chad_ops::feedback::FeedbackSender,
 }
 
 pub(crate) struct Ui {

@@ -18,6 +18,7 @@ pub enum Icon {
     Fit,
     Download,
     Gear,
+    Feedback,
     Autoscroll,
     Context(Option<f32>),
     CacheTtl(Option<f32>),
@@ -41,6 +42,7 @@ impl Icon {
             Self::Fit => "fit",
             Self::Download => "download",
             Self::Gear => "gear",
+            Self::Feedback => "feedback",
             Self::Autoscroll => "autoscroll",
             Self::Context(_) => "context",
             Self::CacheTtl(_) => "cache-ttl",
@@ -278,6 +280,29 @@ impl Icon {
                     &p.finish().unwrap(),
                     &paint,
                     FillRule::EvenOdd,
+                    transform,
+                    None,
+                );
+                return straight_alpha(pixmap);
+            }
+            Self::Feedback => {
+                p.move_to(4., 5.);
+                p.line_to(20., 5.);
+                p.line_to(20., 16.);
+                p.line_to(11., 16.);
+                p.line_to(6., 20.);
+                p.line_to(6., 16.);
+                p.line_to(4., 16.);
+                p.close();
+                pixmap.stroke_path(
+                    &p.finish().unwrap(),
+                    &paint,
+                    &Stroke {
+                        width: 1.8,
+                        line_cap: LineCap::Round,
+                        line_join: tiny_skia::LineJoin::Round,
+                        ..Default::default()
+                    },
                     transform,
                     None,
                 );

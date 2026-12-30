@@ -92,11 +92,29 @@ impl App {
         let needs_setup = controller.settings.url().is_err();
         let nav = ui::workspace::Navigation::from_model(&controller);
         let show_chats = controller.account.selected.is_none();
+        let ops_server = std::env::var("TAU_OPS_SERVER").unwrap_or_else(|_| {
+            if cfg!(test) || std::env::var_os("NEXTEST").is_some() {
+                String::new()
+            } else {
+                "vibe:47780".to_owned()
+            }
+        });
+        let mut updater = chad_ops::updater::Updater::new(
+            ops_server.clone(),
+            "tau",
+            env!("CARGO_PKG_VERSION"),
+            wake.clone(),
+        );
+        updater.check_now();
         let services = ui::Services {
             renderer: Renderer::new(ctx, wake.clone()).map_err(anyhow::Error::msg)?,
             platform: vec![],
-            wake: CounterTicker::new(wake),
+            wake: CounterTicker::new(wake.clone()),
+            wake_cb: wake,
             dot_color: controller.health.color(),
+            ops_server,
+            updater,
+            feedback: chad_ops::feedback::FeedbackSender::new(),
             transfers: attachments::Transfers {
                 pending_exports: HashMap::new(),
                 export_targets: HashMap::new(),
@@ -266,6 +284,32 @@ impl App {
         }
 
         // Update workspace, code viewer, tooltips, notices, and active modal.
+        let (upd_changed, upd_toast) = self.services.updater.poll();
+        if let Some(toast) = upd_toast {
+            self.controller.notice = Some(toast.into());
+            self.ui.dirty = true;
+        }
+        if upd_changed {
+            self.ui.dirty = true;
+        }
+        if let Some(res) = self.services.feedback.poll() {
+            match res {
+                Ok(_) => {
+                    if matches!(self.modal, Some(ui::Modal::Feedback(_))) {
+                        self.close_modal();
+                    }
+                    self.controller.notice = Some("Feedback sent".into());
+                }
+                Err(error) => {
+                    if let Some(ui::Modal::Feedback(fb)) = &mut self.modal {
+                        fb.error = Some(error);
+                    } else {
+                        self.controller.notice = Some(error.into());
+                    }
+                }
+            }
+            self.ui.dirty = true;
+        }
         self.code_tick(dt);
         self.update_workspace(dt);
         self.ui.dirty |= self.tooltips.update();
@@ -764,6 +808,31 @@ impl App {
 
     pub fn composing(&self) -> bool {
         self.ui.interact.focus.and_then(|f| self.editor_ref(f)).is_some_and(Editor::composing)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn paste_feedback_image(&mut self, token: u64) -> bool {
+        let matches = matches!(self.modal, Some(ui::Modal::Feedback(_)))
+            && self.ui.paste.as_ref().is_some_and(|edit| {
+                edit.matches(token, &self.controller) && edit.field == ui::Field::ModalField(0)
+            });
+        if !matches {
+            return false;
+        }
+        let Some((png, width, height)) = chad_ops::clipboard::read_clipboard_png() else {
+            return false;
+        };
+        self.ui.paste = None;
+        if let Some(ui::Modal::Feedback(fb)) = &mut self.modal {
+            fb.attach_png(png, width, height);
+            self.ui.dirty = true;
+        }
+        true
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn check_update_if_stale(&mut self) {
+        self.services.updater.check_if_stale(300);
     }
 
     #[cfg(not(target_os = "android"))]

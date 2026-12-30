@@ -2,11 +2,14 @@ use super::kit::{
     ButtonHit, ButtonStyle, Scroll, context_hit, held_hit, key_pair, paint_button, route_buttons,
 };
 use super::{Event, Menu, ModalSpec, SettingsTab, TopicEdit};
+#[cfg(target_os = "android")]
+use crate::app::PlatformAction;
 use crate::{
     app::{App, Info},
     icons::Icon,
     render::{Layer, color, intersect},
 };
+use chad_ops::updater::UpdateState;
 use sanscale::Rect;
 use tau_net::*;
 
@@ -15,6 +18,8 @@ enum Choice {
     Select(String),
     New,
     Settings,
+    Feedback,
+    Version,
     ConnectionInfo,
     CacheTtl(String),
     TopicSelect(String),
@@ -78,6 +83,8 @@ struct SidebarLayout {
     list_max: f32,
     rows: Vec<ChatRowItem>,
     conn_hit: ButtonHit<Choice>,
+    version_hit: Option<(ButtonHit<Choice>, String, ButtonStyle)>,
+    feedback_hit: ButtonHit<Choice>,
     settings_hit: ButtonHit<Choice>,
     new_chat_hit: ButtonHit<Choice>,
 }
@@ -97,6 +104,25 @@ fn layout_sidebar(app: &mut App, bounds: Rect) -> SidebarLayout {
         b,
         true,
     );
+    let feedback_hit = ButtonHit::pill(
+        Choice::Feedback,
+        key_pair(&"sb", &Choice::Feedback),
+        Rect::new(b.x + b.width - 100. * s, b.y + 16. * s, 40. * s, 40. * s),
+        b,
+        true,
+    );
+    let (ver_label, ver_style, ver_enabled) = match app.services.updater.state() {
+        UpdateState::Idle => (concat!("v", env!("CARGO_PKG_VERSION")).to_owned(), ButtonStyle::Quiet, true),
+        UpdateState::Available(info) => (format!("v{}", info.version), ButtonStyle::Primary, true),
+        UpdateState::Downloading { pct, .. } => (format!("{pct}%"), ButtonStyle::Tonal, false),
+    };
+    let ver_x = b.x + 102. * s;
+    let ver_max = (feedback_hit.rect.x - ver_x - 4. * s).max(0.);
+    let ver_w = (app.services.renderer.label_width(&ver_label, 12. * s, ver_style == ButtonStyle::Primary) + 16. * s).min(ver_max);
+    let version_hit = (ver_w >= 28. * s).then(|| {
+        let r = Rect::new(ver_x, b.y + 24. * s, ver_w, 26. * s);
+        (ButtonHit::pill(Choice::Version, key_pair(&"sb", &Choice::Version), r, b, ver_enabled), ver_label, ver_style)
+    });
     let new_chat_hit = ButtonHit::pill(
         Choice::New,
         key_pair(&"sb", &Choice::New),
@@ -193,6 +219,8 @@ fn layout_sidebar(app: &mut App, bounds: Rect) -> SidebarLayout {
         list_max,
         rows,
         conn_hit,
+        version_hit,
+        feedback_hit,
         settings_hit,
         new_chat_hit,
     }
@@ -238,11 +266,15 @@ impl App {
         self.services.renderer.label(
             layer,
             "Tau",
-            Rect::new(b.x + 16. * s, b.y + 20. * s, b.width - 140. * s, 36. * s),
+            Rect::new(b.x + 16. * s, b.y + 20. * s, 56. * s, 36. * s),
             30. * s,
             color(0xe5eaf0),
             true,
         );
+        if let Some((hit, label, style)) = &layout.version_hit {
+            paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, hit, label, None, *style, s);
+        }
+        paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.feedback_hit, "", Some((Icon::Feedback, 20.)), ButtonStyle::Quiet, s);
         paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.settings_hit, "", Some((Icon::Gear, 22.)), ButtonStyle::Quiet, s);
         paint_button(layer, &mut self.services.renderer, &mut self.ui.interact, &layout.new_chat_hit, "New chat", None, ButtonStyle::Primary, s);
 
@@ -435,7 +467,10 @@ impl App {
             let _ = self.open_modal(ModalSpec::Menu(menu));
             return true;
         }
-        let mut all_hits = vec![layout.conn_hit, layout.settings_hit, layout.new_chat_hit];
+        let mut all_hits = vec![layout.conn_hit, layout.feedback_hit, layout.settings_hit, layout.new_chat_hit];
+        if let Some((hit, _, _)) = layout.version_hit {
+            all_hits.push(hit);
+        }
         for row in layout.rows {
             all_hits.push(row.hit);
             if let Some(ttl) = row.ttl_hit {
@@ -457,6 +492,31 @@ impl App {
                 Choice::Settings => {
                     let result = self.open_modal(ModalSpec::Settings(SettingsTab::Connection));
                     self.report(result);
+                }
+                Choice::Feedback => {
+                    let result = self.open_modal(ModalSpec::Feedback);
+                    self.report(result);
+                }
+                Choice::Version => {
+                    match self.services.updater.state().clone() {
+                        UpdateState::Idle => self.services.updater.check_manual(),
+                        UpdateState::Available(info) => {
+                            #[cfg(target_os = "android")]
+                            {
+                                self.services.platform.push(PlatformAction::OpenUrl(info.http_url));
+                                self.controller.notice = Some(format!("Downloading Tau Beta v{}…", info.version).into());
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let _ = info;
+                                if let Some(msg) = self.services.updater.trigger() {
+                                    self.controller.notice = Some(msg.into());
+                                }
+                            }
+                            self.ui.dirty = true;
+                        }
+                        UpdateState::Downloading { .. } => {}
+                    }
                 }
                 Choice::ConnectionInfo => {
                     if let Some((rect, info)) = self.sidebar.hints.iter().find(|(_, i)| *i == Info::Connection).cloned() {

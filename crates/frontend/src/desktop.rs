@@ -457,6 +457,9 @@ impl Desktop {
                     self.app.report(result);
                 }
                 PlatformAction::Paste { token } => {
+                    if self.app.paste_feedback_image(token) {
+                        continue;
+                    }
                     if let Some(c) = &mut self.clipboard {
                         if let Ok(text) = c.get_text() {
                             self.app.paste(token, text);
