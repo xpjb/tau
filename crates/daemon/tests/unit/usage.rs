@@ -96,85 +96,90 @@ async fn reads_only_quota_with_headers_and_bounds_errors_without_exposing_creden
 }
 
 #[tokio::test]
-async fn reads_antigravity_plan_and_quota_windows_with_expiry_and_caching() {
-    use axum::routing::post;
+async fn reads_antigravity_plan_and_quota_windows_via_cli_with_caching() {
+    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    let token_path = root.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
-    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-    let reader = UsageReader::default();
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let app = Router::new()
-        .route("/v1internal:loadCodeAssist", post(move |headers: HeaderMap| {
-            let count = count.clone();
-            async move {
-                count.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(headers["authorization"], "Bearer agy-access");
-                (StatusCode::OK, axum::Json(json!({
-                    "currentTier": {"id": "free-tier", "name": "Antigravity"},
-                    "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
-                    "cloudaicompanionProject": "aicode-consumers"
-                })))
-            }
-        }))
-        .route("/v1internal:retrieveUserQuota", post(|| async {
-            (StatusCode::OK, axum::Json(json!({
-                "buckets": [
-                    {"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.725, "resetTime": "2026-11-29T10:54:10Z"},
-                    {"modelId": "claude-opus-5-5-high", "remainingFraction": 1.0, "resetTime": "2026-11-29T13:00:00Z"}
-                ]
-            })))
-        }))
-        .route("/v1internal:retrieveUserQuotaSummary", post(|| async {
-            (StatusCode::OK, axum::Json(json!({
-                "groups": [{
-                    "displayName": "Claude and GPT models",
+    let bin = root.path().join("fake-agy");
+    let count_file = root.path().join("calls");
+    let mode_file = root.path().join("mode");
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let script = format!(r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["usage", "--json"], sys.argv
+assert os.environ.get("HOME") == {home:?}
+assert os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
+cf = Path({count_file:?})
+cf.write_text(str(int(cf.read_text()) + 1 if cf.exists() else 1))
+mode = Path({mode_file:?}).read_text().strip() if Path({mode_file:?}).exists() else "ok"
+if mode == "login":
+    print(json.dumps({{"status": "ERROR", "error": "Please sign in to view account usage"}}))
+    sys.exit(1)
+print(json.dumps({{
+    "status": "SUCCESS",
+    "command": {{
+        "name": "usage",
+        "data": {{
+            "plan": "Google AI Ultra",
+            "groups": [
+                {{
+                    "name": "Gemini Models",
                     "buckets": [
-                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.95},
-                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}
+                        {{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.725, "reset_time": "2027-01-03T10:54:10Z"}},
+                        {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.40, "reset_time": "2027-01-08T00:00:00Z"}}
                     ]
-                }]
-            })))
-        }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let base = format!("http://{addr}");
+                }},
+                {{
+                    "name": "Claude and GPT Models",
+                    "buckets": [
+                        {{"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "2027-01-03T13:00:00Z"}},
+                        {{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.95}}
+                    ]
+                }}
+            ]
+        }}
+    }}
+}}))
+"#, home = home.to_string_lossy(), count_file = count_file.to_string_lossy(), mode_file = mode_file.to_string_lossy());
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let missing = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
-    assert!(missing.report.is_none());
-    assert!(missing.error.unwrap().contains("agy acp --login"));
+    let reader = UsageReader::default();
+    std::fs::write(&mode_file, "login").unwrap();
+    let unauth = reader.read_antigravity(&bin, Some(&home), false).await;
+    assert!(unauth.report.is_none());
+    assert!(unauth.error.unwrap().contains("Please sign in"));
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "1");
 
-    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    crate::settings::atomic_write(&token_path, &serde_json::to_vec(&json!({
-        "token": {"access_token": "agy-access", "expiry": future}
-    })).unwrap()).await.unwrap();
-    let first = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
+    reader.antigravity.lock().await.attempted = Some(Instant::now() - FAILURE_RETRY);
+    std::fs::write(&mode_file, "ok").unwrap();
+    let first = reader.read_antigravity(&bin, Some(&home), false).await;
     assert!(first.error.is_none(), "{:?}", first.error);
     let report = first.report.unwrap();
     assert_eq!(report.provider, "antigravity");
-    assert_eq!(report.plan.as_deref(), Some("Google AI Pro"));
+    assert_eq!(report.plan.as_deref(), Some("Google AI Ultra"));
     assert!(!report.limit_reached);
-    assert_eq!(report.windows.len(), 3);
+    assert_eq!(report.windows.len(), 4);
     assert_eq!(report.windows[0].label, "Gemini · 5-hour");
     assert_eq!(report.windows[0].remaining_percent, Some(72.5));
-    assert_eq!(report.windows[1].label, "Claude/GPT · 5-hour");
-    assert_eq!(report.windows[1].remaining_percent, Some(100.0));
-    assert_eq!(report.windows[2].label, "Claude/GPT · Weekly");
-    assert_eq!(report.windows[2].remaining_percent, Some(95.0));
+    assert_eq!(report.windows[1].label, "Gemini · Weekly");
+    assert_eq!(report.windows[1].remaining_percent, Some(40.0));
+    assert_eq!(report.windows[2].label, "Claude/GPT · 5-hour");
+    assert_eq!(report.windows[2].remaining_percent, Some(100.0));
+    assert_eq!(report.windows[3].label, "Claude/GPT · Weekly");
+    assert_eq!(report.windows[3].remaining_percent, Some(95.0));
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "2");
 
-    let cached = reader.read_antigravity_endpoint(&http, Some(root.path()), false, &base).await;
+    let cached = reader.read_antigravity(&bin, Some(&home), false).await;
     assert!(cached.report.is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "Fresh cache must not re-query");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "2", "Fresh cache must not re-query");
 
-    let past = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let token_path = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
     crate::settings::atomic_write(&token_path, &serde_json::to_vec(&json!({
-        "token": {"access_token": "agy-access", "expiry": past}
+        "token": {"refresh_token": "account-b"}
     })).unwrap()).await.unwrap();
-    let expired = reader.read_antigravity_endpoint(&http, Some(root.path()), true, &base).await;
-    assert!(expired.report.is_none());
-    assert!(expired.error.unwrap().contains("expired"));
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "Expired token must not call HTTP");
-    server.abort();
+    let switched = reader.read_antigravity(&bin, Some(&home), false).await;
+    assert!(switched.report.is_some());
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "3", "Account switch must invalidate cache");
 }

@@ -233,10 +233,10 @@ impl AgentManager {
                 self.inner.usage.read(&self.inner.auth, &self.inner.http, provider.api_key_env.as_deref(), force).await
             }
             antigravity::PROVIDER => {
-                if self.inner.config.antigravity_bin.is_none() {
+                let Some(bin) = self.inner.config.antigravity_bin.as_deref() else {
                     return UsageResult {report:None,error:Some("Antigravity is not enabled on this daemon".into())};
-                }
-                self.inner.usage.read_antigravity(&self.inner.http, self.inner.config.antigravity_home.as_deref(), force).await
+                };
+                self.inner.usage.read_antigravity(bin, self.inner.config.antigravity_home.as_deref(), force).await
             }
             _ => UsageResult {report:None,error:Some("Account quota unavailable for this provider".into())},
         }

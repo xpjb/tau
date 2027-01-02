@@ -135,7 +135,58 @@ async fn catalog_stream_queue_restart_and_fork_use_the_same_backend() {
     assert_eq!(prompts.len(), 5);
     assert_ne!(prompts[4]["params"]["sessionId"], *session);
     assert!(prompts[4]["params"]["prompt"][0]["text"].as_str().unwrap().contains("Streamed after restart"));
-    assert_eq!(wire(&config.cwd, "session/set_config_option").len(), 4, "Chosen model must be set after every fresh session open/resume");
+    let config_calls = wire(&config.cwd, "session/set_config_option");
+    let model_calls: Vec<_> = config_calls.iter().filter(|c| c["params"]["configId"] == "model").collect();
+    let thought_calls: Vec<_> = config_calls.iter().filter(|c| c["params"]["configId"] == "thought_level").collect();
+    assert_eq!(model_calls.len(), 4, "Chosen model must be set after every fresh session open/resume");
+    assert_eq!(thought_calls.len(), 4, "Default max thinking must resolve to xhigh after every fresh session open/resume");
+    assert!(thought_calls.iter().all(|c| c["params"]["value"] == "xhigh"));
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn thought_level_resolves_max_validates_explicit_levels_and_honors_model_map() {
+    let (_root, config, manager) = fixture(true).await;
+    let neon: tau_net::SessionModel = "antigravity/gemini-fixture".parse().unwrap();
+    let id = manager.create_session_with_model("general", &neon, None).await.unwrap();
+
+    // Unsupported explicit level on gemini-fixture (minimal) must fail loudly with available levels.
+    manager.prompt(&id, "/thinking minimal", "set-minimal").await.unwrap();
+    manager.prompt(&id, "try minimal", "p1").await.unwrap();
+    let detail = state(&manager, &id, SessionStatus::Error).await.unwrap();
+    assert!(detail.contains("does not support thinking level 'minimal'"), "{detail}");
+    assert!(detail.contains("low, medium, high, xhigh"), "{detail}");
+    assert!(wire(&config.cwd, "session/prompt").is_empty());
+
+    // Switching to a model that supports minimal must apply minimal directly.
+    let minimal_model: tau_net::SessionModel = "antigravity/gemini-minimal-fixture".parse().unwrap();
+    let id2 = manager.create_session_with_model("general", &minimal_model, None).await.unwrap();
+    manager.prompt(&id2, "/thinking minimal", "set-min-2").await.unwrap();
+    manager.prompt(&id2, "run minimal", "p2").await.unwrap();
+    assert_eq!(state(&manager, &id2, SessionStatus::Idle).await, None);
+    let thought_calls: Vec<_> = wire(&config.cwd, "session/set_config_option").into_iter()
+        .filter(|c| c["params"]["configId"] == "thought_level").collect();
+    assert_eq!(thought_calls.last().unwrap()["params"]["value"], "minimal");
+
+    // Explicit thinking_level_map override on a model applies instead of the raw level.
+    let mut settings = manager.inner.settings.get();
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("high".into(), Some("medium".into()));
+    settings.models.push(crate::settings::ModelSettings {
+        provider: "antigravity".into(),
+        id: "gemini-fixture".into(),
+        name: "Fixture Gemini".into(),
+        context_window: None,
+        thinking_level_map: map,
+    });
+    manager.set_settings(settings.revision, settings).await.unwrap();
+    let id3 = manager.create_session_with_model("general", &neon, None).await.unwrap();
+    manager.prompt(&id3, "/thinking high", "set-high").await.unwrap();
+    manager.prompt(&id3, "run mapped", "p3").await.unwrap();
+    assert_eq!(state(&manager, &id3, SessionStatus::Idle).await, None);
+    let thought_calls: Vec<_> = wire(&config.cwd, "session/set_config_option").into_iter()
+        .filter(|c| c["params"]["configId"] == "thought_level").collect();
+    assert_eq!(thought_calls.last().unwrap()["params"]["value"], "medium");
     manager.shutdown().await;
 }
 

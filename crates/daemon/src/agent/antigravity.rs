@@ -619,8 +619,11 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
         let bin = config.antigravity_bin.as_ref().context("Set TAU_ANTIGRAVITY_BIN to enable Antigravity on the daemon")?;
         let cwd_str = cwd.to_str().context("Antigravity requires a UTF-8 working directory")?;
         let profile = config.antigravity_home.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
+        let mapped_thinking = settings.models.iter()
+            .find(|model| model.provider == PROVIDER && model.id == selected.model_id)
+            .and_then(|model| model.thinking_level_map.get(thinking));
         let scope = blake3::hash(&serde_json::to_vec(&json!([cwd_str, bin.to_string_lossy(), profile,
-            config.antigravity_host_tools, selected.model_id, thinking, append_system]))?).to_hex().to_string();
+            config.antigravity_host_tools, selected.model_id, thinking, mapped_thinking, append_system]))?).to_hex().to_string();
         let previous = if !start.pending && let Some(head) = &start.previous {
             let entry = store.entry(id, head).await?;
             let marker = &entry["message"]["tauAntigravitySession"];
@@ -641,18 +644,55 @@ pub(super) async fn execute(manager: &AgentManager, id: &str, runtime: &Arc<Sess
             let mut client = Client::connect(config, cwd, cancel).await?;
             let (session, mut options, resumed) = client.session(cwd, previous.as_deref(), &append_system, Some(mcp.acp_entry()), cancel).await?;
             manager.publish_antigravity_models(&options);
-            for (category, desired, required) in [("model", selected.model_id.as_str(), selected.model_id != "default"),
-                ("thought_level", if thinking == "minimal" {"low"} else {thinking}, false)] {
-                if category == "model" && !required { continue; }
-                let option = options["configOptions"].as_array().into_iter().flatten().find(|option| option["category"] == category);
-                if let Some(option) = option && option["options"].as_array().into_iter().flatten().any(|value| value["value"] == desired) {
-                    if option["currentValue"] != desired {
+            if selected.model_id != "default" {
+                let option = options["configOptions"].as_array().into_iter().flatten().find(|option| option["category"] == "model");
+                if let Some(option) = option && option["options"].as_array().into_iter().flatten().any(|value| value["value"] == selected.model_id) {
+                    if option["currentValue"] != selected.model_id {
                         let config_id = option["id"].as_str().context("Antigravity picker option has no ID")?;
-                        options = client.rpc("session/set_config_option", json!({"sessionId":session,"configId":config_id,"value":desired}), cancel, None).await?;
-                        ensure!(options["configOptions"].as_array().into_iter().flatten().any(|option| option["category"] == category && option["currentValue"] == desired),
-                            "Antigravity did not apply the selected {category}");
+                        options = client.rpc("session/set_config_option", json!({"sessionId":session,"configId":config_id,"value":selected.model_id}), cancel, None).await?;
+                        ensure!(options["configOptions"].as_array().into_iter().flatten().any(|option| option["category"] == "model" && option["currentValue"] == selected.model_id),
+                            "Antigravity did not apply the selected model");
                     }
-                } else if required { bail!("Antigravity model {} is not available. Refresh the `antigravity` model catalog or choose `antigravity/default`.", selected.model_id); }
+                } else {
+                    bail!("Antigravity model {} is not available. Refresh the `antigravity` model catalog or choose `antigravity/default`.", selected.model_id);
+                }
+            }
+            if let Some(option) = options["configOptions"].as_array().into_iter().flatten().find(|option| option["category"] == "thought_level") {
+                let available: Vec<&str> = option["options"].as_array().into_iter().flatten()
+                    .filter_map(|value| value["value"].as_str()).collect();
+                if !available.is_empty() {
+                    let desired = match mapped_thinking {
+                        Some(None) => None,
+                        Some(Some(mapped)) => {
+                            ensure!(available.contains(&mapped.as_str()),
+                                "Antigravity model {} does not support mapped thinking level '{}' (available: {}).",
+                                selected.model_id, mapped, available.join(", "));
+                            Some(mapped.as_str())
+                        }
+                        None if thinking == "max" => available.iter().copied().enumerate().max_by_key(|(i, level)| (match *level {
+                            "off" | "none" => 0, "minimal" => 1, "low" => 2, "medium" => 3, "high" => 4, "xhigh" => 5, "max" => 6, _ => 7,
+                        }, *i)).map(|(_, level)| level),
+                        None if thinking == "off" => {
+                            let matched = ["off", "none"].into_iter().find(|candidate| available.contains(candidate));
+                            ensure!(matched.is_some(),
+                                "Antigravity model {} does not support thinking level '{}' (available: {}). Use `/thinking <level>` or `/thinking max`.",
+                                selected.model_id, thinking, available.join(", "));
+                            matched
+                        }
+                        None => {
+                            ensure!(available.contains(&thinking),
+                                "Antigravity model {} does not support thinking level '{}' (available: {}). Use `/thinking <level>` or `/thinking max`.",
+                                selected.model_id, thinking, available.join(", "));
+                            Some(thinking)
+                        }
+                    };
+                    if let Some(desired) = desired && option["currentValue"] != desired {
+                        let config_id = option["id"].as_str().context("Antigravity picker option has no ID")?;
+                        let updated = client.rpc("session/set_config_option", json!({"sessionId":session,"configId":config_id,"value":desired}), cancel, None).await?;
+                        ensure!(updated["configOptions"].as_array().into_iter().flatten().any(|option| option["category"] == "thought_level" && option["currentValue"] == desired),
+                            "Antigravity did not apply the selected thought_level");
+                    }
+                }
             }
             (client, mcp, session, resumed)
         };

@@ -34,6 +34,7 @@ log_wire({"method": "process/start", "pid": os.getpid(), "home": os.environ.get(
 
 session = None
 model = "default"
+thought = "low"
 prompt_id = None
 mcp_server = None
 
@@ -52,6 +53,22 @@ def mcp_call(method, params, call_id=1):
         return json.loads(resp.read().decode())
 
 
+def thought_choices():
+    if model == "gemini-fixture":
+        return [
+            {"value": "low", "name": "Low"},
+            {"value": "medium", "name": "Medium"},
+            {"value": "high", "name": "High"},
+            {"value": "xhigh", "name": "Extra High"},
+        ]
+    if model == "gemini-minimal-fixture":
+        return [
+            {"value": "minimal", "name": "Minimal"},
+            {"value": "low", "name": "Low"},
+        ]
+    return [{"value": "low", "name": "Low"}]
+
+
 def options():
     return {
         "configOptions": [
@@ -59,13 +76,17 @@ def options():
                 "id": "model",
                 "category": "model",
                 "currentValue": model,
-                "options": [{"value": "default", "name": "Default"}, {"value": "gemini-fixture", "name": "Fixture Gemini"}],
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "gemini-fixture", "name": "Fixture Gemini"},
+                    {"value": "gemini-minimal-fixture", "name": "Minimal Gemini"},
+                ],
             },
             {
                 "id": "thought_level",
                 "category": "thought_level",
-                "currentValue": "low",
-                "options": [{"value": "low", "name": "Low"}],
+                "currentValue": thought,
+                "options": thought_choices(),
             },
         ],
     }
@@ -103,8 +124,14 @@ for line in sys.stdin:
             session = params.get("sessionId") or str(uuid.uuid4())
             send(id=call, result=dict(sessionId=session, **options()))
     elif method == "session/set_config_option":
-        assert params["sessionId"] == session and params["configId"] == "model"
-        model = params["value"]
+        assert params["sessionId"] == session
+        if params["configId"] == "model":
+            model = params["value"]
+            thought = "high" if model == "gemini-fixture" else "low"
+        elif params["configId"] == "thought_level":
+            thought = params["value"]
+        else:
+            raise AssertionError(params)
         send(id=call, result=options())
     elif method == "session/prompt":
         assert params["sessionId"] == session
